@@ -26,6 +26,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   tokens alternating: follow-ups 0.07-0.38 s prefill instead of 9.1-12.8 s, text identical to each conversation run alone.
 
 ### Fixed
+- Qwen4-35B-A3B: image requests work with two GPUs using `--split layer --np 1`, including native MTP. Only rank 0
+  loads `--mmproj`; the follower builds its own M-RoPE positions and receives embedding rows when MTP is active.
 - `--split layer`: image input no longer refused. `set_prompt_images` threw on the lockstep engine because an
   image's embedding rows are rank 0 device memory; the later ranks never needed those rows (only the rank owning the
   embedding layer scatters them, under `lr_.first()`), but they did need the grid, for the M-RoPE table and the RoPE
