@@ -152,6 +152,24 @@ static void run() {
         }
         {
             MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
+            current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
+            current.prepare_for_compute(0, {0, 1, 2});
+            check(cudaStreamSynchronize(nullptr));
+            const auto layout = current.bank_layout(0);
+            char * actual = nullptr;
+            check(cudaMallocHost(reinterpret_cast<void **>(&actual), layout.piece[4]));
+            current.set_miss_stream(misses);
+            const auto physical = current.prepare_for_compute(0, {3, 4});
+            check(cudaMemcpyAsync(actual, layout.dst[4] + physical[1] * layout.piece[4], layout.piece[4],
+                                  cudaMemcpyDeviceToHost, nullptr));
+            check(cudaStreamSynchronize(nullptr));
+            const size_t down_offset = layout.piece[0] + layout.piece[1] + layout.piece[2] + layout.piece[3];
+            const bool match = std::memcmp(actual, blocks[4] + down_offset, layout.piece[4]) == 0;
+            check(cudaFreeHost(actual));
+            require(current.stats().misses == 5 && match, "prepare_for_compute did not order a replacement upload before the read");
+        }
+        {
+            MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
             current.set_miss_stream(misses);
             require(current.split(), "loader misses also upload on the bound miss stream");
             selected = &current;

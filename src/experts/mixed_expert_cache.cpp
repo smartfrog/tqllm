@@ -1002,6 +1002,13 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     }
     bank->touched = ++s.clock; s.active = layer; return physical;
 }
+
+std::vector<int> MixedExpertCache::prepare_for_compute(int layer, const std::vector<int> & ids, int temporary_slots) {
+    auto physical = prepare(layer, ids, temporary_slots);
+    wait_misses();
+    return physical;
+}
+
 bool MixedExpertCache::prefetch_released(int layer, const std::vector<int> & ids, cudaStream_t copy) {
     auto & s = *state_;
     if (!s.prepacked || !s.registered || layer < 0 || layer >= s.layers || layer == s.active) return false;

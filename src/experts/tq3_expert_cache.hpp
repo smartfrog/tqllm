@@ -87,6 +87,8 @@ public:
     using AsyncBatchSource = std::function<std::vector<std::shared_future<std::array<ExpertPayload,3>>>(int,const std::vector<int> &)>;
     void set_async_batch_source(AsyncBatchSource);
     std::vector<int> prepare(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
+    // Order miss uploads before subsequent work on the compute stream.
+    std::vector<int> prepare_for_compute(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Optional source of experts already in the bank row layout: one contiguous block per expert,
     // [gate data][gate aux][up data][up aux][down data][down aux]. Misses then skip the loader repack.
     using Prepacked = std::function<const char *(int layer, int expert)>;
