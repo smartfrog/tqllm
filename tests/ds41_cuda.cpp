@@ -91,6 +91,85 @@ void test_sqrt_softplus_epsilon() {
     if (!correct) throw std::runtime_error("sqrt-softplus router lost its sum-plus-epsilon normalization");
 }
 
+void test_mqa_sparse_attn_512() {
+    // Exercises k_sparse_attn_mqa<16, 4> with D=512, non-multiple-of-8 nh, and non-multiple-of-4 SWA + compressed lengths.
+    constexpr int nh = 13, D = 512, win = 11, T = 5, ring_cap = win + T - 1, pos0 = 23, ckv_rows = 19, max_topk = 13;
+    float *q = nullptr, *sinks = nullptr, *ring = nullptr, *ckv = nullptr, *out = nullptr;
+    int *tk_ids = nullptr, *tk_cnt = nullptr;
+    check(cudaMallocManaged(&q, size_t(T) * nh * D * sizeof(float)));
+    check(cudaMallocManaged(&sinks, nh * sizeof(float)));
+    check(cudaMallocManaged(&ring, size_t(ring_cap) * D * sizeof(float)));
+    check(cudaMallocManaged(&ckv, size_t(ckv_rows) * D * sizeof(float)));
+    check(cudaMallocManaged(&out, size_t(T) * nh * D * sizeof(float)));
+    check(cudaMallocManaged(&tk_ids, size_t(T) * max_topk * sizeof(int)));
+    check(cudaMallocManaged(&tk_cnt, size_t(T) * sizeof(int)));
+    try {
+        for (int h = 0; h < nh; ++h) sinks[h] = -0.3f + 0.07f * float(h);
+        for (int r = 0; r < ring_cap; ++r)
+            for (int d = 0; d < D; ++d) ring[size_t(r) * D + d] = std::sin(float(r * 17 + d * 3)) * 0.25f;
+        for (int r = 0; r < ckv_rows; ++r)
+            for (int d = 0; d < D; ++d) ckv[size_t(r) * D + d] = std::cos(float(r * 13 + d * 5)) * 0.25f;
+        for (int t = 0; t < T; ++t) {
+            tk_cnt[t] = (t == 0) ? 0 : (7 + (t * 2) % 7);  // tests 0 and non-multiple-of-4 counts
+            for (int i = 0; i < tk_cnt[t]; ++i) tk_ids[size_t(t) * max_topk + i] = (i * 5 + t * 3) % ckv_rows;
+            for (int h = 0; h < nh; ++h)
+                for (int d = 0; d < D; ++d)
+                    q[(size_t(t) * nh + h) * D + d] = std::sin(float(t * 29 + h * 11 + d)) * 0.2f;
+        }
+        const float scale = 1.f / std::sqrt(float(D));
+        tqllm_cuda::ds41_sparse_attn(q, sinks, ring, ckv, tk_ids, tk_cnt, out,
+                                     nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr);
+        check(cudaDeviceSynchronize());
+
+        double max_err = 0.0;
+        for (int t = 0; t < T; ++t) {
+            const int pos = pos0 + t;
+            const int n_swa = std::min(pos + 1, win);
+            const int p_start = pos + 1 - n_swa;
+            const int n_comp = tk_cnt[t];
+            for (int h = 0; h < nh; ++h) {
+                const float *qh = q + (size_t(t) * nh + h) * D;
+                double m = sinks[h];
+                std::vector<double> scores;
+                scores.reserve(size_t(n_swa + n_comp));
+                for (int i = 0; i < n_swa; ++i) {
+                    const float *kv = ring + size_t((p_start + i) % ring_cap) * D;
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) dot += double(qh[d]) * kv[d];
+                    const double s = dot * scale;
+                    scores.push_back(s);
+                    if (s > m) m = s;
+                }
+                for (int i = 0; i < n_comp; ++i) {
+                    const float *kv = ckv + size_t(tk_ids[size_t(t) * max_topk + i]) * D;
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) dot += double(qh[d]) * kv[d];
+                    const double s = dot * scale;
+                    scores.push_back(s);
+                    if (s > m) m = s;
+                }
+                double den = std::exp(double(sinks[h]) - m);
+                std::vector<double> w(scores.size());
+                for (size_t i = 0; i < scores.size(); ++i) den += (w[i] = std::exp(scores[i] - m));
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int i = 0; i < n_swa; ++i) acc += w[size_t(i)] * ring[size_t((p_start + i) % ring_cap) * D + d];
+                    for (int i = 0; i < n_comp; ++i)
+                        acc += w[size_t(n_swa + i)] * ckv[size_t(tk_ids[size_t(t) * max_topk + i]) * D + d];
+                    const double got = out[(size_t(t) * nh + h) * D + d];
+                    max_err = std::max(max_err, std::abs(got - acc / den));
+                }
+            }
+        }
+        if (!(max_err < 1e-5)) throw std::runtime_error("MQA sparse attention D=512 error: " + std::to_string(max_err));
+    } catch (...) {
+        cudaFree(q); cudaFree(sinks); cudaFree(ring); cudaFree(ckv); cudaFree(out); cudaFree(tk_ids); cudaFree(tk_cnt);
+        throw;
+    }
+    check(cudaFree(q)); check(cudaFree(sinks)); check(cudaFree(ring)); check(cudaFree(ckv));
+    check(cudaFree(out)); check(cudaFree(tk_ids)); check(cudaFree(tk_cnt));
+}
+
 }  // namespace
 
 int main() {
@@ -98,6 +177,7 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     try {
         test_attention_across_ring_wrap();
+        test_mqa_sparse_attn_512();
         test_partial_warp_fp4();
         test_sqrt_softplus_epsilon();
     } catch (const std::exception &e) {

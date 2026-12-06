@@ -16,6 +16,7 @@ namespace tqllm {
 
 inline constexpr int kDs41Chunk = 64;
 inline constexpr int kDs41IndexGroup = 16;
+inline constexpr int kDs41AttnChunk = 256;
 inline constexpr int kDs41PrefillMax = 4096;
 inline constexpr int kDs41BatchAssign = 4096;
 
@@ -128,6 +129,7 @@ struct Ds41Cuda final : Engine {
     int *expert_ids, *topk_ids, *topk_counts, *next_token;
     uint8_t *candidates;
     __half *input_half, *dequant_half, *expert_input, *expert_act;
+    size_t input_half_elems = 0;
     __nv_bfloat16 *gate_b, *up_b, *down_b;
 
     void *allocate(size_t bytes);
@@ -138,6 +140,7 @@ struct Ds41Cuda final : Engine {
     void plan_layer_major(size_t keep_free);
     bool use_layer_major(size_t n) const { return n > size_t(chunk) && pf_window >= 2 * chunk; }
     void allocate_state();
+    void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized);
     void project(const Mat &w, const float *input, float *output, int n);
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
     void prepare(const Ds41Mhc &w, int n);

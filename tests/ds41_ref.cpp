@@ -1167,11 +1167,11 @@ std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier
               std::max_element(lm_last, lm_last + cfg.vocab) - lm_last,
           "IQ1_S/IQ2_XXS layer-major CPU/CUDA greedy token agrees");
 
-    // Multi-window layer-major (136 tokens across 128 + 8 windows) must be bit-identical to single-window.
+    // Multi-window layer-major (136 tokens across 128 + 8 windows) matches single-window within FP32 GEMM ULP.
     ds41_set_prefill_window(*lm_bounded, 128);
     check(ds41_prefill_window(*lm_bounded) == 128, "ds41_set_prefill_window shrinks window to 128");
     lm_bounded->spec_begin(long_ids, 1, 0);
-    compare_gpu(gpu_logits(*lm_bounded), f_lg.data(), 0.f, "IQ1_S/IQ2_XXS multi-window layer-major logits");
+    compare_gpu(gpu_logits(*lm_bounded), f_lg.data(), 1e-5f, "IQ1_S/IQ2_XXS multi-window layer-major logits");
 
     // prefill_state(pos > 0) continuation through layer-major (5 chunk + 130 layer-major + 1 step).
     lm_bounded->prefill_state({long_ids.begin(), long_ids.begin() + 5}, 0);
@@ -1181,7 +1181,7 @@ std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier
     lm_full->prefill_state({long_ids.begin() + 5, long_ids.end() - 1}, 5);
     lm_full->step(long_ids.back(), uint32_t(long_ids.size() - 1), true, nullptr);
     const auto cont_b = gpu_logits(*lm_bounded);
-    compare_gpu(cont_b, gpu_logits(*lm_full).data(), 0.f, "IQ1_S/IQ2_XXS layer-major prefill_state(pos>0) bounded vs full");
+    compare_gpu(cont_b, gpu_logits(*lm_full).data(), 1e-5f, "IQ1_S/IQ2_XXS layer-major prefill_state(pos>0) bounded vs full");
     compare_gpu(cont_b, lm_cpu.data() + (long_ids.size() - 1) * cfg.vocab, 0.03f,
                 "IQ1_S/IQ2_XXS layer-major prefill_state(pos>0) CPU -> CUDA");
 

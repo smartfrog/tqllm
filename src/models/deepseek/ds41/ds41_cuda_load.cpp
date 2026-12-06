@@ -261,22 +261,29 @@ void Ds41Cuda::plan_layer_major(size_t keep_free) {
     if (post_bank <= margin) return;
     const size_t avail = post_bank - margin;
     const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used;
+    const int D = cfg.head_dim, heads = cfg.n_heads, E = cfg.n_experts;
     const int max_slots = bank->slots();
     const size_t per_tok =
         size_t(hc * H + H) * sizeof(float) + size_t(H) * sizeof(__half) +
         size_t(K) * size_t(H) * sizeof(__nv_bfloat16) +
-        size_t(hc + hc + hc * hc) * sizeof(float) + size_t(K) * (sizeof(int) + sizeof(float)) +
+        size_t(hc + hc + hc * hc + hc * (2 + hc)) * sizeof(float) +
+        size_t(cfg.q_lora_rank + D + E + cfg.indexer_heads) * sizeof(float) +
+        size_t(K) * (sizeof(int) + sizeof(float)) +
         size_t(cfg.indexer_top_k + 1) * sizeof(int) + size_t(block_stride);
     const int max_win = int((std::min<size_t>(capacity, size_t(kDs41PrefillMax)) / size_t(chunk)) * size_t(chunk));
     auto work_bytes = [&](int w) -> size_t {
         const int batch_cap = std::min(kDs41BatchAssign, w * K);
+        const int attn_s = std::min(w, kDs41AttnChunk);
         const size_t mq_x_b = (H % 128 == 0) ? tqllm_cuda::mmq_act_bytes(batch_cap, H) : 0;
         const size_t mq_a_b = (F % 128 == 0) ? tqllm_cuda::mmq_act_bytes(batch_cap, F) : 0;
+        const size_t attn_bytes =
+            size_t(attn_s) * (size_t(2) * heads * D + size_t(cfg.o_groups) * cfg.o_lora_rank +
+                              size_t(heads * D / cfg.o_groups) + size_t(cfg.o_lora_rank)) * sizeof(float);
         const size_t batch_bytes =
             size_t(batch_cap) * (size_t(H) * 4 + size_t(F) * 6 + 2 * sizeof(int)) + mq_x_b + mq_a_b +
             size_t(max_slots + batch_cap) * sizeof(int2) + size_t(max_slots) * sizeof(int) +
             size_t(max_slots) * size_t(std::min(w, batch_cap)) * sizeof(int);
-        return size_t(w) * per_tok + batch_bytes;
+        return size_t(w) * per_tok + batch_bytes + attn_bytes;
     };
     int mine = 0;
     for (int w = max_win; w >= 2 * chunk; w -= chunk) {
@@ -341,8 +348,9 @@ void Ds41Cuda::allocate_state() {
     up_b = alloc<__nv_bfloat16>(size_t(assign) * F);
     down_b = alloc<__nv_bfloat16>(size_t(assign) * H);
     expert_input = alloc<__half>(size_t(chunk) * H); expert_act = alloc<__half>(size_t(assign) * F);
-    input_half = alloc<__half>(size_t(chunk) * std::max({hc * H, engram_width, Fsh, cfg.o_groups * cfg.o_lora_rank,
-                                                        cfg.q_lora_rank, heads * D / cfg.o_groups}));
+    input_half_elems = size_t(chunk) * std::max({hc * H, engram_width, Fsh, cfg.o_groups * cfg.o_lora_rank,
+                                                 cfg.q_lora_rank, heads * D / cfg.o_groups});
+    input_half = alloc<__half>(input_half_elems);
     size_t dequant = 0;
     for (const auto &w : local) {
         const Mat &a = w.oa.groups.empty() ? w.oa.mat : w.oa.groups.front();
