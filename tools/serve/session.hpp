@@ -986,7 +986,7 @@ public:
                 if (tail.starts_with(kDsmlInvoke0) || tail.starts_with(kDsmlInvoke1))
                     return opener_ = {envelope_, next_};
                 if (kDsmlInvoke0.starts_with(tail) || kDsmlInvoke1.starts_with(tail)) {
-                    if (streaming || tail.size() > 1) return {envelope_, next_};
+                    if (streaming || !tail.empty()) return {envelope_, next_};
                     return {};
                 }
                 envelope_ = std::string_view::npos;
@@ -1225,9 +1225,10 @@ inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatReques
     static const auto think_end = tokenizer.encode(serve_options().think_close);
     const auto at = think_end.size() == 1 ? std::find(output.begin(), output.end(), think_end[0]) : output.end();
     result.reasoning = trim(tokenizer.decode({output.begin(), at}));
-    result.text = at == output.end() ? std::string() : trim(tokenizer.decode({at + 1, output.end()}));
+    result.text = at == output.end() ? std::string() : tokenizer.decode({at + 1, output.end()});
     for (const auto & stop : req.stop)
         if (const auto p = stop.empty() ? std::string::npos : result.text.find(stop); p != std::string::npos) result.text.resize(p);
+    result.text = trim(result.text);
 }
 // A reply that ended before max_tokens with no EOS token in it: the engine stopped at end-of-sequence (or a stop rule),
 // not at the length limit. A trailing run of `limit` identical ids is the repeat guard's cut, which stays "length".
@@ -1880,20 +1881,23 @@ private:
         if (&raw == &rraw_) extend_trim(rraw_, from, rlead_, rlast_);
         else if (thinking_ || req_.tools) extend_trim(araw_, from, alead_, alast_);
     }
-    // the answer as finish() returns it: trimmed (thinking) or raw, cut at the first stop string
+    // Keep stop offsets in the raw answer, including whitespace that may be part of a stop.
     std::string_view answer_view() {
-        const std::string_view t = thinking_ ? view(araw_, alead_, alast_)
-                                 : req_.tools ? (alead_ == std::string::npos ? std::string_view() : std::string_view(araw_).substr(alead_))
-                                              : std::string_view(araw_);
-        if (stop_at_ != std::string::npos) return t.substr(0, std::min(stop_at_, t.size()));
-        size_t first = std::string::npos;
-        const size_t from = stop_scan_ > hold_ ? stop_scan_ - hold_ : 0;
-        for (const auto & st : req_.stop)
-            if (!st.empty())
-                if (const auto p = t.find(st, from); p != std::string::npos) first = std::min(first, p);
-        stop_scan_ = t.size();
-        if (first != std::string::npos) {stop_at_ = first; return t.substr(0, first);}
-        return t;
+        const std::string_view raw(araw_);
+        if (stop_at_ == std::string::npos) {
+            const size_t from = stop_scan_ > hold_ ? stop_scan_ - hold_ : 0;
+            for (const auto & st : req_.stop)
+                if (!st.empty()) stop_at_ = std::min(stop_at_, raw.find(st, from));
+            stop_scan_ = raw.size();
+            if (stop_at_ != std::string::npos) {
+                done_ = true;
+                if (thinking_) alast_ = rstrip(raw, std::min(alast_, stop_at_));
+            }
+        }
+        const size_t end = std::min(raw.size(), stop_at_);
+        if (thinking_) return view(araw_, alead_, alast_);
+        if (req_.tools) return view(araw_, alead_, end);
+        return raw.substr(0, end);
     }
     size_t tool_delta_limit(std::string_view t, ToolOpenerScan &scan) const {
         // A possible stop suffix cannot disambiguate a tool marker: completing the stop would remove that suffix.

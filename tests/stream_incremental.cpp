@@ -153,6 +153,7 @@ int main() {
                                 StreamCase{frame + " \t\n", "Checking.", false},
                                 StreamCase{"Checking.\n< calls>< invoke name=\"ping\">< parameter name=\"text\" string=\"true\">test", "Checking.", false},
                                 StreamCase{frame + "< invoke name=\"write\">< parameter name=\"text\"", "Checking.", false},
+                                StreamCase{"Checking.\n< calls><", "Checking.", false},
                                 StreamCase{"Checking.\n< calls>< invoke", "Checking.", false},
                                 StreamCase{"Checking.\n< calls>< invSTOP tail", "Checking.", false, "STOP"},
                                 StreamCase{"The marker < calls>", "The marker < calls>", false},
@@ -176,6 +177,37 @@ int main() {
                         content == c.text && fin.text == content;
         if (!ok) {
             std::printf("DSML stream for %s: got content '%s' and finish '%s'\n", c.raw.c_str(), content.c_str(), fin.finish_reason.c_str());
+            ++final_failures;
+        }
+    }
+    struct StopCase { const char * answer, * expected; bool thinking = false; };
+    for (const StopCase &c : {StopCase{"\n\n< calls> is literal.", ""},
+                              StopCase{"\n\n< calls> is literal.", "", true},
+                              StopCase{"  Ordinary prose.\n\nIgnore this.", "Ordinary prose."},
+                              StopCase{"  Ordinary prose.", "Ordinary prose."}}) {
+        auto gen = bytes(c.answer);
+        if (c.thinking) gen.insert(gen.begin(), 257);
+        tqserve::ChatRequest req;
+        req.chat = req.tools = true;
+        req.thinking = c.thinking;
+        req.stop = {"\n\n"};
+        req.max_tokens = uint32_t(gen.size());
+        std::string content, reference;
+        tqserve::StreamWriter writer(tok, req, "m", [&](const std::string & s) { append_content(content, s, true); return true; });
+        tqserve::StreamWriter oracle(tok, req, "m", [&](const std::string & s) { append_content(reference, s, true); return true; });
+        std::vector<uint32_t> fed;
+        for (auto id : gen) {
+            fed.push_back(id);
+            writer.update(fed);
+            oracle.update_reference(fed);
+        }
+        tqserve::DecodeResult fin;
+        tqserve::finish(tok, req, gen, fin);
+        writer.close(fin);
+        oracle.close(fin);
+        if (content != c.expected || reference != content || fin.text != content) {
+            std::printf("Stop text mismatch (thinking=%d): stream '%s', reference '%s', final '%s', expected '%s'\n",
+                        int(c.thinking), content.c_str(), reference.c_str(), fin.text.c_str(), c.expected);
             ++final_failures;
         }
     }

@@ -100,9 +100,9 @@ int main() {
         expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Checking.",
                "DSML: a closed invocation alone is not a closed envelope");
     }
-    {
+    for (const std::string tail : {"<", "< invoke"}) {
         tqserve::DecodeResult r;
-        r.text = "Checking.\n< calls>< invoke";
+        r.text = "Checking.\n< calls>" + tail;
         tqserve::extract_tool_calls(r);
         expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Checking.",
                "DSML: an envelope cut before its first invocation discards the markup");
