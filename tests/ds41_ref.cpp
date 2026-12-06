@@ -1578,8 +1578,9 @@ void test_cuda_prefix_options(const std::string &path) {
 void test_cuda_split_cancel(const std::string &iq_path, int port) {
     const auto g = gguf_open(iq_path);
     const auto cfg = ds41_parse_config(g);
-    // 4160 tokens > kDs41PrefillMax (4096) -> 2 genuine windows (4096 + 64) on 2-GPU layer-major!
-    std::vector<uint32_t> ids_mw(4160), ids_lm(136), ids_ch(48);
+    // The prefill window is rounded down to whole chunks, so a full prompt at this context spans multiple windows.
+    constexpr uint32_t context = 312;
+    std::vector<uint32_t> ids_mw(context), ids_lm(136), ids_ch(48);
     for (size_t i = 0; i < ids_mw.size(); ++i) ids_mw[i] = uint32_t((i * 11 + 5) % cfg.vocab);
     for (size_t i = 0; i < ids_lm.size(); ++i) ids_lm[i] = uint32_t((i * 7 + 3) % cfg.vocab);
     for (size_t i = 0; i < ids_ch.size(); ++i) ids_ch[i] = uint32_t((i * 5 + 2) % cfg.vocab);
@@ -1596,11 +1597,11 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
         follower.tp_peer = "127.0.0.1";
         const auto status = cudaSetDevice(1);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-        Model model(iq_path, "", 4224, 1, follower);
+        Model model(iq_path, "", context, 1, follower);
         model.follow();
     });
     {
-        Model model(iq_path, "", 4224, 1, options);
+        Model model(iq_path, "", context, 1, options);
         model.set_ignore_eos(true);
 
         // Baseline layer-major run + live progress check (must report intermediate layer progress < total and reach total)
@@ -1612,7 +1613,7 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
             });
             model.spec_begin(ids_lm, 2, 0);
         }
-        check(seen.size() >= 2 && seen.front() < ids_lm.size() && seen.back() == ids_lm.size(),
+        check(seen.size() >= 2 && seen.front() > 0 && seen.front() <= ids_lm.size() / cfg.n_layer && seen.back() == ids_lm.size(),
               "2-GPU layer-major active with per-layer progress reaching prompt size");
         std::vector<float> ref_logits;
         check(model.first_logits(ref_logits) && ref_logits.size() == size_t(cfg.vocab), "2-GPU baseline logits");
@@ -1620,11 +1621,15 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
         const auto ref_tokens = model.spec_tokens(0);
 
         // Cancel #1: multi-window pipelined cancel on 2 GPUs (Window 0 finishes on rank 0 -> NCCL relay -> cancel in Window 1!)
+        model.spec_abort(0);
+        uint32_t first_window_upper = 0;
         std::atomic<bool> in_win1{false};
         bool cancelled = false;
         try {
-            PrefillObservation obs([&](uint32_t done, uint32_t, uint32_t) {
-                if (done > 4096 && done < ids_mw.size()) in_win1.store(true, std::memory_order_relaxed);
+            PrefillObservation obs([&](uint32_t done, uint32_t total, uint32_t) {
+                // The first rank-0 layer reports floor(window / layers).
+                if (!first_window_upper) first_window_upper = (done + 1) * uint32_t(cfg.n_layer) - 1;
+                if (done > first_window_upper && done < total) in_win1.store(true, std::memory_order_relaxed);
             });
             PrefillCancellation cancel([&] { return in_win1.load(std::memory_order_relaxed); });
             model.spec_begin(ids_mw, 2, 0);
