@@ -1236,14 +1236,14 @@ int main(int argc, char ** argv) {
                     auto raw = [&](const std::string & d) { return send_all(client, d); };
                     if (api == tqserve::Api::Responses) { rsse = std::make_unique<tqserve::ResponsesSse>(name, raw); rsse->begin(); }
                     if (api == tqserve::Api::Messages) { msse = std::make_unique<tqserve::MessagesSse>(name, raw); msse->begin(); }
-                    std::atomic<bool> client_gone{false};
-                    tqserve::StreamHeartbeat heartbeat(std::chrono::seconds(5), [&] {
+                    auto client_gone = std::make_shared<std::atomic<bool>>(false);
+                    tqserve::StreamHeartbeat heartbeat(std::chrono::seconds(5), [&, client_gone] {
                         const bool ok = rsse ? rsse->heartbeat() : msse ? msse->heartbeat() : raw(": keepalive\n\n");
-                        if (!ok) client_gone.store(true, std::memory_order_relaxed);
+                        if (!ok) client_gone->store(true, std::memory_order_relaxed);
                         return ok;
                     });
-                    parsed.is_cancelled = [&client_gone, client] {
-                        return client_gone.load(std::memory_order_relaxed) || tqnet::peer_closed(client);
+                    parsed.is_cancelled = [client_gone, client] {
+                        return client_gone->load(std::memory_order_relaxed) || tqnet::peer_closed(client);
                     };
                     auto send = [&](const std::string & d) {
                         std::lock_guard<std::mutex> lk(heartbeat.lock());
@@ -1268,12 +1268,15 @@ int main(int argc, char ** argv) {
                         tqserve::StreamWriter w1(tokenizer, phase1, name, send);
                         auto first = run_stream(phase1, w1);
                         if (!first.error.empty()) w1.error(first.error);
-                        else if (first.finish_reason == "cancelled") {}
+                        else if (first.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
                         else if (first.finish_reason != "length") w1.close(first);
                         else {
                             const bool closed = !first.text.empty();
                             if (!closed) first.reasoning = tqserve::trim_incomplete_utf8(first.reasoning) + parsed.budget_message;
-                            w1.flush(first);
+                            if (!w1.flush(first)) {
+                                if (parsed.observation) parsed.observation->finish("cancelled");
+                                std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
+                            } else {
                             auto phase2 = parsed;
                             phase2.thinking = false;
                             phase2.continuation = 2;
@@ -1284,7 +1287,8 @@ int main(int argc, char ** argv) {
                             w2.mark_role_sent();
                             auto more = phase2.max_tokens > 0 ? run_stream(phase2, w2) : tqserve::DecodeResult{};
                             if (!more.error.empty()) w2.error(more.error);
-                            else if (more.finish_reason != "cancelled") {
+                            else if (more.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
+                            else {
                                 more.completion_tokens += first.completion_tokens;
                                 more.prefill_ms += first.prefill_ms;
                                 more.decode_ms += first.decode_ms;
@@ -1293,12 +1297,14 @@ int main(int argc, char ** argv) {
                                 more.prompt_tokens = first.prompt_tokens;
                                 w2.close(more);
                             }
+                            }
                         }
                     } else {
                         tqserve::StreamWriter out(tokenizer, parsed, name, send);
                         const auto generated = run_stream(parsed, out);
                         if (!generated.error.empty()) out.error(generated.error);
-                        else if (generated.finish_reason != "cancelled") out.close(generated);
+                        else if (generated.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
+                        else out.close(generated);
                         if (!prefill_ahead(generated) && !scheduler && generated.error.empty()) ahead_worker.post_drain();
                     }
                     if (!scheduler && model.available()) model.set_continuation(0);  // release a thinking budget's held phase 1 state
@@ -1366,6 +1372,7 @@ int main(int argc, char ** argv) {
                     if (!scheduler && model.available()) model.set_continuation(0);
                     if (generated.error.empty() && generated.finish_reason == "cancelled") {
                         if (parsed.observation) parsed.observation->finish("cancelled");
+                        std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
                         tqnet::close(client);
                         return;
                     }

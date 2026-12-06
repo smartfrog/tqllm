@@ -59,8 +59,9 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
         for (size_t i = 0; i < ids.size(); i += chunk) {
             const int n = int(std::min<size_t>(chunk, ids.size() - i));
             prefill_chunk(ids.data() + i, int(i / chunk), int(pos + i), n, false);
-            if ((!tp || tp->rank() == 0) && prefill_observer)
-                prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0);
+            if ((!tp || tp->rank() == 0) && prefill_observer) {
+                try { prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0); } catch (...) {}
+            }
         }
     }
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
@@ -81,8 +82,9 @@ void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int)
         for (size_t i = 0; i < ids.size(); i += chunk) {
             const int n = int(std::min<size_t>(chunk, ids.size() - i));
             pending_token = prefill_chunk(ids.data() + i, int(i / chunk), int(i), n, i + n == ids.size());
-            if ((!tp || tp->rank() == 0) && prefill_observer)
-                prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0);
+            if ((!tp || tp->rank() == 0) && prefill_observer) {
+                try { prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0); } catch (...) {}
+            }
         }
     }
     prefill_done = Clock::now();

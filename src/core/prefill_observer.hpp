@@ -23,6 +23,7 @@ struct PrefillCancelled : std::runtime_error {
 using PrefillCancelCheck = std::function<bool()>;
 inline thread_local PrefillCancelCheck prefill_cancel_check;
 inline bool prefill_cancelled() { return prefill_cancel_check && prefill_cancel_check(); }
+inline void throw_if_prefill_cancelled() { if (prefill_cancelled()) throw PrefillCancelled(); }
 // Scoped to the thread performing prefill, including the scheduler's engine thread.
 class PrefillCancellation {
     PrefillCancelCheck previous_;

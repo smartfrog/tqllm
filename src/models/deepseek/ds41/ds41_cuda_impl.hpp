@@ -239,6 +239,7 @@ struct Ds41Cuda final : Engine {
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr, bool cancellable = false);
     uint32_t prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample);
     uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample);
+    void finish_prefill_cancel(bool broadcast);
     void lap(Ds41Prof::Phase phase);
     ExpertCacheStats cache_stats() const { return bank ? bank->stats() : ExpertCacheStats{}; }
     void validate(const uint32_t *ids, uint32_t pos, size_t n) const;

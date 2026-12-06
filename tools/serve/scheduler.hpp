@@ -158,7 +158,20 @@ public:
                 seen = job->version;
                 ids = job->partial;
             }
-            if (!on_tokens(ids)) {
+            bool keep = false;
+            try {
+                keep = on_tokens(ids);
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    job->cancel.store(true, std::memory_order_relaxed);
+                    if (job->req.observation) job->req.observation->finish("cancelled");
+                }
+                std::unique_lock<std::mutex> lock(mutex_);
+                done_.wait(lock, [&] { return job->done; });
+                throw;
+            }
+            if (!keep) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 job->cancel.store(true, std::memory_order_relaxed);
                 if (job->req.observation) job->req.observation->finish("cancelled");
@@ -230,6 +243,7 @@ private:
             job->result.finish_reason = "length";
             std::fprintf(stderr, "tqserve: WARN slot %d: the answer was cut at %u tokens (out of K/V memory beside the other requests): finish_reason length\n", s, job->result.completion_tokens);
         }
+        if (job->cancel.load(std::memory_order_relaxed)) job->result.finish_reason = "cancelled";
         set_timings(job->result, st);
         {  // what the router reads: this slot now holds the conversation; measured rates for the cost model
             std::lock_guard<std::mutex> lock(mutex_);
@@ -253,7 +267,11 @@ private:
 
     // the engine forgets a failed request's slot (Engine::spec_abort): otherwise it still counts it as running, refuses
     // the next request for memory while the scheduler sees nothing to wait for, and that refusal becomes another 500
-    void abort_slot(int s) { try { model_.spec_abort(s); } catch (...) {} }
+    void abort_slot(int s) {
+        try { model_.spec_abort(s); }
+        catch (const std::exception & e) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed: %s\n", s, e.what()); }
+        catch (...) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed\n", s); }
+    }
     bool is_cancelled(int s) const {
         const auto & job = active_[size_t(s)];
         return job->cancel.load(std::memory_order_relaxed) ||

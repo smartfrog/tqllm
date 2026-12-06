@@ -1221,6 +1221,16 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
     }
 }
 
+inline void finish_cancelled(tqllm::Model * model, const ChatRequest & req, DecodeResult & result, bool abort_engine) {
+    if (abort_engine && model) {
+        try { model->spec_abort(0); }
+        catch (const std::exception & e) { std::fprintf(stderr, "tqserve: spec_abort after cancel failed: %s\n", e.what()); }
+        catch (...) { std::fprintf(stderr, "tqserve: spec_abort after cancel failed\n"); }
+    }
+    if (req.observation) req.observation->finish("cancelled");
+    result.finish_reason = "cancelled";
+}
+
 inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, const ChatRequest & req,
                             uint32_t context, bool & slot_started) {
     DecodeResult result;
@@ -1229,6 +1239,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     PreparedImages images;
     const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
+    if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
     if (req.observation) req.observation->prefill(result.prompt_tokens);
     slot_started = images.spans.empty();
     // verify path (quantized qwen35 GGUF): chunked prefill, then DFlash2 drafts or one verified token per step.
@@ -1243,16 +1254,14 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         try {
             tqllm::PrefillObservation progress(observe_prefill(req.observation));
             tqllm::PrefillCancellation cancel(req.is_cancelled);
-            if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
             if (!images.spans.empty()) model.set_prompt_images(images.spans);
             slot_started = true;
             model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
         } catch (const tqllm::PrefillCancelled &) {
-            try { model.spec_abort(0); } catch (...) {}
-            if (req.observation) req.observation->finish("cancelled");
-            result.finish_reason = "cancelled";
+            finish_cancelled(&model, req, result, true);
             return result;
         }
+        if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(&model, req, result, true); return result; }
         read_readouts(model, req, result);
         if (req.observation) req.observation->decoding();
         if (req.top_logprobs >= 0) {
@@ -1277,21 +1286,20 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     // engines with a chunked prompt path take all but the last token at once; the rest step token by token
     uint32_t next = 0;
     try {
-        tqllm::PrefillObservation progress(observe_prefill(req.observation));
         tqllm::PrefillCancellation cancel(req.is_cancelled);
-        if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
+        tqllm::throw_if_prefill_cancelled();
         if (prompt.size() < 2 || !model.prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0))
             for (uint32_t i = 0; i + 1 < prompt.size(); ++i) {
-                if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
+                tqllm::throw_if_prefill_cancelled();
                 model.forward(prompt[i], i, false);
             }
-        if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
+        tqllm::throw_if_prefill_cancelled();
         next = model.forward(prompt.back(), static_cast<uint32_t>(prompt.size() - 1), true);
     } catch (const tqllm::PrefillCancelled &) {
-        if (req.observation) req.observation->finish("cancelled");
-        result.finish_reason = "cancelled";
+        finish_cancelled(nullptr, req, result, false);
         return result;
     }
+    if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
     const auto t1 = std::chrono::steady_clock::now();
     if (req.observation) req.observation->decoding();
     result.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1790,21 +1798,22 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     PreparedImages images;
     const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
+    if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
     if (req.observation) req.observation->prefill(result.prompt_tokens);
     slot_started = images.spans.empty();
     model.set_sampling(req.temperature, req.top_p, req.top_k, req.seed, req.presence_penalty);
     if (!req.lora.empty()) model.set_lora(req.lora);
     model.set_penalties(req.repeat_penalty, req.frequency_penalty);
-        model.set_ignore_eos(req.ignore_eos);
-        model.set_continuation(req.continuation);
+    model.set_ignore_eos(req.ignore_eos);
+    model.set_continuation(req.continuation);
     // the prefill chooses the first token before its remaining work (MTP catch-up, bank refill): engines with the hook
     // stream it from there, the others right after spec_begin, so the time to first token is the prefill's
-    bool live = true, sent = false;
+    bool live = true, sent = false, aborted = false;
     auto send_first = [&] {
         if (sent) return; sent = true;
         if (const auto & first = model.spec_tokens(0); !first.empty()) {
             if (req.observation) req.observation->tokens(static_cast<uint32_t>(first.size()));
-            if (!on_tokens(first)) { if (req.observation) req.observation->finish("cancelled"); live = false; }
+            if (!on_tokens(first)) { if (req.observation) req.observation->finish("cancelled"); live = false; aborted = true; }
         } else sent = false;
     };
     try {
@@ -1812,16 +1821,14 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         model.set_first_token_hook(send_first);
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
         tqllm::PrefillCancellation cancel(req.is_cancelled);
-        if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
         slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
     } catch (const tqllm::PrefillCancelled &) {
-        try { model.spec_abort(0); } catch (...) {}
-        if (req.observation) req.observation->finish("cancelled");
-        result.finish_reason = "cancelled";
+        finish_cancelled(&model, req, result, true);
         return result;
     }
+    if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(&model, req, result, true); return result; }
     if (req.observation) req.observation->decoding();
     RepeatGuard guard;
     AnswerEnd end{answer_end_id(tokenizer, req)};
@@ -1831,11 +1838,12 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         if (req.observation) req.observation->tokens(static_cast<uint32_t>(ids.size()));
         if (guard.check(ids)) break;
         const bool ended = end.reached(tokenizer, ids);
-        if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); break; }
+        if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); aborted = true; break; }
         if (ended) break;
     }
     uint64_t st[5] = {};
     finish(tokenizer, req, model.spec_finish(st), result);
+    if (aborted) result.finish_reason = "cancelled";
     set_timings(result, st);
     return result;
 }

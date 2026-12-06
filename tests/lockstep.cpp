@@ -1,6 +1,6 @@
 // The layer split's call forwarding (src/engine/lockstep.hpp): rank 1 makes the calls rank 0 makes, with the same arguments.
-#include "../src/engine/lockstep.hpp"
-#include "../src/core/prefill_observer.hpp"
+#include "lockstep.hpp"
+#include "prefill_observer.hpp"
 
 #include <cstdio>
 #include <deque>
@@ -169,6 +169,36 @@ int main() {
     threw = false;
     try { bad_rank.follow(); } catch (const std::exception &) { threw = true; }
     check(threw && !bad_rank.available(), "unreadable image metadata closes the link and makes the engine unavailable");
+
+    // Malformed prefill_state and generate_spec frames must close the link (not be treated as recoverable)
+    for (const auto bad_op : {tqllm::lockstep::Op::prefill_state, tqllm::lockstep::Op::generate_spec}) {
+        auto p = std::make_shared<Pipe>();
+        tqllm::LockstepEngine r(std::make_unique<Log>(), p, 1);
+        tqllm::lockstep::Writer(bad_op).put(uint64_t(0)).put(uint32_t(0)).put(uint32_t(0)).put(uint32_t(0)).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(threw && !r.available(), "malformed prefill_state / generate_spec frame closes the link");
+    }
+
+    // Pure-CPU PrefillCancellation scope checks (runs in CPU CI too)
+    {
+        check(!tqllm::prefill_cancelled(), "prefill_cancelled false by default");
+        bool trip = false;
+        tqllm::PrefillCancellation outer([&] { return trip; });
+        check(!tqllm::prefill_cancelled(), "outer cancel scope false");
+        {
+            tqllm::PrefillCancellation inner([] { return true; });
+            check(tqllm::prefill_cancelled(), "inner cancel scope overrides outer");
+            bool threw_cancel = false;
+            try { tqllm::throw_if_prefill_cancelled(); } catch (const tqllm::PrefillCancelled &) { threw_cancel = true; }
+            check(threw_cancel, "throw_if_prefill_cancelled throws PrefillCancelled");
+        }
+        check(!tqllm::prefill_cancelled(), "outer cancel scope restored");
+        trip = true;
+        check(tqllm::prefill_cancelled(), "outer cancel scope observes trip");
+    }
+    check(!tqllm::prefill_cancelled(), "prefill_cancelled cleared after scope exit");
     if (failures) { std::fprintf(stderr, "rank 0:\n%s\nrank 1:\n%s", l0->o.str().c_str(), l1->o.str().c_str()); return 1; }
     std::puts("lockstep: ok");
     return 0;

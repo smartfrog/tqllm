@@ -91,7 +91,8 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     const auto op = Op(r.get<uint32_t>());
     // The sender may already be waiting for this prefill operation. If decoding its arguments fails,
     // the follower must close the link instead of treating it as a symmetric engine failure.
-    recoverable = op != Op::prompt_images && op != Op::spec_begin;
+    recoverable = op != Op::prompt_images && op != Op::spec_begin &&
+                  op != Op::generate_spec && op != Op::prefill_state;
     switch (op) {
     case Op::stop: return false;
     case Op::step: {
