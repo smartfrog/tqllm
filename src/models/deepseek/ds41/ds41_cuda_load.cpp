@@ -3,7 +3,9 @@
 #include "dequant.hpp"
 #include "device_caps.hpp"
 #include "expert_bank_plan.hpp"
+#include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
+#include "tp_comm.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -73,7 +75,8 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
       max_compressed(std::any_of(cfg.compress_ratios.begin(), cfg.compress_ratios.end(),
                                 [](int ratio) { return ratio == 1; }) ? int(ctx) : int(ctx / 2)),
       block_stride(cfg.candidate_block_size > 0 ? (max_compressed + cfg.candidate_block_size - 1) / cfg.candidate_block_size : 0),
-      incoming(ds41_cut(cfg, lo)), outgoing(ds41_cut(cfg, hi)) {
+      incoming(ds41_cut(cfg, lo)), outgoing(ds41_cut(cfg, hi)),
+      index_group(std::min(chunk, kDs41IndexGroup)) {
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
     cudaStream_t new_stream = nullptr;
@@ -88,6 +91,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     load_weights(g);
     allocate_state();
     setup_experts(g, expert_budget, keep_free);
+    plan_layer_major();
     synchronize();
 }
 
@@ -242,6 +246,46 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
 }
 
+void Ds41Cuda::plan_layer_major() {
+    if (!bank) return;
+    tqllm_cuda::mmq_warm();
+    size_t free = 0, total = 0;
+    ds41_check(cudaMemGetInfo(&free, &total), "sizing layer-major prefill");
+    // Expert banks are allocated lazily on first use, so subtract their full planned footprint.
+    const size_t post_bank = free > expert_bytes ? free - expert_bytes : 0;
+    const size_t margin = size_t(384) << 20;
+    const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used;
+    const int max_slots = bank->slots();
+    const int batch_cap = std::min(kDs41BatchAssign, kDs41PrefillMax * K);
+    const size_t mq_x_b = (H % 128 == 0) ? tqllm_cuda::mmq_act_bytes(batch_cap, H) : 0;
+    const size_t mq_a_b = (F % 128 == 0) ? tqllm_cuda::mmq_act_bytes(batch_cap, F) : 0;
+    const size_t batch_bytes =
+        size_t(batch_cap) * (size_t(H) * 4 + size_t(F) * 6 + sizeof(int)) + mq_x_b + mq_a_b +
+        size_t(max_slots + batch_cap) * sizeof(int2) + size_t(max_slots) * sizeof(int) +
+        size_t(max_slots) * size_t(std::min(kDs41PrefillMax, batch_cap)) * sizeof(int);
+    const size_t per_tok =
+        size_t(hc * H + H) * sizeof(float) + size_t(H) * sizeof(__half) +
+        size_t(hc + hc + hc * hc) * sizeof(float) + size_t(K) * (2 * sizeof(int) + sizeof(float)) +
+        size_t(cfg.indexer_top_k + 1) * sizeof(int) + size_t(block_stride);
+    int mine = 0;
+    if (post_bank > margin + batch_bytes && per_tok > 0) {
+        const size_t fit = (post_bank - margin - batch_bytes) / per_tok;
+        const size_t capped = std::min<size_t>({fit, size_t(capacity), size_t(kDs41PrefillMax)});
+        mine = int((capped / size_t(chunk)) * size_t(chunk));
+        if (mine < 2 * chunk) mine = 0;
+    }
+    if (tp) {
+        std::vector<int32_t> all(size_t(tp->world()), 0);
+        const int32_t local_win = mine;
+        tp->ctl_all_gather(&local_win, all.data(), sizeof local_win);
+        for (int32_t w : all) mine = std::min(mine, int(w));
+    }
+    pf_window = mine;
+    if (pf_window >= 2 * chunk)
+        std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill window %d tokens (MMQ grouped experts)\n",
+                     lo, hi - 1, pf_window);
+}
+
 void Ds41Cuda::allocate_state() {
     const int H = cfg.hidden, hc = cfg.hc_mult, D = cfg.head_dim, heads = cfg.n_heads;
     const int index_d = cfg.indexer_head_dim, index_h = cfg.indexer_heads;
@@ -282,7 +326,8 @@ void Ds41Cuda::allocate_state() {
     host_rows.resize(size_t(chunk) * std::max(hc * H, engram_width));
     latent = alloc(chunk * D); comp_values = alloc(chunk * D); comp_gates = alloc(chunk * D);
     ik = alloc(chunk * index_d); iq = alloc(size_t(chunk) * index_h * index_d); iw = alloc(chunk * index_h);
-    index_scores = alloc(size_t(chunk) * max_compressed); block_max = alloc(size_t(chunk) * block_stride);
+    index_scores = alloc(size_t(index_group) * max_compressed);
+    block_max = alloc(size_t(index_group) * block_stride);
     candidates = alloc<uint8_t>(size_t(chunk) * block_stride);
     topk_ids = alloc<int>(chunk * cfg.indexer_top_k); topk_counts = alloc<int>(chunk);
     route_scores = alloc(chunk * cfg.n_experts); route_weights = alloc(assign);

@@ -15,6 +15,9 @@
 namespace tqllm {
 
 inline constexpr int kDs41Chunk = 64;
+inline constexpr int kDs41IndexGroup = 16;
+inline constexpr int kDs41PrefillMax = 4096;
+inline constexpr int kDs41BatchAssign = 4096;
 
 void ds41_check(cudaError_t status, const char *what);
 
@@ -86,6 +89,7 @@ struct Ds41Cuda final : Engine {
     const bool reference_quant;
     const int chunk, ring_rows, max_compressed, block_stride;
     const Ds41Cut incoming, outgoing;
+    int index_group = 0, pf_window = 0;
     uint32_t eos_id = 0, position = 0, pending_token = 0, generation_limit = 0;
     bool valid = true, ignore_eos = false, first_logits_ready = false;
     std::vector<uint32_t> generated;
@@ -130,14 +134,21 @@ struct Ds41Cuda final : Engine {
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
+    void plan_layer_major();
     void allocate_state();
     void project(const Mat &w, const float *input, float *output, int n);
+    void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
     void prepare(const Ds41Mhc &w, int n);
+    void attention_at(const Ds41Layer &w, int layer, int pos, int n,
+                      int *tk_ids, int *tk_counts, uint8_t *cand);
     void attention(const Ds41Layer &w, int layer, int pos, int n);
     void compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n);
     void moe(const Ds41Layer &w, int layer, int n);
+    void relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
+                       float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand);
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr);
+    uint32_t prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample);
     uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample);
     void lap(Ds41Prof::Phase phase);
     ExpertCacheStats cache_stats() const { return bank ? bank->stats() : ExpertCacheStats{}; }

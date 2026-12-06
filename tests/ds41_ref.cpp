@@ -1124,6 +1124,20 @@ void test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier) {
     const auto expected = cpu.forward_sequence({ids.begin(), ids.end()});
     compare_gpu(gpu_logits(*bounded), expected.data() + (ids.size() - 1) * cfg.vocab, 0.02f,
                 "IQ1_S/IQ2_XXS CPU -> CUDA logits");
+
+    // Layer-major MMQ grouped prefill (N > kDs41Chunk = 64) with bounded vs full bank parity and CPU check.
+    auto lm_bounded = make_ds41_engine(g, cfg, 192, range, {}, cfg.n_layer * cfg.n_experts_used * one_slot, false);
+    auto lm_full = make_ds41_engine(g, cfg, 192, range, {}, cfg.n_layer * cfg.n_experts * one_slot, false);
+    std::vector<uint32_t> long_ids(136);
+    for (size_t i = 0; i < long_ids.size(); ++i) long_ids[i] = uint32_t((i * 7 + i / 5 + 3) % cfg.vocab);
+    lm_bounded->spec_begin(long_ids, 1, 0);
+    lm_full->spec_begin(long_ids, 1, 0);
+    const auto b_lg = gpu_logits(*lm_bounded);
+    const auto f_lg = gpu_logits(*lm_full);
+    compare_gpu(b_lg, f_lg.data(), 1e-4f, "IQ1_S/IQ2_XXS layer-major bounded vs full bank logits");
+    const auto lm_cpu = cpu.forward_sequence({long_ids.begin(), long_ids.end()});
+    compare_gpu(b_lg, lm_cpu.data() + (long_ids.size() - 1) * cfg.vocab, 0.03f,
+                "IQ1_S/IQ2_XXS layer-major CPU -> CUDA logits");
 }
 
 void test_cuda_split(const std::string &path, uint32_t cut, int port) {
