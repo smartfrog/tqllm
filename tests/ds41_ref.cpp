@@ -22,6 +22,8 @@
 #include "ds41_cuda.hpp"
 #include "ds41_split.hpp"
 #include "engine.hpp"
+#include "prefill_observer.hpp"
+#include <atomic>
 #include <future>
 #endif
 
@@ -1345,6 +1347,156 @@ void test_cuda_split_iq(const std::string &path, uint32_t cut, int port) {
     peer.get();
 }
 
+void test_cuda_cancel_and_progress(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    auto engine = make_ds41_engine(g, cfg, 384, {0, uint32_t(cfg.n_layer)}, {}, 0, true);
+    check(ds41_prefill_window(*engine) >= 128, "single-GPU cancel test has layer-major enabled");
+    engine->set_ignore_eos(true);
+
+    // 1. Layer-major path (136 tokens > 64): progress reporting, mid-layer cancel, refusal to continue, exact recovery.
+    std::vector<uint32_t> ids_lm(136);
+    for (size_t i = 0; i < ids_lm.size(); ++i) ids_lm[i] = uint32_t((i * 5 + 3) % cfg.vocab);
+    std::vector<std::pair<uint32_t, uint32_t>> events;
+    {
+        PrefillObservation obs([&](uint32_t done, uint32_t total, uint32_t cached) {
+            check(cached == 0 && total == ids_lm.size() && done <= total, "layer-major progress bounds");
+            events.push_back({done, total});
+        });
+        engine->spec_begin(ids_lm, 2, 0);
+    }
+    check(!events.empty() && events.back().first == ids_lm.size(), "layer-major progress reaches prompt size");
+    for (size_t i = 1; i < events.size(); ++i)
+        check(events[i].first >= events[i - 1].first, "layer-major progress monotonic");
+    const auto ref_lm_logits = gpu_logits(*engine);
+    check(engine->spec_advance(), "layer-major baseline advance");
+    const auto ref_lm_tokens = engine->spec_tokens(0);
+
+    int checks = 0;
+    bool cancelled = false;
+    try {
+        PrefillCancellation cancel([&] { return ++checks >= 4; });
+        engine->spec_begin(ids_lm, 2, 0);
+    } catch (const PrefillCancelled &) {
+        cancelled = true;
+    }
+    check(cancelled, "single-GPU layer-major prefill throws PrefillCancelled");
+    check_throws([&] { (void)engine->step(ids_lm[0], 1, true, nullptr); },
+                 "cancelled single-GPU engine refuses continuation at pos > 0");
+    engine->spec_abort(0);
+    engine->spec_begin(ids_lm, 2, 0);
+    compare_gpu(gpu_logits(*engine), ref_lm_logits.data(), 0.f, "single-GPU layer-major recovery logits");
+    check(engine->spec_advance() && engine->spec_tokens(0) == ref_lm_tokens, "single-GPU layer-major recovery decode");
+
+    // 2. Chunked path (48 tokens <= 64): progress reporting, mid-chunk cancel, exact recovery.
+    std::vector<uint32_t> ids_ch(48);
+    for (size_t i = 0; i < ids_ch.size(); ++i) ids_ch[i] = uint32_t((i * 7 + 1) % cfg.vocab);
+    events.clear();
+    {
+        PrefillObservation obs([&](uint32_t done, uint32_t total, uint32_t cached) {
+            check(cached == 0 && total == ids_ch.size() && done <= total, "chunked progress bounds");
+            events.push_back({done, total});
+        });
+        engine->spec_begin(ids_ch, 2, 0);
+    }
+    check(!events.empty() && events.back().first == ids_ch.size(), "chunked progress reaches prompt size");
+    const auto ref_ch_logits = gpu_logits(*engine);
+    check(engine->spec_advance(), "chunked baseline advance");
+    const auto ref_ch_tokens = engine->spec_tokens(0);
+
+    checks = 0;
+    cancelled = false;
+    try {
+        PrefillCancellation cancel([&] { return ++checks >= 3; });
+        engine->spec_begin(ids_ch, 2, 0);
+    } catch (const PrefillCancelled &) {
+        cancelled = true;
+    }
+    check(cancelled, "single-GPU chunked prefill throws PrefillCancelled");
+    engine->spec_abort(0);
+    engine->spec_begin(ids_ch, 2, 0);
+    compare_gpu(gpu_logits(*engine), ref_ch_logits.data(), 0.f, "single-GPU chunked recovery logits");
+    check(engine->spec_advance() && engine->spec_tokens(0) == ref_ch_tokens, "single-GPU chunked recovery decode");
+    std::fprintf(stderr, "ds41 test: single-GPU cancel & progress OK\n");
+}
+
+void test_cuda_split_cancel(const std::string &iq_path, int port) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    std::vector<uint32_t> ids_lm(136), ids_ch(48);
+    for (size_t i = 0; i < ids_lm.size(); ++i) ids_lm[i] = uint32_t((i * 7 + 3) % cfg.vocab);
+    for (size_t i = 0; i < ids_ch.size(); ++i) ids_ch[i] = uint32_t((i * 5 + 2) % cfg.vocab);
+
+    EngineOptions options;
+    options.split_layers = true;
+    options.tp_world = 2;
+    options.tp_port = port;
+    options.split_at = {3};
+    auto peer = std::async(std::launch::async, [&] {
+        EngineOptions follower = options;
+        follower.tp_rank = 1;
+        follower.tp_peer = "127.0.0.1";
+        const auto status = cudaSetDevice(1);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        Model model(iq_path, "", 192, 1, follower);
+        model.follow();
+    });
+    {
+        Model model(iq_path, "", 192, 1, options);
+        model.set_ignore_eos(true);
+
+        // Baseline layer-major run + live progress check
+        std::vector<uint32_t> seen;
+        {
+            PrefillObservation obs([&](uint32_t done, uint32_t total, uint32_t cached) {
+                check(cached == 0 && total == ids_lm.size() && done <= total, "2-GPU progress bounds");
+                seen.push_back(done);
+            });
+            model.spec_begin(ids_lm, 2, 0);
+        }
+        check(!seen.empty() && seen.back() == ids_lm.size(), "2-GPU layer-major progress reaches prompt size");
+        std::vector<float> ref_logits;
+        check(model.first_logits(ref_logits) && ref_logits.size() == size_t(cfg.vocab), "2-GPU baseline logits");
+        check(model.spec_advance(), "2-GPU baseline advance");
+        const auto ref_tokens = model.spec_tokens(0);
+
+        // Cancel #1: mid-layer on rank 0 during layer-major prefill
+        int checks = 0;
+        bool cancelled = false;
+        try {
+            PrefillCancellation cancel([&] { return ++checks >= 3; });
+            model.spec_begin(ids_lm, 2, 0);
+        } catch (const PrefillCancelled &) {
+            cancelled = true;
+        }
+        check(cancelled, "2-GPU layer-major prefill throws PrefillCancelled");
+        model.spec_abort(0);
+        check(model.available(), "2-GPU link stays alive after layer-major cancel");
+
+        // Cancel #2: mid-chunk on rank 0 during chunked prefill
+        checks = 0;
+        cancelled = false;
+        try {
+            PrefillCancellation cancel([&] { return ++checks >= 2; });
+            model.spec_begin(ids_ch, 2, 0);
+        } catch (const PrefillCancelled &) {
+            cancelled = true;
+        }
+        check(cancelled, "2-GPU chunked prefill throws PrefillCancelled");
+        model.spec_abort(0);
+        check(model.available(), "2-GPU link stays alive after chunked cancel");
+
+        // Recovery on the exact same 2-GPU session must be bit-exact
+        model.spec_begin(ids_lm, 2, 0);
+        std::vector<float> rec_logits;
+        check(model.first_logits(rec_logits) && rec_logits.size() == size_t(cfg.vocab), "2-GPU recovery logits");
+        compare_gpu(rec_logits, ref_logits.data(), 0.f, "2-GPU cancel recovery logits");
+        check(model.spec_advance() && model.spec_tokens(0) == ref_tokens, "2-GPU cancel recovery decode");
+    }
+    peer.get();
+    std::fprintf(stderr, "ds41 test: 2-GPU split cancel & recovery OK\n");
+}
+
 void test_cuda_split_options(const std::string &path, int port) {
     auto rank = [&](int id) {
         EngineOptions options;
@@ -1422,6 +1574,7 @@ int main() {
 #ifdef DS41_TEST_CUDA
     test_cuda_parity(g, cfg);
     const std::string iq_path = test_cuda_expert_budgets(tmp_dir, big_mult);
+    test_cuda_cancel_and_progress(iq_path);
     if (devices >= 2 && device_caps(1).mma_m16n8) {
         const int base_port = 30000 + int(os::process_id() % 20000);
         test_cuda_split(p1, 0, base_port);
@@ -1432,6 +1585,7 @@ int main() {
         test_cuda_split_iq(iq_path, 0, base_port + 5);
         test_cuda_split_iq(iq_path, 2, base_port + 6);
         test_cuda_split_iq(iq_path, 4, base_port + 7);
+        test_cuda_split_cancel(iq_path, base_port + 8);
     }
 #endif
     check(g.tensors.at("per_layer_token_embd.weight").type == GGML_MXFP8_BLK, "2-shard Engram type-43 -> MXFP8_BLK");

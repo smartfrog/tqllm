@@ -3,6 +3,7 @@
 #include "common_kernels.cuh"
 #include "ds41_kernels.cuh"
 #include "moe_common.cuh"
+#include "prefill_observer_cuda.hpp"
 #include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
 #include "tp_comm.hpp"
@@ -333,12 +334,23 @@ void Ds41Cuda::relay(const Ds41Cut &cut, bool send, int pos, int n) {
     relay_buffers(cut, send, pos, n, h, pre, topk_counts, topk_ids, candidates);
 }
 
-uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, float *capture) {
+uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, float *capture, bool cancellable) {
     const int H = cfg.hidden, hc = cfg.hc_mult;
     valid = false;
+    bool cancel_sent = false;
+    auto check_cancel = [&] {
+        if (!cancellable || (tp && tp->rank() != 0) || !prefill_cancelled()) return;
+        if (tp && !cancel_sent) {
+            const uint8_t f = 1;
+            tp->ctl_send(&f, 1);
+            cancel_sent = true;
+        }
+        throw PrefillCancelled();
+    };
     try {
         if (pos == 0) history.clear();
         if (lo == 0) {
+            check_cancel();
             const std::vector<int64_t> rows(ids, ids + n);
             embedding.gather_f32(rows.data(), n, host_rows.data(), reference_quant);
             for (int t = n - 1; t >= 0; --t)
@@ -352,6 +364,11 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             ds41_init_pre(pre, hc, n, s());
             lap(Ds41Prof::embed);
         } else {
+            if (cancellable && tp) {
+                uint8_t cancelled = 0;
+                tp->ctl_recv(&cancelled, 1);
+                if (cancelled) throw PrefillCancelled();
+            }
             relay(incoming, false, pos, n);
             lap(Ds41Prof::relay_wait);
         }
@@ -369,6 +386,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             }
         }
         for (int l = lo; l < hi; ++l) {
+            check_cancel();
             const auto &w = local[l - lo];
             if (w.engram_gate) {
                 const int cols = cfg.engram_cols, count = n * cols;
@@ -395,6 +413,12 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                 ds41_check(cudaMemcpyAsync(capture + size_t(l) * H, x, H * sizeof(float), cudaMemcpyDeviceToHost, s()),
                            "capturing hidden state");
             }
+        }
+        check_cancel();
+        if (cancellable && tp && tp->rank() == 0 && !cancel_sent) {
+            const uint8_t f = 0;
+            tp->ctl_send(&f, 1);
+            cancel_sent = true;
         }
         if (hi < cfg.n_layer) {
             relay(outgoing, true, pos, n);
@@ -428,6 +452,12 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
         position = uint32_t(pos + n);
         valid = true;
         return uint32_t(next);
+    } catch (const PrefillCancelled &) {
+        if (s()) cudaStreamSynchronize(s());
+        valid = false;
+        generated.clear();
+        first_logits_ready = false;
+        throw;
     } catch (...) {
         if (tp) tp->shutdown();
         throw;
@@ -505,8 +535,19 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
         const bool is_last = off + n == total;
         if (prof.on) prof.begin_chunk(cache_stats());
         valid = false;
+        bool cancel_sent = false;
+        auto check_cancel = [&] {
+            if ((tp && tp->rank() != 0) || !prefill_cancelled()) return;
+            if (tp && !cancel_sent) {
+                const uint8_t f = 1;
+                tp->ctl_send(&f, 1);
+                cancel_sent = true;
+            }
+            throw PrefillCancelled();
+        };
             if (wpos == 0) history.clear();
             if (lo == 0) {
+                check_cancel();
                 for (int d = 0; d < n; d += chunk) {
                     const int nd = std::min(chunk, n - d);
                     const std::vector<int64_t> rows(ids + off + d, ids + off + d + nd);
@@ -525,6 +566,11 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                 }
                 lap(Ds41Prof::embed);
             } else {
+                if (tp) {
+                    uint8_t cancelled = 0;
+                    tp->ctl_recv(&cancelled, 1);
+                    if (cancelled) throw PrefillCancelled();
+                }
                 relay_buffers(incoming, false, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand);
                 lap(Ds41Prof::relay_wait);
             }
@@ -544,6 +590,7 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
             }
 
             for (int l = lo; l < hi; ++l) {
+                check_cancel();
                 const auto &w = local[l - lo];
                 const int local_layer = l - lo;
                 if (w.engram_gate) {
@@ -727,6 +774,7 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                 }
 
                 for (size_t li = 0; li < lots.size(); ++li) {
+                    check_cancel();
                     const auto &lot = lots[li];
                     const auto phys = bank->prepare(local_layer, lot);
                     lap(Ds41Prof::load);
@@ -810,8 +858,18 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                 // Apply FFN mHC residual post across sub-chunks.
                 hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);
                 lap(Ds41Prof::expert);
+                if ((!tp || tp->rank() == 0) && prefill_observer) {
+                    const uint32_t layer_done = uint32_t(off) + uint32_t(uint64_t(n) * uint64_t(l - lo + 1) / uint64_t(cfg.n_layer));
+                    prefill_completed(s(), layer_done, uint32_t(total), 0);
+                }
             }
 
+            check_cancel();
+            if (tp && tp->rank() == 0 && !cancel_sent) {
+                const uint8_t f = 0;
+                tp->ctl_send(&f, 1);
+                cancel_sent = true;
+            }
             if (hi < cfg.n_layer) {
                 relay_buffers(outgoing, true, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand);
                 lap(Ds41Prof::relay_send);
@@ -835,6 +893,8 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                 }
                 ds41_check(cudaMemcpyAsync(&next, next_token, sizeof(int), cudaMemcpyDeviceToHost, s()), "reading greedy token");
             }
+            if (!tp || tp->rank() == 0)
+                prefill_completed(s(), uint32_t(off + n), uint32_t(total), 0);
             synchronize();
             lap(Ds41Prof::head);
             if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
@@ -843,6 +903,12 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
             if (prof.on) prof.end_chunk(tp ? tp->rank() : 0, widx, wpos, n, cache_stats());
             if (do_sample) final_next = uint32_t(next);
     }
+    } catch (const PrefillCancelled &) {
+        if (s()) cudaStreamSynchronize(s());
+        valid = false;
+        generated.clear();
+        first_logits_ready = false;
+        throw;
     } catch (...) {
         if (tp) tp->shutdown();
         throw;

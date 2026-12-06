@@ -1,5 +1,6 @@
 // The layer split's call forwarding (src/engine/lockstep.hpp): rank 1 makes the calls rank 0 makes, with the same arguments.
 #include "../src/engine/lockstep.hpp"
+#include "../src/core/prefill_observer.hpp"
 
 #include <cstdio>
 #include <deque>
@@ -67,7 +68,11 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
         o << '\n';
     }
     std::vector<uint32_t> spec_finish(uint64_t *) override { o << "finish\n"; return {7}; }
-    bool prefill_state(const std::vector<uint32_t> & t, uint32_t pos) override { o << "prefill " << t.size() << ' ' << pos << '\n'; return true; }
+    bool prefill_state(const std::vector<uint32_t> & t, uint32_t pos) override {
+        o << "prefill " << t.size() << ' ' << pos << '\n';
+        if (t.empty()) throw tqllm::PrefillCancelled();
+        return true;
+    }
     void set_full_logits(bool b) override { o << "full_logits " << b << '\n'; }
     bool kv_idle_step() override { o << "idle\n"; return false; }
     void synchronize() override {}
@@ -119,6 +124,9 @@ int main() {
     r0.commit(2);
     check(r0.step(9, 4, true, nullptr) == 10, "step result");
     r0.prefill_state(std::vector<uint32_t>(5000, 1), 12);
+    threw = false;
+    try { r0.prefill_state({}, 0); } catch (const tqllm::PrefillCancelled &) { threw = true; }
+    check(threw, "rank 0 propagates PrefillCancelled from prefill_state");
     r0.set_full_logits(true);
     r0.kv_idle_step();
     r0.spec_abort(1);

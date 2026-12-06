@@ -1,5 +1,6 @@
 #include "ds41_cuda_impl.hpp"
 
+#include "prefill_observer.hpp"
 #include "tp_comm.hpp"
 
 #include <algorithm>
@@ -26,9 +27,9 @@ void Ds41Cuda::lap(Ds41Prof::Phase phase) {
 }
 
 uint32_t Ds41Cuda::prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample) {
-    if (!prof.on) return forward(ids, pos, n, sample);
+    if (!prof.on) return forward(ids, pos, n, sample, nullptr, true);
     prof.begin_chunk(cache_stats());
-    const uint32_t next = forward(ids, pos, n, sample);
+    const uint32_t next = forward(ids, pos, n, sample, nullptr, true);
     prof.end_chunk(tp ? tp->rank() : 0, index, pos, n, cache_stats());
     return next;
 }
@@ -55,8 +56,12 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     if (use_layer_major(ids.size())) {
         prefill_layer_major(ids.data(), int(pos), int(ids.size()), false);
     } else {
-        for (size_t i = 0; i < ids.size(); i += chunk)
-            prefill_chunk(ids.data() + i, int(i / chunk), int(pos + i), int(std::min<size_t>(chunk, ids.size() - i)), false);
+        for (size_t i = 0; i < ids.size(); i += chunk) {
+            const int n = int(std::min<size_t>(chunk, ids.size() - i));
+            prefill_chunk(ids.data() + i, int(i / chunk), int(pos + i), n, false);
+            if ((!tp || tp->rank() == 0) && prefill_observer)
+                prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0);
+        }
     }
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
     return true;
@@ -76,6 +81,8 @@ void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int)
         for (size_t i = 0; i < ids.size(); i += chunk) {
             const int n = int(std::min<size_t>(chunk, ids.size() - i));
             pending_token = prefill_chunk(ids.data() + i, int(i / chunk), int(i), n, i + n == ids.size());
+            if ((!tp || tp->rank() == 0) && prefill_observer)
+                prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0);
         }
     }
     prefill_done = Clock::now();

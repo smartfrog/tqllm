@@ -134,7 +134,11 @@ struct Ds41Cuda final : Engine {
     bool incremental() const override { return true; }
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
     bool spec_advance() override;
-    void spec_abort(int) override { generated.clear(); }
+    void spec_abort(int) override {
+        generated.clear();
+        first_logits_ready = false;
+        valid = false;
+    }
     std::vector<uint32_t> spec_finish(uint64_t *stats) override;
     std::vector<uint32_t> generate_spec(const std::vector<uint32_t> &ids, uint32_t limit, int drafts, uint64_t *stats) override;
     const std::vector<uint32_t> &spec_tokens(int) const override { return generated; }
@@ -232,7 +236,7 @@ struct Ds41Cuda final : Engine {
     void relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
                        float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand);
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
-    uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr);
+    uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr, bool cancellable = false);
     uint32_t prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample);
     uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample);
     void lap(Ds41Prof::Phase phase);

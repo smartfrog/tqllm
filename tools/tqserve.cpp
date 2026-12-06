@@ -1211,7 +1211,8 @@ int main(int argc, char ** argv) {
                 // engine may prefill the reply as the client will return it while the server is idle (Engine::prefill_ahead; an
                 // engine that keeps no cache returns at once). Not for tool calls (the next request follows at once) or image prompts.
                 auto prefill_ahead = [&](const tqserve::DecodeResult & reply) {
-                    if ((!engine.prompt_cache && engine.prompt_cache_set) || scheduler || !chat || !reply.error.empty() || !reply.tool_calls.empty() || !parsed.images.empty()) return false;
+                    if ((!engine.prompt_cache && engine.prompt_cache_set) || scheduler || !chat || !reply.error.empty() ||
+                        reply.finish_reason == "cancelled" || !reply.tool_calls.empty() || !parsed.images.empty()) return false;
                     // rendered on the worker: a non-streamed reply is sent without waiting for it
                     ahead_worker.post([&tokenizer, &renderer, &default_kwargs, body = in, reply, max_tokens, system, reasoning, effort] {
                         const auto prefix = tqserve::next_prompt_prefix(body, reply, tqserve::returns_reasoning(body), max_tokens, system, reasoning,
@@ -1235,9 +1236,15 @@ int main(int argc, char ** argv) {
                     auto raw = [&](const std::string & d) { return send_all(client, d); };
                     if (api == tqserve::Api::Responses) { rsse = std::make_unique<tqserve::ResponsesSse>(name, raw); rsse->begin(); }
                     if (api == tqserve::Api::Messages) { msse = std::make_unique<tqserve::MessagesSse>(name, raw); msse->begin(); }
+                    std::atomic<bool> client_gone{false};
                     tqserve::StreamHeartbeat heartbeat(std::chrono::seconds(5), [&] {
-                        return rsse ? rsse->heartbeat() : msse ? msse->heartbeat() : raw(": keepalive\n\n");
+                        const bool ok = rsse ? rsse->heartbeat() : msse ? msse->heartbeat() : raw(": keepalive\n\n");
+                        if (!ok) client_gone.store(true, std::memory_order_relaxed);
+                        return ok;
                     });
+                    parsed.is_cancelled = [&client_gone, client] {
+                        return client_gone.load(std::memory_order_relaxed) || tqnet::peer_closed(client);
+                    };
                     auto send = [&](const std::string & d) {
                         std::lock_guard<std::mutex> lk(heartbeat.lock());
                         const bool ok = rsse ? rsse->feed(d) : msse ? msse->feed(d) : raw(d);
@@ -1261,6 +1268,7 @@ int main(int argc, char ** argv) {
                         tqserve::StreamWriter w1(tokenizer, phase1, name, send);
                         auto first = run_stream(phase1, w1);
                         if (!first.error.empty()) w1.error(first.error);
+                        else if (first.finish_reason == "cancelled") {}
                         else if (first.finish_reason != "length") w1.close(first);
                         else {
                             const bool closed = !first.text.empty();
@@ -1276,7 +1284,7 @@ int main(int argc, char ** argv) {
                             w2.mark_role_sent();
                             auto more = phase2.max_tokens > 0 ? run_stream(phase2, w2) : tqserve::DecodeResult{};
                             if (!more.error.empty()) w2.error(more.error);
-                            else {
+                            else if (more.finish_reason != "cancelled") {
                                 more.completion_tokens += first.completion_tokens;
                                 more.prefill_ms += first.prefill_ms;
                                 more.decode_ms += first.decode_ms;
@@ -1290,7 +1298,7 @@ int main(int argc, char ** argv) {
                         tqserve::StreamWriter out(tokenizer, parsed, name, send);
                         const auto generated = run_stream(parsed, out);
                         if (!generated.error.empty()) out.error(generated.error);
-                        else out.close(generated);
+                        else if (generated.finish_reason != "cancelled") out.close(generated);
                         if (!prefill_ahead(generated) && !scheduler && generated.error.empty()) ahead_worker.post_drain();
                     }
                     if (!scheduler && model.available()) model.set_continuation(0);  // release a thinking budget's held phase 1 state
@@ -1299,6 +1307,7 @@ int main(int argc, char ** argv) {
                     tqnet::close(client);
                     return;
                 } else {
+                    parsed.is_cancelled = [client] { return tqnet::peer_closed(client); };
                     auto run = [&](const tqserve::ChatRequest & r) {
                         bool slot_started = false;
                         auto result = guarded([&] {
@@ -1316,7 +1325,10 @@ int main(int argc, char ** argv) {
                             one.prompt_ids = parsed.batch_prompts[k];
                             one.readouts = parsed.batch_readouts[k];
                             batch.push_back(run(one));
-                            if (!batch.back().error.empty()) generated = batch.back();
+                            if (!batch.back().error.empty() || batch.back().finish_reason == "cancelled") {
+                                generated = batch.back();
+                                break;
+                            }
                         }
                     } else if (parsed.thinking && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
                         // thinking budget (Qwen's method): think for at most N tokens; if the block is still open, close it with
@@ -1352,6 +1364,11 @@ int main(int argc, char ** argv) {
                         if (generated.error.empty()) post_reply = generated;
                     }
                     if (!scheduler && model.available()) model.set_continuation(0);
+                    if (generated.error.empty() && generated.finish_reason == "cancelled") {
+                        if (parsed.observation) parsed.observation->finish("cancelled");
+                        tqnet::close(client);
+                        return;
+                    }
                     if (!generated.error.empty()) {
                         status = generated.error.rfind(kFailed, 0) == 0 ? 500 : 400;
                         body = tqserve::json_error(generated.error, status == 500 ? "server_error" : "invalid_request_error");

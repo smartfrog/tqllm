@@ -213,6 +213,7 @@ inline std::map<std::string, std::set<std::string>> tool_string_params(const tql
 }
 struct ChatRequest {
     std::shared_ptr<Monitor::Request> observation;  // server-owned counters; never parsed from client JSON
+    std::function<bool()> is_cancelled;             // server-owned disconnect check; never parsed from client JSON
     std::string prompt_text;
     std::vector<uint32_t> prompt_ids;  // /v1/completions "prompt" given as token ids (OpenAI): used as they are
     std::vector<std::string> stop;
@@ -1239,10 +1240,19 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         model.set_ignore_eos(req.ignore_eos);
         model.set_continuation(req.continuation);
         begin_readouts(model, req);
-        { tqllm::PrefillObservation progress(observe_prefill(req.observation));
-        if (!images.spans.empty()) model.set_prompt_images(images.spans);
-        slot_started = true;
-        model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
+        try {
+            tqllm::PrefillObservation progress(observe_prefill(req.observation));
+            tqllm::PrefillCancellation cancel(req.is_cancelled);
+            if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
+            if (!images.spans.empty()) model.set_prompt_images(images.spans);
+            slot_started = true;
+            model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
+        } catch (const tqllm::PrefillCancelled &) {
+            try { model.spec_abort(0); } catch (...) {}
+            if (req.observation) req.observation->finish("cancelled");
+            result.finish_reason = "cancelled";
+            return result;
+        }
         read_readouts(model, req, result);
         if (req.observation) req.observation->decoding();
         if (req.top_logprobs >= 0) {
@@ -1265,9 +1275,23 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     if (!req.readouts.empty()) throw std::runtime_error("readouts need the verify path (a quantized GGUF model)");
     const auto t0 = std::chrono::steady_clock::now();
     // engines with a chunked prompt path take all but the last token at once; the rest step token by token
-    if (prompt.size() < 2 || !model.prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0))
-        for (uint32_t i = 0; i + 1 < prompt.size(); ++i) model.forward(prompt[i], i, false);
-    uint32_t next = model.forward(prompt.back(), static_cast<uint32_t>(prompt.size() - 1), true);
+    uint32_t next = 0;
+    try {
+        tqllm::PrefillObservation progress(observe_prefill(req.observation));
+        tqllm::PrefillCancellation cancel(req.is_cancelled);
+        if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
+        if (prompt.size() < 2 || !model.prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0))
+            for (uint32_t i = 0; i + 1 < prompt.size(); ++i) {
+                if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
+                model.forward(prompt[i], i, false);
+            }
+        if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
+        next = model.forward(prompt.back(), static_cast<uint32_t>(prompt.size() - 1), true);
+    } catch (const tqllm::PrefillCancelled &) {
+        if (req.observation) req.observation->finish("cancelled");
+        result.finish_reason = "cancelled";
+        return result;
+    }
     const auto t1 = std::chrono::steady_clock::now();
     if (req.observation) req.observation->decoding();
     result.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1783,12 +1807,21 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
             if (!on_tokens(first)) { if (req.observation) req.observation->finish("cancelled"); live = false; }
         } else sent = false;
     };
-    {   struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model};
+    try {
+        struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model};
         model.set_first_token_hook(send_first);
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
+        tqllm::PrefillCancellation cancel(req.is_cancelled);
+        if (tqllm::prefill_cancelled()) throw tqllm::PrefillCancelled();
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
         slot_started = true;
-        model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
+        model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
+    } catch (const tqllm::PrefillCancelled &) {
+        try { model.spec_abort(0); } catch (...) {}
+        if (req.observation) req.observation->finish("cancelled");
+        result.finish_reason = "cancelled";
+        return result;
+    }
     if (req.observation) req.observation->decoding();
     RepeatGuard guard;
     AnswerEnd end{answer_end_id(tokenizer, req)};

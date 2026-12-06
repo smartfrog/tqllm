@@ -110,7 +110,10 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     case Op::generate_spec: {
         const auto p = r.vec<uint32_t>();
         const auto count = r.get<uint32_t>();
-        e.generate_spec(p, count, r.get<int32_t>(), nullptr);
+        const auto drafts = r.get<int32_t>();
+        if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
+        recoverable = true;
+        e.generate_spec(p, count, drafts, nullptr);
         break;
     }
     case Op::ignore_eos: e.set_ignore_eos(r.get<uint8_t>() != 0); break;
@@ -154,7 +157,10 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     }
     case Op::prefill_state: {
         const auto t = r.vec<uint32_t>();
-        e.prefill_state(t, r.get<uint32_t>());
+        const auto pos = r.get<uint32_t>();
+        if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
+        recoverable = true;
+        e.prefill_state(t, pos);
         break;
     }
     case Op::full_logits: e.set_full_logits(r.get<uint8_t>() != 0); break;
