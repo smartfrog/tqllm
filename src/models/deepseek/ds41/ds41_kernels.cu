@@ -1,0 +1,391 @@
+#include "ds41_kernels.cuh"
+#include "common_kernels.cuh"
+
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace tqllm_cuda {
+namespace {
+
+constexpr int kMaxHc = 16;
+
+__device__ __forceinline__ double warp_sum_f64(double v) {
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ double block_sum_f64(double v, double * red) {
+    v = warp_sum_f64(v);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nw = blockDim.x >> 5;
+    __syncthreads();
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    double t = lane < nw ? red[lane] : 0.0;
+    return warp_sum_f64(t);
+}
+
+__device__ __forceinline__ float round_e4m3fn_dev(float x) {
+    if (!isfinite(x)) return x;
+    const float ax = fminf(fabsf(x), 448.0f);
+    float best = 0.0f;
+    if (ax >= ldexpf(1.0f, -6)) {
+        int exp = 0;
+        (void)frexpf(ax, &exp);
+        const int e = exp - 1;
+        const float q = rintf(ldexpf(ax, 3 - e));
+        best = fminf(ldexpf(q, e - 3), 448.0f);
+    } else {
+        const float q = rintf(ldexpf(ax, 9));
+        best = ldexpf(q, -9);
+    }
+    return copysignf(best, x);
+}
+
+__device__ __forceinline__ float round_e2m1_dev(float x) {
+    static constexpr float kGrid[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float a = fabsf(x);
+    int best = 0;
+    float best_d = fabsf(a - kGrid[0]);
+    for (int i = 1; i < 8; ++i) {
+        const float d = fabsf(a - kGrid[i]);
+        if (d < best_d || (d == best_d && (best & 1) == 1)) {
+            best = i;
+            best_d = d;
+        }
+    }
+    return copysignf(kGrid[best], x);
+}
+
+__global__ void k_init_pre(float * pre, int hc, int T) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * hc) return;
+    pre[idx] = (idx % hc) == 0 ? 1.0f : 0.0f;
+}
+
+__global__ void k_hc_pre(const float * h, const float * pre, float * out, int hc, int H, int T) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(T) * H) return;
+    const int t = int(idx / size_t(H));
+    const int d = int(idx % size_t(H));
+    const float * pt = pre + size_t(t) * hc;
+    const float * ht = h + size_t(t) * hc * H + d;
+    float acc = 0.0f;
+    for (int s = 0; s < hc; ++s) acc += pt[s] * ht[size_t(s) * H];
+    out[idx] = acc;
+}
+
+__global__ void k_hc_mixes(const float * h, const float * raw_mix, const float * scale, const float * base,
+                           float * pre_out, float * post_out, float * comb_out,
+                           int hc, int H, int iters, float rms_eps, float hc_eps) {
+    __shared__ double red[32];
+    const int t = blockIdx.x;
+    const size_t hc_dim = size_t(hc) * H;
+    const float * ht = h + size_t(t) * hc_dim;
+    double ss = 0.0;
+    for (size_t i = threadIdx.x; i < hc_dim; i += blockDim.x) {
+        const double v = double(ht[i]);
+        ss += v * v;
+    }
+    ss = block_sum_f64(ss, red);
+    if (threadIdx.x != 0) return;
+
+    const float inv = float(1.0 / sqrt(ss / double(hc_dim) + double(rms_eps)));
+    const int mix_dim = (2 + hc) * hc;
+    const float * mt = raw_mix + size_t(t) * mix_dim;
+    float * pre = pre_out + size_t(t) * hc;
+    float * post = post_out + size_t(t) * hc;
+    float * comb = comb_out + size_t(t) * hc * hc;
+
+    const float s0 = scale[0], s1 = scale[1], s2 = scale[2];
+    for (int i = 0; i < hc; ++i) {
+        pre[i] = common::sigm(mt[i] * inv * s0 + base[i]) + hc_eps;
+        post[i] = 2.0f * common::sigm(mt[hc + i] * inv * s1 + base[hc + i]);
+    }
+
+    float cmat[kMaxHc * kMaxHc];
+    for (int r = 0; r < hc; ++r) {
+        float m = -INFINITY;
+        for (int c = 0; c < hc; ++c) {
+            const float v = mt[2 * hc + r * hc + c] * inv * s2 + base[2 * hc + r * hc + c];
+            cmat[r * hc + c] = v;
+            if (v > m) m = v;
+        }
+        float sum = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            cmat[r * hc + c] = expf(cmat[r * hc + c] - m);
+            sum += cmat[r * hc + c];
+        }
+        for (int c = 0; c < hc; ++c) cmat[r * hc + c] = cmat[r * hc + c] / sum + hc_eps;
+    }
+
+    auto col_norm = [&]() {
+        for (int c = 0; c < hc; ++c) {
+            float sum = hc_eps;
+            for (int r = 0; r < hc; ++r) sum += cmat[r * hc + c];
+            for (int r = 0; r < hc; ++r) cmat[r * hc + c] /= sum;
+        }
+    };
+    auto row_norm = [&]() {
+        for (int r = 0; r < hc; ++r) {
+            float sum = hc_eps;
+            for (int c = 0; c < hc; ++c) sum += cmat[r * hc + c];
+            for (int c = 0; c < hc; ++c) cmat[r * hc + c] /= sum;
+        }
+    };
+    col_norm();
+    for (int it = 1; it < iters; ++it) {
+        row_norm();
+        col_norm();
+    }
+    for (int i = 0; i < hc * hc; ++i) comb[i] = cmat[i];
+}
+
+__global__ void k_hc_post(const float * y, const float * res, const float * post, const float * comb,
+                          float * out, int hc, int H, int T) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(T) * hc * H;
+    if (idx >= total) return;
+    const int d = int(idx % size_t(H));
+    const size_t tc = idx / size_t(H);
+    const int t = int(tc / size_t(hc));
+    const int c = int(tc % size_t(hc));
+    const float * ct = comb + size_t(t) * hc * hc;
+    const float * rt = res + size_t(t) * hc * H + d;
+    float acc = post[size_t(t) * hc + c] * y[size_t(t) * H + d];
+    for (int r = 0; r < hc; ++r) acc += ct[r * hc + c] * rt[size_t(r) * H];
+    out[idx] = acc;
+}
+
+__global__ void k_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
+                            int pos0, int pos_step, float sgn, int T) {
+    const int half = rd / 2;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(T) * rows_per_tok * half;
+    if (idx >= total) return;
+    const int i = int(idx % size_t(half));
+    const size_t tr = idx / size_t(half);
+    const int t = int(tr / size_t(rows_per_tok));
+    const float ang = float(pos0 + t * pos_step) * freqs[i];
+    float sv = 0.0f, cv = 0.0f;
+    sincosf(ang, &sv, &cv);
+    sv *= sgn;
+    float * tail = v + tr * size_t(stride_d) + (stride_d - rd);
+    const float x0 = tail[2 * i], x1 = tail[2 * i + 1];
+    tail[2 * i] = x0 * cv - x1 * sv;
+    tail[2 * i + 1] = x0 * sv + x1 * cv;
+}
+
+__global__ void k_fp8_round(float * data, size_t total_blocks) {
+    const size_t b = size_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (b >= total_blocks) return;
+    const int lane = threadIdx.x & 31;
+    float * p = data + b * 32;
+    const float x = p[lane];
+    float amax = fabsf(x);
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    amax = fmaxf(amax, 1e-4f);
+    const float s = exp2f(ceilf(log2f(amax / 448.0f)));
+    p[lane] = round_e4m3fn_dev(fminf(fmaxf(x / s, -448.0f), 448.0f)) * s;
+}
+
+__global__ void k_fp4_round(float * data, size_t total_blocks, int blk, bool e4m3_scale) {
+    const int blocks_per_warp = 32 / blk;
+    const size_t warp_id = size_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int sub = lane / blk;
+    const int off = lane % blk;
+    const size_t b = warp_id * size_t(blocks_per_warp) + size_t(sub);
+    const unsigned active = __ballot_sync(0xffffffffu, b < total_blocks);
+    if (b >= total_blocks) return;
+    float * p = data + b * size_t(blk);
+    const float x = p[off];
+    float amax = fabsf(x);
+    for (int o = blk >> 1; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(active, amax, o, blk));
+    const float s = e4m3_scale
+                        ? round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f)
+                        : exp2f(ceilf(log2f(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f)));
+    p[off] = round_e2m1_dev(fminf(fmaxf(x / s, -6.0f), 6.0f)) * s;
+}
+
+__global__ void k_compress_pairs(const float * kvc, const float * sc, const float * pend_kvc, const float * pend_sc,
+                                 int has_pend, float * out, int D, int n_pairs) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(n_pairs) * D) return;
+    const int p = int(idx / size_t(D));
+    const int d = int(idx % size_t(D));
+    const int i0 = 2 * p;
+    const int i1 = 2 * p + 1;
+    const float k0 = (has_pend && i0 == 0) ? pend_kvc[d] : kvc[size_t(i0 - has_pend) * D + d];
+    const float s0 = (has_pend && i0 == 0) ? pend_sc[d] : sc[size_t(i0 - has_pend) * D + d];
+    const float k1 = kvc[size_t(i1 - has_pend) * D + d];
+    const float s1 = sc[size_t(i1 - has_pend) * D + d];
+    const float m = fmaxf(s0, s1);
+    const float e0 = expf(s0 - m), e1 = expf(s1 - m);
+    out[idx] = (e0 * k0 + e1 * k1) / (e0 + e1);
+}
+
+__global__ void k_engram_apply(float * h, const float * kv, const float * egate,
+                               int hc, int H, float rms_eps, float inv_sqrt_h) {
+    __shared__ double red[32];
+    const int ts = blockIdx.x;
+    const int t = ts / hc;
+    const int s = ts % hc;
+    float * hs = h + size_t(ts) * H;
+    const float * kvt = kv + size_t(t) * (hc + 1) * H;
+    const float * ks = kvt + size_t(s) * H;
+    const float * val = kvt + size_t(hc) * H;
+    const float * wg = egate + size_t(s) * H;
+
+    double sh = 0.0, sk = 0.0, dot = 0.0;
+    for (int d = threadIdx.x; d < H; d += blockDim.x) {
+        const double hd = double(hs[d]);
+        const double kd = double(ks[d]);
+        sh += hd * hd;
+        sk += kd * kd;
+        dot += hd * double(wg[d]) * kd;
+    }
+    sh = block_sum_f64(sh, red);
+    sk = block_sum_f64(sk, red);
+    dot = block_sum_f64(dot, red);
+
+    const double rstd = (1.0 / sqrt(sh / double(H) + double(rms_eps))) *
+                        (1.0 / sqrt(sk / double(H) + double(rms_eps)));
+    const float dval = float(dot * rstd * double(inv_sqrt_h));
+    const float gate = common::sigm(copysignf(sqrtf(fmaxf(fabsf(dval), 1e-6f)), dval));
+
+    for (int d = threadIdx.x; d < H; d += blockDim.x) hs[d] += gate * val[d];
+}
+
+__device__ __forceinline__ float swiglu_clamp_val(float g, float u, float limit) {
+    if (limit > 1e-6f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+    }
+    return (g / (1.0f + expf(-g))) * u;
+}
+
+__global__ void k_swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out, int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2half(swiglu_clamp_val(__bfloat162float(g[i]), __bfloat162float(u[i]), limit));
+}
+
+__global__ void k_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out, int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = swiglu_clamp_val(g[i], u[i], limit);
+}
+
+__global__ void k_scale_f32(float * x, float scale, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= scale;
+}
+
+__global__ void k_scatter_cols(const float * in, int width, int total_out, int col_off, int T, float * out) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(T) * width) return;
+    const int t = int(idx / size_t(width));
+    const int j = int(idx % size_t(width));
+    out[size_t(t) * total_out + col_off + j] = in[idx];
+}
+
+}  // namespace
+
+void ds41_init_pre(float * pre, int hc, int T, cudaStream_t s) {
+    const int n = T * hc;
+    if (n <= 0) return;
+    k_init_pre<<<(n + 255) / 256, 256, 0, s>>>(pre, hc, T);
+}
+
+void ds41_hc_pre(const float * h, const float * pre, float * out, int hc, int H, int T, cudaStream_t s) {
+    const size_t n = size_t(T) * H;
+    if (!n) return;
+    k_hc_pre<<<unsigned((n + 255) / 256), 256, 0, s>>>(h, pre, out, hc, H, T);
+}
+
+void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, const float * base,
+                   float * pre_out, float * post_out, float * comb_out,
+                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s) {
+    if (T <= 0) return;
+    if (hc < 1 || hc > kMaxHc) throw std::runtime_error("ds41_hc_mixes: hc out of range");
+    k_hc_mixes<<<unsigned(T), 256, 0, s>>>(h, raw_mix, scale, base, pre_out, post_out, comb_out,
+                                           hc, H, iters, rms_eps, hc_eps);
+}
+
+void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
+                  float * out, int hc, int H, int T, cudaStream_t s) {
+    const size_t n = size_t(T) * hc * H;
+    if (!n) return;
+    k_hc_post<<<unsigned((n + 255) / 256), 256, 0, s>>>(y, res, post, comb, out, hc, H, T);
+}
+
+void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
+                    int pos0, int pos_step, bool inverse, int T, cudaStream_t s) {
+    const size_t n = size_t(T) * rows_per_tok * (rd / 2);
+    if (!n) return;
+    k_rope_tail<<<unsigned((n + 255) / 256), 256, 0, s>>>(v, rows_per_tok, stride_d, rd, freqs,
+                                                          pos0, pos_step, inverse ? -1.0f : 1.0f, T);
+}
+
+void ds41_fp8_round(float * data, int rows, int width, cudaStream_t s) {
+    if (rows <= 0 || width <= 0) return;
+    if (width % 32 != 0) throw std::runtime_error("ds41_fp8_round: width must be a multiple of 32");
+    const size_t blocks = size_t(rows) * size_t(width / 32);
+    const int warps_per_cta = 8;
+    k_fp8_round<<<unsigned((blocks + warps_per_cta - 1) / warps_per_cta), warps_per_cta * 32, 0, s>>>(data, blocks);
+}
+
+void ds41_fp4_round(float * data, int rows, int width, int blk, bool e4m3_scale, cudaStream_t s) {
+    if (rows <= 0 || width <= 0) return;
+    if ((blk != 16 && blk != 32) || width % blk != 0)
+        throw std::runtime_error("ds41_fp4_round: unsupported block size or unaligned width");
+    const size_t blocks = size_t(rows) * size_t(width / blk);
+    const int blocks_per_warp = 32 / blk;
+    const size_t warps = (blocks + size_t(blocks_per_warp) - 1) / size_t(blocks_per_warp);
+    const int warps_per_cta = 8;
+    k_fp4_round<<<unsigned((warps + warps_per_cta - 1) / warps_per_cta), warps_per_cta * 32, 0, s>>>(data, blocks, blk, e4m3_scale);
+}
+
+void ds41_compress_pairs(const float * kvc, const float * sc, const float * pend_kvc, const float * pend_sc,
+                         bool has_pend, float * out, int D, int T, cudaStream_t s) {
+    if (T <= 0) return;
+    const int total = (has_pend ? 1 : 0) + T;
+    const int n_pairs = total / 2;
+    if (n_pairs > 0) {
+        const size_t n = size_t(n_pairs) * D;
+        k_compress_pairs<<<unsigned((n + 255) / 256), 256, 0, s>>>(kvc, sc, pend_kvc, pend_sc,
+                                                                   has_pend ? 1 : 0, out, D, n_pairs);
+    }
+}
+
+void ds41_engram_apply(float * h, const float * kv, const float * egate,
+                       int hc, int H, float rms_eps, int T, cudaStream_t s) {
+    if (T <= 0 || hc <= 0) return;
+    k_engram_apply<<<unsigned(T * hc), 256, 0, s>>>(h, kv, egate, hc, H, rms_eps, 1.0f / std::sqrt(float(H)));
+}
+
+void ds41_swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out,
+                            int n, float limit, cudaStream_t s) {
+    if (n <= 0) return;
+    k_swiglu_clamp_bf16<<<unsigned((n + 255) / 256), 256, 0, s>>>(g, u, out, n, limit);
+}
+
+void ds41_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out,
+                                  int n, float limit, cudaStream_t s) {
+    if (n <= 0) return;
+    k_swiglu_clamp_f32_to_f32<<<unsigned((n + 255) / 256), 256, 0, s>>>(g, u, out, n, limit);
+}
+
+void ds41_scale_f32(float * x, float scale, int n, cudaStream_t s) {
+    if (n <= 0) return;
+    k_scale_f32<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, scale, n);
+}
+
+void ds41_scatter_cols(const float * in, int width, int total_out, int col_off, int T, float * out, cudaStream_t s) {
+    const size_t n = size_t(T) * width;
+    if (!n) return;
+    k_scatter_cols<<<unsigned((n + 255) / 256), 256, 0, s>>>(in, width, total_out, col_off, T, out);
+}
+
+}  // namespace tqllm_cuda

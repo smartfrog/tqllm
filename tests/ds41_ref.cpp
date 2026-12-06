@@ -16,6 +16,15 @@
 #include "platform/os_file.hpp"
 #include "tqllm/tokenizer.hpp"
 
+#ifdef DS41_TEST_CUDA
+#include "cuda_runtime.h"
+#include "device_caps.hpp"
+#include "ds41_cuda.hpp"
+#include "ds41_split.hpp"
+#include "engine.hpp"
+#include <future>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -866,9 +875,11 @@ void test_exact_numerics_and_rounding(const std::string & dir) {
 // Build a 2-shard 6-layer DS4.1 fixture:
 // - Shard 1: metadata + 0 tensors (matches real UD-IQ1_S layout!)
 // - Shard 2: all tensors, with Engram table as Unsloth type-43 MXFP8_BLK and routed experts on layer 0 as MXFP4!
+template<bool iq = false>
 std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult_over_2p53) {
-    constexpr int L = 6, H = 32, V = 24, nh = 4, D = 32, rd = 8, qr = 16, og = 2, orank = 8, hc = 4;
-    constexpr int idx_h = 2, idx_d = 32, E = 4, K = 2, F = 32, ngram = 4, e_heads = 2, e_hd = 32, e_cols = 6;
+    constexpr int L = 6, V = 24, nh = 4, D = 32, rd = 8, qr = 16, og = 2, orank = 8, hc = 4;
+    constexpr int idx_h = 2, idx_d = 32, E = 4, K = 2, ngram = 4, e_heads = 2, e_hd = 32, e_cols = 6;
+    constexpr int H = iq ? 256 : 32, F = H;
 
     GgufBuilder s1, s2;
     s1.kv_str("general.architecture", "deepseek41");
@@ -971,7 +982,15 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
         s2.add_f32(p + "hc_attn_fn.weight", {hc_dim, hc_mix}, det_weights(hc_dim * hc_mix, ++seed, 0.05f));
         s2.add_f32(p + "hc_attn_base.weight", {hc_mix}, det_weights(hc_mix, ++seed, 0.1f));
         s2.add_f32(p + "hc_attn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
-        s2.add_f32(p + "hc_ffn_fn.weight", {hc_dim, hc_mix}, det_weights(hc_dim * hc_mix, ++seed, 0.05f));
+        const auto fn = det_weights(hc_dim * hc_mix, ++seed, 0.05f);
+        std::vector<uint8_t> bf16(fn.size() * sizeof(uint16_t));
+        for (size_t j = 0; j < fn.size(); ++j) {
+            uint32_t bits;
+            std::memcpy(&bits, &fn[j], sizeof(bits));
+            const uint16_t rounded = uint16_t((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+            std::memcpy(bf16.data() + j * sizeof(rounded), &rounded, sizeof(rounded));
+        }
+        s2.add_raw(p + "hc_ffn_fn.weight", GGML_BF16, {hc_dim, hc_mix}, std::move(bf16));
         s2.add_f32(p + "hc_ffn_base.weight", {hc_mix}, det_weights(hc_mix, ++seed, 0.1f));
         s2.add_f32(p + "hc_ffn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
 
@@ -995,7 +1014,21 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
         s2.add_f32(p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
         s2.add_f32(p + "ffn_gate_inp.weight", {H, E}, det_weights(H * E, ++seed, 0.2f));
         s2.add_f32(p + "exp_probs_b.bias", {E}, det_weights(E, ++seed, 0.05f));
-        if (i == 0) {
+        if constexpr (iq) {
+            const auto add_iq = [&](const char *name, uint32_t type, int bytes) {
+                std::vector<uint8_t> raw(size_t(F) * E * bytes);
+                for (int r = 0; r < F * E; ++r) {
+                    uint8_t *block = raw.data() + size_t(r) * bytes;
+                    block[0] = 0;
+                    block[1] = uint8_t(0x20 + (r / F));
+                    for (int j = 2; j < bytes; ++j) block[j] = uint8_t(r * 13 + j * 7 + i * 19);
+                }
+                s2.add_raw(p + name, type, {uint64_t(H), uint64_t(F), E}, std::move(raw));
+            };
+            add_iq("ffn_gate_exps.weight", GGML_IQ1_S, 50);
+            add_iq("ffn_up_exps.weight", GGML_IQ1_S, 50);
+            add_iq("ffn_down_exps.weight", GGML_IQ2_XXS, 66);
+        } else if (i == 0) {
             // Layer 0 uses MXFP4 routed experts (17 B per 32 weights) on shard 2!
             auto make_mx_exps = [&](uint8_t base_e) {
                 std::vector<uint8_t> raw;
@@ -1020,16 +1053,180 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
     }
 
     s1.kv_u32("split.tensors.count", uint32_t(s2.tensors.size()));
-    const std::string p1 = dir + "/ds41_2s-00001-of-00002.gguf";
-    const std::string p2 = dir + "/ds41_2s-00002-of-00002.gguf";
+    const std::string stem = dir + (iq ? "/ds41_iq_2s-" : "/ds41_2s-");
+    const std::string p1 = stem + "00001-of-00002.gguf";
+    const std::string p2 = stem + "00002-of-00002.gguf";
     s1.write(p1);
     s2.write(p2);
     return p1;
 }
 
+#ifdef DS41_TEST_CUDA
+std::vector<float> gpu_logits(Engine &engine) {
+    std::vector<float> out(engine.vocab());
+    const auto status = cudaMemcpy(out.data(), engine.logits(), out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    return out;
+}
+
+void compare_gpu(const std::vector<float> &got, const float *expected, float tolerance, const std::string &label) {
+    float error = 0.f;
+    for (size_t i = 0; i < got.size(); ++i)
+        error = std::isfinite(got[i]) ? std::max(error, std::abs(got[i] - expected[i])) : INFINITY;
+    std::fprintf(stderr, "%s: max absolute difference %.6g\n", label.c_str(), error);
+    check(error <= tolerance, label);
+}
+
+void test_cuda_parity(const GgufFile &g, const Ds41Config &cfg) {
+    const auto cut2 = ds41_cut(cfg, 2), cut4 = ds41_cut(cfg, 4), cut5 = ds41_cut(cfg, 5);
+    check(cut2.kv == std::vector<int>{1} && cut2.topk && cut2.index_keys.empty(), "ratio-2 KV and IDs cross cut 2");
+    check(ds41_cut(cfg, 3).clean(), "cut 3 does not need compressed state");
+    check(cut4.kv == std::vector<int>{3} && cut4.index_keys == cut4.kv && cut4.topk && cut4.candidates,
+          "cut 4 relays compressed state through a consumer-only rank");
+    check(cut5.kv == cut4.kv && cut5.index_keys == cut4.index_keys && !cut5.topk && cut5.candidates,
+          "cut 5 recomputes top-k using remote keys and candidates");
+    std::vector<uint32_t> ids(73);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t((i * 13 + i / 3) % cfg.vocab);
+    const std::vector<int32_t> signed_ids(ids.begin(), ids.end());
+    for (auto quant : {Ds41ActQuant::None, Ds41ActQuant::Reference}) {
+        Ds41CpuRef cpu(g, cfg, quant);
+        const auto expected = cpu.forward_sequence(signed_ids);
+        auto gpu = make_ds41_engine(g, cfg, 96, {0, uint32_t(cfg.n_layer)}, {}, 0, quant == Ds41ActQuant::Reference);
+        gpu->prefill_state({ids.begin(), ids.begin() + 5}, 0);
+        gpu->prefill_state({ids.begin() + 5, ids.end() - 1}, 5);
+        const auto next = gpu->step(ids.back(), uint32_t(ids.size() - 1), true, nullptr);
+        const float *last = expected.data() + (ids.size() - 1) * cfg.vocab;
+        const float tol = quant == Ds41ActQuant::None ? 3e-5f : 5e-4f;
+        compare_gpu(gpu_logits(*gpu), last, tol, "CPU -> CUDA chunked window/Engram/compression");
+        check(next == uint32_t(std::max_element(last, last + cfg.vocab) - last), "CPU/CUDA greedy token agrees");
+        gpu->spec_begin(ids, 1, 0);
+        compare_gpu(gpu_logits(*gpu), last, tol, "CPU -> CUDA after prompt restart");
+        std::vector<float> capture(size_t(cfg.n_layer) * cfg.hidden);
+        gpu->step(ids[0], 0, false, capture.data());
+        double mean_square = 0.0;
+        for (auto v = capture.end() - cfg.hidden; v != capture.end(); ++v) mean_square += double(*v) * *v;
+        check(std::abs(mean_square / cfg.hidden - 1.0) < 1e-4, "capture ends with the normalized head input");
+    }
+}
+
+void test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier) {
+    const auto g = gguf_open(write_2shard_ds41_fixture<true>(dir, multiplier));
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const size_t one_slot = size_t(cfg.ff_exp) * (2 * 52 + 68);
+    auto bounded = make_ds41_engine(g, cfg, 24, range, {}, cfg.n_layer * cfg.n_experts_used * one_slot, false);
+    auto full = make_ds41_engine(g, cfg, 24, range, {}, cfg.n_layer * cfg.n_experts * one_slot, false);
+    const std::vector<uint32_t> ids = {3, 5, 6, 9, 10, 4, 17, 15, 11, 19, 8, 6};
+    bounded->spec_begin(ids, 1, 0);
+    full->spec_begin(ids, 1, 0);
+    compare_gpu(gpu_logits(*bounded), gpu_logits(*full).data(), 0.f, "IQ1_S/IQ2_XXS bounded and full bank logits");
+    Ds41CpuRef cpu(g, cfg, Ds41ActQuant::None);
+    const auto expected = cpu.forward_sequence({ids.begin(), ids.end()});
+    compare_gpu(gpu_logits(*bounded), expected.data() + (ids.size() - 1) * cfg.vocab, 0.02f,
+                "IQ1_S/IQ2_XXS CPU -> CUDA logits");
+}
+
+void test_cuda_split(const std::string &path, uint32_t cut, int port) {
+    const std::string label = cut ? "manual split at " + std::to_string(cut) : "automatic split";
+    std::vector<uint32_t> ids(73);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t((i * 13 + i / 3) % 24);
+    const auto g = gguf_open(path);
+    const auto cfg = ds41_parse_config(g);
+    Ds41CpuRef cpu(g, cfg, Ds41ActQuant::Reference);
+    std::vector<int32_t> prompt(ids.begin(), ids.end());
+    const auto expected = cpu.forward_sequence(prompt);
+    const float *last = expected.data() + (ids.size() - 1) * cfg.vocab;
+    const uint32_t first = uint32_t(std::max_element(last, last + cfg.vocab) - last);
+    prompt.push_back(int32_t(first));
+    const auto decoded = cpu.forward_sequence(prompt);
+    const auto begin = decoded.end() - cfg.vocab;
+    const uint32_t second = uint32_t(std::max_element(begin, decoded.end()) - begin);
+    EngineOptions options;
+    options.split_layers = true;
+    options.tp_world = 2;
+    options.tp_port = port;
+    if (cut) options.split_at = {cut};
+    auto peer = std::async(std::launch::async, [&] {
+        EngineOptions follower = options;
+        follower.tp_rank = 1;
+        follower.tp_peer = "127.0.0.1";
+        const auto status = cudaSetDevice(1);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        Model model(path, "", 96, 1, follower);
+        model.follow();
+    });
+    {
+        Model model(path, "", 96, 1, options);
+        model.prefill_state({ids.begin(), ids.begin() + 5}, 0);
+        model.set_ignore_eos(true);
+        model.spec_begin(ids, 2, 0);
+        std::vector<float> logits;
+        check(model.first_logits(logits) && logits.size() == size_t(cfg.vocab), label + " returns logits on rank 0");
+        compare_gpu(logits, last, 5e-4f, label);
+        check(model.spec_advance() && model.spec_tokens(0) == std::vector<uint32_t>{first, second}, label + " CPU/GPU greedy decode");
+    }
+    peer.get();
+}
+
+void test_cuda_split_options(const std::string &path, int port) {
+    auto rank = [&](int id) {
+        EngineOptions options;
+        options.split_layers = true;
+        options.tp_world = 2;
+        options.tp_rank = id;
+        options.tp_peer = "127.0.0.1";
+        options.tp_port = port;
+        options.fit = id == 0;
+        const auto status = cudaSetDevice(id);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        try {
+            Model model(path, "", 96 + id, 1, options);
+        } catch (const std::invalid_argument &e) {
+            return std::string(e.what()).find("same context, fit settings") != std::string::npos;
+        }
+        return false;
+    };
+    auto peer = std::async(std::launch::async, rank, 1);
+    const bool refused = rank(0);
+    check(peer.get() && refused, "both ranks reject mismatched context and fit before loading");
+}
+
+void test_cuda_split_mixed_engine(const std::string &path, const std::string &dir, int port) {
+    const std::string other = dir + "/qwen35_handshake.gguf";
+    GgufBuilder qwen;
+    qwen.kv_str("general.architecture", "qwen35");
+    qwen.write(other);
+    auto rank = [&](int id) {
+        EngineOptions options;
+        options.split_layers = true;
+        options.tp_world = 2;
+        options.tp_rank = id;
+        options.tp_peer = "127.0.0.1";
+        options.tp_port = port;
+        const auto status = cudaSetDevice(id);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        try {
+            Model model(id == 0 ? other : path, "", 96, 1, options);
+        } catch (const std::runtime_error &e) {
+            const std::string error = e.what();
+            return error.find(" runs build ") != std::string::npos && error.find("/ds41-v1") != std::string::npos;
+        }
+        return false;
+    };
+    auto peer = std::async(std::launch::async, rank, 1);
+    const bool refused = rank(0);
+    check(peer.get() && refused, "mixed engines fail at the control handshake");
+}
+#endif
+
 }  // namespace
 
 int main() {
+#ifdef DS41_TEST_CUDA
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    skip_test_without_mma("DeepSeek-V4.1 CUDA parity");
+#endif
     const std::string tmp_dir = (std::filesystem::temp_directory_path() /
                                  ("tqllm_ds41_test_" + std::to_string(os::process_id()))).string();
     std::filesystem::create_directories(tmp_dir);
@@ -1045,6 +1242,18 @@ int main() {
     const GgufFile g = gguf_open(p1);
     const Ds41Config cfg = ds41_parse_config(g);
     ds41_validate_schema(g, cfg);
+#ifdef DS41_TEST_CUDA
+    test_cuda_parity(g, cfg);
+    test_cuda_expert_budgets(tmp_dir, big_mult);
+    if (devices >= 2 && device_caps(1).mma_m16n8) {
+        const int base_port = 30000 + int(os::process_id() % 20000);
+        test_cuda_split(p1, 0, base_port);
+        test_cuda_split(p1, 2, base_port + 1);
+        test_cuda_split(p1, 4, base_port + 2);
+        test_cuda_split_options(p1, base_port + 3);
+        test_cuda_split_mixed_engine(p1, tmp_dir, base_port + 4);
+    }
+#endif
     check(g.tensors.at("per_layer_token_embd.weight").type == GGML_MXFP8_BLK, "2-shard Engram type-43 -> MXFP8_BLK");
 
     // Independent analytical Engram hash oracle with >2^53 multiplier (token=1 -> token_map[1]=1 != 0, prev=[5]):

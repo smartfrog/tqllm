@@ -1,9 +1,32 @@
-# DeepSeek-V4.1 (`deepseek41`) — Host Schema Validator & CPU Reference
+# DeepSeek-V4.1 (`deepseek41`)
 
-Host-side DeepSeek-V4.1 (`general.architecture = deepseek41`) support in `src/models/deepseek/ds41/`, invoked through
-the standalone bring-up tool `ds41-ref` (`tools/ds41_ref.cpp`). No GPU engine is registered yet.
+The experimental CUDA engine targets the text path of DeepSeek-V4.1-Flash-1017 with the Unsloth
+`UD-IQ1_S` GGUF. The `ds41-ref` tool runs a separate CPU reference on the same weights and token IDs.
 
-## Implemented components (Jalon 0)
+## CUDA bring-up
+
+Pass the first GGUF shard and keep all five shards together. For a two-GPU run, use one `tqserve`
+process per GPU. Rank 0 serves HTTP; rank 1 follows rank 0:
+
+```bash
+# Terminal 1
+CUDA_VISIBLE_DEVICES=0 tqserve --model "$MODEL" --context 4096 --np 1 \
+  --split layer --tp-rank 0 --tp-world 2 --tp-port 29600 --port 8086
+
+# Terminal 2
+CUDA_VISIBLE_DEVICES=1 tqserve --model "$MODEL" --context 4096 --np 1 \
+  --split layer --tp-rank 1 --tp-world 2 --tp-peer 127.0.0.1 --tp-port 29600
+```
+
+By default the ranks choose the layer split from available VRAM. To put the first 22 layers on rank 0
+and the remaining 18 on rank 1, add `--split-at 22` to both commands. The engine sizes expert banks from
+free VRAM and reads missing expert slices from the GGUF shards. Engram is read row by row.
+
+The current engine uses one slot and greedy text generation (`temperature: 0`). DSpark, EXL3 and
+vision are outside this milestone. Chunked and incremental inference can round differently. The CUDA
+engine has not passed the release coherence gate.
+
+## CPU reference
 
 - **Config & schema validation** (`ds41_config.hpp` / `ds41_config.cpp`): parses `deepseek41.*` GGUF metadata, verifies
   all required tensor names and shapes (including 2-D/3-D `attn_output_a.weight` and combined-table `ple.layers` Engram
@@ -26,4 +49,5 @@ ds41-ref --model <path-to-shard-00001-of-0000N.gguf> --schema-only
 ds41-ref --model <path-to-shard-00001-of-0000N.gguf> --ids 0,671,6102 --act-quant ref --dump-logits out.f32
 ```
 
-Unit tests run via `ctest -R ds41-ref`.
+`ctest -R '^ds41-'` checks the CPU reference and, in a CUDA build, the CUDA kernels, CPU/GPU logits,
+bounded expert banks, and layer splits when two devices are visible.

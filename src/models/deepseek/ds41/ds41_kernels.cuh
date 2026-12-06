@@ -1,0 +1,86 @@
+#pragma once
+// DeepSeek-V4.1 CUDA kernel declarations (mHC lagged pre, RoPE/YaRN, FP8/FP4 activation rounding,
+// compressor pair softmax, Engram gating, SqrtSoftplus MoE routing, clamped SwiGLU, indexer & sparse attention).
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace tqllm_cuda {
+
+// ---- ds41_kernels.cu ----
+
+// Initialize lagged mHC pre weights: pre[t, 0] = 1, pre[t, 1..hc-1] = 0.
+void ds41_init_pre(float * pre, int hc, int T, cudaStream_t s);
+
+// out[t, d] = sum_{s=0}^{hc-1} pre[t, s] * h[t, s, d]
+void ds41_hc_pre(const float * h, const float * pre, float * out, int hc, int H, int T, cudaStream_t s);
+
+// Compute next sublayer mHC pre[T, hc], post[T, hc], comb[T, hc, hc] from unmodified h[T, hc, H]
+// and raw_mix[T, (2+hc)*hc] = h @ hc_fn^T.
+void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, const float * base,
+                   float * pre_out, float * post_out, float * comb_out,
+                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s);
+
+// out[t, c, d] = post[t, c] * y[t, d] + sum_{r=0}^{hc-1} comb[t, r, c] * res[t, r, d] (out must not alias res)
+void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
+                  float * out, int hc, int H, int T, cudaStream_t s);
+
+// Apply forward or inverse RoPE on the tail [stride_d - rd, stride_d) of v[T, rows_per_tok, stride_d],
+// using position pos0 + t * pos_step for token t.
+void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
+                    int pos0, int pos_step, bool inverse, int T, cudaStream_t s);
+
+// OCP FP8 E4M3fn block-32 E8M0 activation rounding in place (width % 32 == 0).
+void ds41_fp8_round(float * data, int rows, int width, cudaStream_t s);
+
+// FP4 E2M1 activation rounding in place: e4m3_scale=true -> blk 16 E4M3; false -> blk 32 E8M0.
+void ds41_fp4_round(float * data, int rows, int width, int blk, bool e4m3_scale, cudaStream_t s);
+
+// Pairwise softmax compression for ratio 2, starting with the pending token when has_pend is set.
+void ds41_compress_pairs(const float * kvc, const float * sc, const float * pend_kvc, const float * pend_sc,
+                         bool has_pend, float * out, int D, int T, cudaStream_t s);
+
+// Engram gating and residual add on h[T, hc, H] from kv[T, hc + 1, H] (keys 0..hc-1, val hc) and egate[hc, H].
+void ds41_engram_apply(float * h, const float * kv, const float * egate,
+                       int hc, int H, float rms_eps, int T, cudaStream_t s);
+
+// Clamped SwiGLU (limit > 1e-6f clamps gate <= limit and up in [-limit, limit]).
+void ds41_swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out,
+                            int n, float limit, cudaStream_t s);
+void ds41_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out,
+                                  int n, float limit, cudaStream_t s);
+
+// Scale an FP32 buffer in place: x[i] *= scale.
+void ds41_scale_f32(float * x, float scale, int n, cudaStream_t s);
+
+// Scatter out[t * total_out + col_off + j] = in[t * width + j], j < width, t < T.
+void ds41_scatter_cols(const float * in, int width, int total_out, int col_off, int T, float * out, cudaStream_t s);
+
+// ---- ds41_attn.cu ----
+
+// Write kv[T, D] into ring[(pos0 + t) % ring_cap, D].
+void ds41_swa_write_ring(const float * kv, float * ring, int D, int ring_cap, int pos0, int T, cudaStream_t s);
+
+// Write n_rows of ckv[n_rows, D] and ik[n_rows, idx_d] into caches starting at row dst_row0.
+void ds41_ckv_write(const float * ckv, const float * ik, float * ckv_dst, float * ik_dst,
+                    int D, int idx_d, int dst_row0, int n_rows, cudaStream_t s);
+
+// Two-level indexer scoring, optional candidate-block selection / masking, and exact radix top-k selection.
+// scores_scratch: [T, max_valid_stride] float; bmax_scratch: [T, max_blocks_stride] float (only when is_cand_src).
+void ds41_indexer_select(const float * iq, const float * iw, const float * ik_cache,
+                         const uint8_t * cand_blk_in, uint8_t * cand_blk_out,
+                         int * topk_out, int * topk_count_out,
+                         float * scores_scratch, float * bmax_scratch,
+                         int idx_h, int idx_d, int top_k, int cand_blk_size, int cand_top_k_blocks,
+                         bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
+                         int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s);
+
+// Sparse SWA + compressed attention for T tokens starting at pos0.
+// SWA window uses ring[(p) % ring_cap] for p in [max(0, pos - win + 1), pos].
+void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
+                      const int * topk_ids, const int * topk_counts, float * out,
+                      int nh, int D, int win, int ring_cap, int pos0, int max_topk,
+                      float scale, bool has_ckv, int T, cudaStream_t s);
+
+}  // namespace tqllm_cuda

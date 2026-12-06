@@ -113,27 +113,6 @@ void matmul_nt(const float * x, const float * w, size_t T, size_t out_dim, size_
     }
 }
 
-std::vector<float> rope_inv_freqs(int rd, int orig_ctx, float base, float factor, float beta_fast, float beta_slow) {
-    const size_t half = static_cast<size_t>(rd / 2);
-    std::vector<float> freqs(half);
-    for (size_t i = 0; i < half; ++i) freqs[i] = 1.0f / std::pow(base, float(2 * i) / float(rd));
-    if (orig_ctx > 0 && factor > 1.0f) {
-        constexpr double kTwoPi = 6.283185307179586476925286766559;
-        auto corr = [&](float rot) {
-            return double(rd) * std::log(double(orig_ctx) / (double(rot) * kTwoPi)) / (2.0 * std::log(double(base)));
-        };
-        const double low = std::max(std::floor(corr(beta_fast)), 0.0);
-        const double high = std::min(std::ceil(corr(beta_slow)), double(rd - 1));
-        const double denom = std::max(high - low, 1e-3);
-        for (size_t i = 0; i < half; ++i) {
-            const double ramp = std::clamp((double(i) - low) / denom, 0.0, 1.0);
-            const double smooth = 1.0 - ramp;
-            freqs[i] = float(double(freqs[i]) / double(factor) * (1.0 - smooth) + double(freqs[i]) * smooth);
-        }
-    }
-    return freqs;
-}
-
 void apply_rope_tail(float * v, size_t d, size_t rd, int pos, const std::vector<float> & freqs, bool inverse = false) {
     float * tail = v + (d - rd);
     const size_t half = rd / 2;
@@ -219,8 +198,8 @@ Ds41CpuRef::Ds41CpuRef(const GgufFile & g, Ds41Config cfg, Ds41ActQuant act_quan
     }
     embed_reader_.open(g_, "token_embd.weight");
     if (!cfg_.engram_layers.empty()) engram_reader_.open(g_, "per_layer_token_embd.weight");
-    freqs_win_ = rope_inv_freqs(cfg_.rope_dim, 0, cfg_.rope_theta, cfg_.rope_factor, cfg_.rope_beta_fast, cfg_.rope_beta_slow);
-    freqs_comp_ = rope_inv_freqs(cfg_.rope_dim, cfg_.rope_orig_ctx, cfg_.compress_rope_theta, cfg_.rope_factor, cfg_.rope_beta_fast, cfg_.rope_beta_slow);
+    freqs_win_ = ds41_rope_freqs(cfg_, false);
+    freqs_comp_ = ds41_rope_freqs(cfg_, true);
     reset();
 }
 

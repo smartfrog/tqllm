@@ -30,6 +30,13 @@ static bool known_template_difference(const std::string & name) {
 }
 
 int main(int argc, char ** argv) {
+    {
+        tqserve::JinjaTemplate t(R"({% set msg = dict(messages[0], content_blocks=["new"]) -%}
+{{ msg.role }}:{{ msg.content_blocks[0] }}:{{ messages[0].content_blocks[0] }})");
+        const auto msgs = tqllm::parse_json(R"([{"role":"user","content_blocks":["old"]}])");
+        const std::string got = t.render(msgs, nullptr, false, nullptr);
+        if (got != "user:new:old") { std::fprintf(stderr, "dict copy and override: got %s\n", got.c_str()); return 1; }
+    }
     {  // tojson(sort_keys=true) (Inkling-2's tool_declare): keys sorted at every level, compact separators
         tqserve::JinjaTemplate t(R"({{- tools | tojson(sort_keys=true, separators=(",", ":")) -}})");
         const auto tools = tqllm::parse_json(R"([{"z":1,"a":{"y":2,"b":3}}])");

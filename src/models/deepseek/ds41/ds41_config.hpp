@@ -78,4 +78,6 @@ Ds41Config ds41_parse_config(const GgufFile & g);
 // Verify every required tensor name and shape in `g` matches `cfg` before allocating anything.
 void ds41_validate_schema(const GgufFile & g, const Ds41Config & cfg);
 
+std::vector<float> ds41_rope_freqs(const Ds41Config &cfg, bool compressed);
+
 }  // namespace tqllm

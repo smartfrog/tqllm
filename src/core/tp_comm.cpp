@@ -34,7 +34,8 @@ struct TpComm::Impl {
     void live() const { if (aborted) throw std::runtime_error("tp: another rank went away"); }
 };
 
-TpComm::TpComm(int rank, int world, const std::string & peer, int port) : impl_(std::make_unique<Impl>()), rank_(rank), world_(world) {
+TpComm::TpComm(int rank, int world, const std::string & peer, int port, const std::string & protocol)
+    : impl_(std::make_unique<Impl>()), rank_(rank), world_(world) {
     if (world < 2 || world > kMaxRanks || rank < 0 || rank >= world)
         throw std::invalid_argument("tp: rank " + std::to_string(rank) + " of " + std::to_string(world) + " (2 .. " + std::to_string(kMaxRanks) + " ranks)");
     ncclUniqueId id{};
@@ -44,7 +45,9 @@ TpComm::TpComm(int rank, int world, const std::string & peer, int port) : impl_(
         blob.assign(reinterpret_cast<const char *>(&id), reinterpret_cast<const char *>(&id) + sizeof id);
     }
     int nv = 0; ncclGetVersion(&nv);
-    impl_->ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, std::string(TQLLM_COMMIT) + "/nccl" + std::to_string(nv));
+    std::string tag = std::string(TQLLM_COMMIT) + "/nccl" + std::to_string(nv);
+    if (!protocol.empty()) tag += "/" + protocol;
+    impl_->ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, tag);
     if (blob.size() != sizeof id) throw std::runtime_error("tp: bad bootstrap id from rank 0");
     std::memcpy(&id, blob.data(), sizeof id);
     nck(ncclCommInitRank(&impl_->comm, world, id, rank), "comm init");

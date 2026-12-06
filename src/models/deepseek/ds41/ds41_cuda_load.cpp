@@ -1,0 +1,353 @@
+#include "ds41_cuda_impl.hpp"
+
+#include "dequant.hpp"
+#include "device_caps.hpp"
+#include "expert_bank_plan.hpp"
+#include "stacked_experts.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <map>
+#include <numeric>
+
+namespace tqllm {
+namespace {
+
+bool has_layer(const std::vector<int> &layers, int layer) {
+    return std::find(layers.begin(), layers.end(), layer) != layers.end();
+}
+
+bool float_expert(uint32_t type) {
+    return type == GGML_F32 || type == GGML_MXFP4;
+}
+
+size_t elements(const GgufTensor &t) {
+    return std::accumulate(t.ne.begin(), t.ne.end(), size_t(1), std::multiplies<>());
+}
+
+size_t bank_slot_bytes(const GgufTensor &t) {
+    const size_t raw = t.bytes / t.ne[2];
+    // IQ1_S and IQ2_XXS expand by two bytes per block for aligned scales.
+    if (t.type == GGML_IQ1_S || t.type == GGML_IQ2_XXS)
+        return raw + 2 * (t.ne[0] / 256) * t.ne[1];
+    return 0;
+}
+
+}  // namespace
+
+void ds41_check(cudaError_t status, const char *what) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("deepseek41: ") + what + ": " + cudaGetErrorString(status));
+}
+
+void Ds41Kv::init(KvMemory &mem, int layers, int rows, size_t key, size_t value) {
+    pool = std::make_unique<KvPool>(mem, KvGeometry{layers, key, value, rows}, 1, 0);
+    store = kv_store_policy("flat")->make(*pool, rows);
+    if (!store->reserve(rows)) throw std::runtime_error("deepseek41: could not reserve flat KV");
+}
+
+void *Ds41Cuda::allocate(size_t bytes) {
+    if (!bytes) return nullptr;
+    void *ptr = nullptr;
+    ds41_check(cudaMalloc(&ptr, bytes), "allocating CUDA memory");
+    Ds41Allocation owned(ptr);
+    memory.push_back(std::move(owned));
+    return ptr;
+}
+
+const void *Ds41Cuda::upload(const void *src, size_t bytes) {
+    void *ptr = allocate(bytes);
+    ds41_check(cudaMemcpy(ptr, src, bytes, cudaMemcpyHostToDevice), "uploading weights");
+    return ptr;
+}
+
+Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRange range,
+                   std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free)
+    : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
+      tp(std::move(comm)), reference_quant(quant), chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
+      // The window for the first query must survive bulk writes for the rest of the chunk.
+      ring_rows(std::min<int64_t>(ctx, int64_t(cfg.sliding_window) + chunk - 1)),
+      max_compressed(std::any_of(cfg.compress_ratios.begin(), cfg.compress_ratios.end(),
+                                [](int ratio) { return ratio == 1; }) ? int(ctx) : int(ctx / 2)),
+      block_stride(cfg.candidate_block_size > 0 ? (max_compressed + cfg.candidate_block_size - 1) / cfg.candidate_block_size : 0),
+      incoming(ds41_cut(cfg, lo)), outgoing(ds41_cut(cfg, hi)) {
+    eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
+    if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
+    cudaStream_t new_stream = nullptr;
+    ds41_check(cudaStreamCreateWithFlags(&new_stream, cudaStreamNonBlocking), "creating CUDA stream");
+    stream.reset(new_stream);
+    cublasHandle_t new_blas = nullptr;
+    if (cublasCreate(&new_blas) != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("deepseek41: creating cuBLAS handle failed");
+    blas.reset(new_blas);
+    if (cublasSetStream(blas.get(), s()) != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("deepseek41: binding cuBLAS stream failed");
+    load_weights(g);
+    allocate_state();
+    setup_experts(g, expert_budget, keep_free);
+    synchronize();
+}
+
+void Ds41Cuda::load_weights(const GgufFile &g) {
+    const auto put = [this](const void *data, size_t bytes) { return upload(data, bytes); };
+    auto vector = [&](const std::string &name) {
+        const auto &t = g.tensors.at(name);
+        const auto data = g.read(t);
+        std::vector<float> decoded(elements(t));
+        dequantize_host(t.type, data.data(), decoded.data(), decoded.size());
+        return static_cast<const float *>(upload(decoded.data(), decoded.size() * sizeof(float)));
+    };
+    auto matrix = [&](const std::string &name, int groups = 1) {
+        const auto &t = g.tensors.at(name);
+        auto raw = g.read(t);
+        const int cols = int(t.ne[0]);
+        const int rows = int(elements(t) / cols);
+        Ds41Matrix result;
+        if (t.type == GGML_F32) {
+            result.mat = {upload(raw.data(), raw.size()), GGML_F32, rows, cols};
+        } else {
+            const auto *format = weight_format(t.type);
+            if (!format) throw std::runtime_error("deepseek41: no CUDA weight format for " + name);
+            result.mat = format->load(raw, rows, cols, put, s());
+            if (!result.mat.fmt || result.mat.fmt->basis() != Basis::Plain)
+                throw std::runtime_error("deepseek41: unsupported CUDA weight layout for " + name);
+        }
+        if (groups > 1) {
+            const int per_group = rows / groups;
+            const Mat &m = result.mat;
+            const size_t row = m.fmt ? m.fmt->row_bytes(cols) : size_t(cols) * sizeof(float);
+            const size_t aux = m.fmt ? m.fmt->aux_row_bytes(cols) : 0;
+            if (!row || (m.aux && !aux)) throw std::runtime_error("deepseek41: cannot slice output LoRA groups");
+            for (int group = 0; group < groups; ++group) {
+                Mat part = m;
+                const size_t offset = size_t(group) * per_group;
+                part.rows = per_group;
+                part.p = static_cast<const char *>(m.p) + offset * row;
+                if (m.aux) part.aux = static_cast<const char *>(m.aux) + offset * aux;
+                result.groups.push_back(part);
+            }
+        }
+        return result;
+    };
+    if (lo == 0) embedding.open(g, "token_embd.weight");
+    if (hi == cfg.n_layer) {
+        head = matrix("output.weight");
+        final_norm = vector("output_norm.weight");
+    }
+    if (std::any_of(cfg.engram_layers.begin(), cfg.engram_layers.end(), [&](int l) { return l >= lo && l < hi; }))
+        engram.open(g, "per_layer_token_embd.weight");
+
+    for (int l = lo; l < hi; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        auto mhc = [&](const std::string &kind) {
+            return Ds41Mhc{matrix(p + "hc_" + kind + "_fn.weight"), vector(p + kind + "_norm.weight"),
+                           vector(p + "hc_" + kind + "_scale.weight"), vector(p + "hc_" + kind + "_base.weight")};
+        };
+        auto &w = local.emplace_back();
+        w.attn = mhc("attn");
+        w.ffn = mhc("ffn");
+        w.qa = matrix(p + "attn_q_a.weight");
+        w.qb = matrix(p + "attn_q_b.weight");
+        w.kv = matrix(p + "attn_kv.weight");
+        w.oa = matrix(p + "attn_output_a.weight", cfg.o_groups);
+        w.ob = matrix(p + "attn_output_b.weight");
+        w.qa_norm = vector(p + "attn_q_a_norm.weight");
+        w.kv_norm = vector(p + "attn_kv_a_norm.weight");
+        w.sinks = vector(p + "attn_sinks.weight");
+        if (cfg.is_kv_source(l)) {
+            w.compressor = matrix(p + "attn_compressor_kv.weight");
+            if (cfg.compress_ratios[l] == 2) w.compressor_gate = matrix(p + "attn_compressor_gate.weight");
+            w.compressor_norm = vector(p + "attn_compressor_norm.weight");
+            w.ik = matrix(p + "indexer.attn_k.weight");
+            w.ik_norm = vector(p + "indexer.k_norm.weight");
+        }
+        if (cfg.is_topk_source(l)) {
+            w.iq = matrix(p + "indexer.attn_q_b.weight");
+            w.iw = matrix(p + "indexer.proj.weight");
+        }
+        if (cfg.engram_index(l) >= 0) {
+            w.engram = matrix(p + "engram_kv.weight");
+            w.engram_gate = vector(p + "engram_gate.weight");
+        }
+        w.router = matrix(p + "ffn_gate_inp.weight");
+        w.router_bias = vector(p + "exp_probs_b.bias");
+        if (cfg.n_expert_shared) {
+            w.shared_gate = matrix(p + "ffn_gate_shexp.weight");
+            w.shared_up = matrix(p + "ffn_up_shexp.weight");
+            w.shared_down = matrix(p + "ffn_down_shexp.weight");
+        }
+    }
+}
+
+void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free) {
+    std::vector<size_t> slot_bytes(local.size());
+    std::map<std::string, const MappedGguf *> shard;
+    std::vector<std::array<const MappedGguf *, 3>> layer_shards(local.size());
+    for (int l = lo; l < hi; ++l) {
+        const std::string prefix = "blk." + std::to_string(l) + ".";
+        const bool fp32 = float_expert(g.tensors.at(prefix + kGlmExpertProjection[0]).type);
+        for (int p = 0; p < 3; ++p) {
+            const auto &t = g.tensors.at(prefix + kGlmExpertProjection[p]);
+            if (fp32 && float_expert(t.type)) {
+                auto raw = g.read(t);
+                std::vector<float> values(elements(t));
+                dequantize_host_rows(t.type, raw.data(), values.data(), values.size() / t.ne[0], t.ne[0]);
+                local[l - lo].float_experts[p] = {upload(values.data(), values.size() * sizeof(float)),
+                                                 GGML_F32, int(values.size() / t.ne[0]), int(t.ne[0])};
+                continue;
+            }
+            if (fp32 || !bank_slot_bytes(t) || !weight_format(t.type))
+                throw std::runtime_error("deepseek41: unsupported routed weight layout for " + prefix + kGlmExpertProjection[p]);
+            const auto &path = t.file.empty() ? g.path : t.file;
+            auto &mapping = shard[path];
+            if (!mapping) {
+                maps.push_back(std::make_unique<MappedGguf>(path));
+                mapping = maps.back().get();
+            }
+            layer_shards[l - lo][p] = mapping;
+            slot_bytes[l - lo] += bank_slot_bytes(t);
+        }
+    }
+    const size_t slot_total = std::accumulate(slot_bytes.begin(), slot_bytes.end(), size_t(0));
+    if (!slot_total) return;
+    size_t free = 0, total = 0;
+    ds41_check(cudaMemGetInfo(&free, &total), "sizing expert banks");
+    // The mixed-bank allocator pads each of up to six device pieces by 64 KiB.
+    const size_t padding = std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }) * (size_t(384) << 10);
+    const size_t reserve = std::max(keep_free, size_t(1536) << 20) + padding;
+    const size_t available = free > reserve ? free - reserve : 0;
+    if (!budget) budget = available;
+    if (budget > available || budget < slot_total * size_t(cfg.n_experts_used))
+        throw std::runtime_error("deepseek41: out of memory for expert banks (reduce --context or change --split-at)");
+    const auto plan = expert_layer_slots(budget, slot_bytes, std::vector<double>(local.size()),
+                                         cfg.n_experts_used, cfg.n_experts);
+    expert_bytes = plan.bytes + padding;
+    const int max_slots = *std::max_element(plan.slots.begin(), plan.slots.end());
+    bank = std::make_unique<MixedExpertCache>(int(local.size()), cfg.n_experts, cfg.hidden, cfg.ff_exp, max_slots, budget,
+        [this, layer_shards = std::move(layer_shards)](int l, int expert) {
+            const std::string prefix = "blk." + std::to_string(l + lo) + ".";
+            return stacked_expert_payload(prefix, [&](const std::string &name) -> const MappedGguf & {
+                for (int p = 0; p < 3; ++p)
+                    if (name == prefix + kGlmExpertProjection[p]) return *layer_shards[l][p];
+                throw std::logic_error("deepseek41: unknown expert projection " + name);
+            }, expert);
+        }, s());
+    auto caps = plan.slots;
+    for (int &cap : caps) cap = std::max(cap, 1);
+    bank->set_layer_slots(caps);
+    std::fprintf(stderr, "deepseek41: layers %d..%d, expert banks up to %d/%d slots (%.2f GiB planned)\n",
+                 lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
+}
+
+void Ds41Cuda::allocate_state() {
+    const int H = cfg.hidden, hc = cfg.hc_mult, D = cfg.head_dim, heads = cfg.n_heads;
+    const int index_d = cfg.indexer_head_dim, index_h = cfg.indexer_heads;
+    const int F = cfg.ff_exp, Fsh = F * cfg.n_expert_shared, assign = chunk * cfg.n_experts_used;
+    kv_memory = make_cuda_kv_memory(s());
+    swa.init(*kv_memory, hi - lo, ring_rows, size_t(D) * sizeof(float));
+    compressed.resize(cfg.n_layer);
+    pending_values.resize(cfg.n_layer);
+    pending_gates.resize(cfg.n_layer);
+    for (int l = 0; l < hi; ++l) {
+        const bool owner = l >= lo && cfg.is_kv_source(l);
+        const bool keys = owner || has_layer(incoming.index_keys, l);
+        if (!owner && !has_layer(incoming.kv, l)) continue;
+        const int ratio = cfg.compress_ratios[l];
+        compressed[l].init(*kv_memory, 1, std::max(1, int(capacity) / ratio),
+                           size_t(D) * sizeof(float), keys ? size_t(index_d) * sizeof(float) : 0);
+        if (owner && ratio == 2) {
+            pending_values[l] = alloc(D);
+            pending_gates[l] = alloc(D);
+        }
+    }
+    const auto win = ds41_rope_freqs(cfg, false), comp = ds41_rope_freqs(cfg, true);
+    window_freq = static_cast<const float *>(upload(win.data(), win.size() * sizeof(float)));
+    compressed_freq = static_cast<const float *>(upload(comp.data(), comp.size() * sizeof(float)));
+    h = alloc(size_t(chunk) * hc * H); h_next = alloc(size_t(chunk) * hc * H);
+    pre = alloc(chunk * hc); post = alloc(chunk * hc); comb = alloc(chunk * hc * hc); mix = alloc(chunk * hc * (2 + hc));
+    x = alloc(size_t(chunk) * H); y = alloc(size_t(chunk) * H);
+    qr = alloc(chunk * cfg.q_lora_rank); q = alloc(size_t(chunk) * heads * D); kv = alloc(chunk * D);
+    attended = alloc(size_t(chunk) * heads * D); o_mid = alloc(chunk * cfg.o_groups * cfg.o_lora_rank);
+    group_input = alloc(size_t(chunk) * heads * D / cfg.o_groups);
+    group_output = alloc(chunk * cfg.o_lora_rank);
+    const int engram_width = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
+    if (engram_width) {
+        engram_input = alloc(size_t(chunk) * engram_width);
+        engram_output = alloc(size_t(chunk) * (hc + 1) * H);
+        history.reserve(cfg.engram_ngram_size - 1);
+    }
+    host_rows.resize(size_t(chunk) * std::max(hc * H, engram_width));
+    latent = alloc(chunk * D); comp_values = alloc(chunk * D); comp_gates = alloc(chunk * D);
+    ik = alloc(chunk * index_d); iq = alloc(size_t(chunk) * index_h * index_d); iw = alloc(chunk * index_h);
+    index_scores = alloc(size_t(chunk) * max_compressed); block_max = alloc(size_t(chunk) * block_stride);
+    candidates = alloc<uint8_t>(size_t(chunk) * block_stride);
+    topk_ids = alloc<int>(chunk * cfg.indexer_top_k); topk_counts = alloc<int>(chunk);
+    route_scores = alloc(chunk * cfg.n_experts); route_weights = alloc(assign);
+    expert_ids = alloc<int>(assign); host_experts.resize(assign);
+    shared = alloc(size_t(chunk) * H);
+    const size_t f_scratch = std::max(size_t(chunk) * Fsh, size_t(assign) * F);
+    gate_f = alloc(f_scratch); up_f = alloc(f_scratch); act_f = alloc(f_scratch); down_f = alloc(size_t(assign) * H);
+    gate_b = alloc<__nv_bfloat16>(size_t(assign) * F);
+    up_b = alloc<__nv_bfloat16>(size_t(assign) * F);
+    down_b = alloc<__nv_bfloat16>(size_t(assign) * H);
+    expert_input = alloc<__half>(size_t(chunk) * H); expert_act = alloc<__half>(size_t(assign) * F);
+    input_half = alloc<__half>(size_t(chunk) * std::max({hc * H, engram_width, Fsh, cfg.o_groups * cfg.o_lora_rank,
+                                                        cfg.q_lora_rank, heads * D / cfg.o_groups}));
+    size_t dequant = 0;
+    for (const auto &w : local) {
+        const Mat &a = w.oa.groups.empty() ? w.oa.mat : w.oa.groups.front();
+        for (const Mat *m : {&w.attn.fn.mat, &w.ffn.fn.mat, &w.router.mat,
+                            &w.qa.mat, &w.qb.mat, &w.kv.mat, &a, &w.ob.mat, &w.engram.mat,
+                            &w.compressor.mat, &w.compressor_gate.mat, &w.ik.mat, &w.iq.mat, &w.iw.mat,
+                            &w.shared_gate.mat, &w.shared_up.mat, &w.shared_down.mat})
+            if (m->fmt) dequant = std::max(dequant, size_t(m->rows) * m->cols);
+    }
+    dequant_half = alloc<__half>(dequant);
+    if (lo == 0 || hi == cfg.n_layer) scores = alloc(cfg.vocab);
+    next_token = alloc<int>(1);
+}
+
+size_t Ds41Cuda::kv_device_bytes() const {
+    size_t bytes = swa.pool->bytes(KvTier::device);
+    for (const auto &cache : compressed)
+        if (cache.pool) bytes += cache.pool->bytes(KvTier::device);
+    return bytes;
+}
+
+std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context) {
+    const uint64_t row = sizeof(float) * uint64_t(cfg.head_dim);
+    std::vector<uint64_t> costs(cfg.n_layer, row * (uint64_t(cfg.sliding_window) + kDs41Chunk - 1));
+    for (const auto &[name, tensor] : g.tensors) {
+        if (name.compare(0, 4, "blk.") != 0 || name.find("_vl.") != std::string::npos) continue;
+        const int layer = std::stoi(name.substr(4));
+        if (layer >= 0 && layer < cfg.n_layer) {
+            const auto slot = name.find("_exps.weight") != std::string::npos ? bank_slot_bytes(tensor) : 0;
+            costs[layer] += slot ? slot * cfg.n_experts_used : tensor.bytes;
+        }
+    }
+    for (int l = 0; l < cfg.n_layer; ++l)
+        if (cfg.is_kv_source(l))
+            costs[l] += context / cfg.compress_ratios[l] * (row + sizeof(float) * uint64_t(cfg.indexer_head_dim));
+    return costs;
+}
+
+std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context, LayerRange range,
+                                        std::shared_ptr<TpComm> comm, size_t budget, bool quant,
+                                        size_t keep_free, size_t *planned_experts) {
+    require_mma("DeepSeek-V4.1 (CUDA engine)");
+    ds41_validate_schema(g, cfg);
+    const double limit = g.num("deepseek41.context_length", 1048576);
+    if (!context || context > limit || context > 1048576 || range.lo >= range.hi || range.hi > uint32_t(cfg.n_layer))
+        throw std::invalid_argument("deepseek41: invalid context or layer range");
+    if ((!comm && (range.lo != 0 || range.hi != uint32_t(cfg.n_layer))) || cfg.head_dim > 2048 ||
+        cfg.hc_mult > 16 || cfg.n_experts > 1024 || cfg.n_experts_used > 64)
+        throw std::invalid_argument("deepseek41: geometry is outside the CUDA kernel limits");
+    if (quant && (cfg.head_dim % 32 || cfg.indexer_head_dim % 32 || (cfg.n_heads / cfg.o_groups * cfg.head_dim) % 32))
+        throw std::invalid_argument("deepseek41: CUDA activation quantization requires 32-element alignment");
+    auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant, keep_free);
+    if (planned_experts) *planned_experts = engine->expert_bytes;
+    return engine;
+}
+
+}  // namespace tqllm

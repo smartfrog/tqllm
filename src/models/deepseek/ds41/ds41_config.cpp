@@ -369,4 +369,27 @@ void ds41_validate_schema(const GgufFile & g, const Ds41Config & c) {
     }
 }
 
+std::vector<float> ds41_rope_freqs(const Ds41Config &cfg, bool compressed) {
+    const int rd = cfg.rope_dim;
+    const float base = compressed ? cfg.compress_rope_theta : cfg.rope_theta;
+    std::vector<float> freqs(size_t(rd / 2));
+    for (size_t i = 0; i < freqs.size(); ++i)
+        freqs[i] = 1.0f / std::pow(base, float(2 * i) / float(rd));
+    if (compressed && cfg.rope_orig_ctx > 0 && cfg.rope_factor > 1.0f) {
+        constexpr double two_pi = 6.283185307179586476925286766559;
+        auto correction = [&](float rotations) {
+            return double(rd) * std::log(double(cfg.rope_orig_ctx) / (double(rotations) * two_pi)) /
+                   (2.0 * std::log(double(base)));
+        };
+        const double low = std::max(std::floor(correction(cfg.rope_beta_fast)), 0.0);
+        const double high = std::min(std::ceil(correction(cfg.rope_beta_slow)), double(rd - 1));
+        const double width = std::max(high - low, 1e-3);
+        for (size_t i = 0; i < freqs.size(); ++i) {
+            const double smooth = 1.0 - std::clamp((double(i) - low) / width, 0.0, 1.0);
+            freqs[i] = float(double(freqs[i]) / double(cfg.rope_factor) * (1.0 - smooth) + double(freqs[i]) * smooth);
+        }
+    }
+    return freqs;
+}
+
 }  // namespace tqllm

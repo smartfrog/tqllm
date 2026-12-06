@@ -281,6 +281,7 @@ public:
         return e_->spec_finish(stats);
     }
     const std::vector<uint32_t> & spec_tokens(int s) const override { return e_->spec_tokens(s); }
+    bool first_logits(std::vector<float> & out) const override { return e_->first_logits(out); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override { return e_->prefix_reuse(s, p); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const override {
         return e_->prefix_reuse(s, p, images);

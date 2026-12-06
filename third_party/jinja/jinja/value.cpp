@@ -350,6 +350,22 @@ const func_builtins & global_builtins() {
             std::string msg = args.get_pos(0)->as_string().str();
             throw raised_exception("Jinja Exception: " + msg);
         }},
+        {"dict", [](const func_args & args) -> value {
+            auto out = mk_val<value_object>();
+            bool first = true;
+            for (const auto & arg : args.get_args()) {
+                if (is_val<value_kwarg>(arg)) {
+                    auto kwarg = cast_val<value_kwarg>(arg);
+                    out->insert(kwarg->key, kwarg->val);
+                } else if (first && is_val<value_object>(arg)) {
+                    for (const auto & [key, val] : arg->as_ordered_object()) out->insert(key, val);
+                } else {
+                    throw raised_exception("dict() expects an optional mapping followed by keyword arguments");
+                }
+                first = false;
+            }
+            return out;
+        }},
         {"namespace", [](const func_args & args) -> value {
             auto out = mk_val<value_object>();
             for (const auto & arg : args.get_args()) {
