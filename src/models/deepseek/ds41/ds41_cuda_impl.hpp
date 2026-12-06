@@ -172,6 +172,7 @@ struct Ds41Cuda final : Engine {
     const int index_group;
     int pf_window = 0;
     uint32_t eos_id = 0, position = 0, pending_token = 0, generation_limit = 0;
+    uint32_t swa_retained_from = 0;
     bool valid = true, ignore_eos = false, first_logits_ready = false;
     std::vector<uint32_t> generated;
     std::vector<uint32_t> cached_tokens;

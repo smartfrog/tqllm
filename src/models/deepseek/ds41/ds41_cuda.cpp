@@ -74,11 +74,15 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
 }
 
 void Ds41Cuda::record_cached(const uint32_t *ids, uint32_t pos, int n) {
-    if (pos == 0) cached_tokens.assign(ids, ids + n);
-    else {
+    if (pos == 0) {
+        swa_retained_from = 0;
+        cached_tokens.assign(ids, ids + n);
+    } else {
         cached_tokens.resize(pos);
         cached_tokens.insert(cached_tokens.end(), ids, ids + n);
     }
+    if (position > uint32_t(ring_rows))
+        swa_retained_from = std::max(swa_retained_from, position - uint32_t(ring_rows));
 }
 
 uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids) const {
@@ -91,10 +95,10 @@ uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids) const {
         if (r > 1) align = std::lcm(align, uint32_t(r));
     const uint32_t resume = uint32_t(match / align) * align;
     if (!resume) return 0;
-    // All SWA rows needed by query at `resume` must still be intact in the ring buffer after writes up to `position - 1`.
+    // Rewinding the logical position does not restore overwritten SWA rows.
     const uint32_t win = uint32_t(cfg.sliding_window);
     const uint32_t oldest_need = resume >= win ? resume - win + 1 : 0;
-    if (position - oldest_need > uint32_t(ring_rows)) return 0;
+    if (oldest_need < swa_retained_from) return 0;
     return resume;
 }
 

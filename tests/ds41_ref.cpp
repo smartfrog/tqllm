@@ -1518,6 +1518,37 @@ void test_cuda_prefix_cache(const std::string &iq_path) {
     std::fprintf(stderr, "ds41 test: single-GPU prefix cache OK\n");
 }
 
+void test_cuda_prefix_ring_wrap(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    auto engine = make_ds41_engine(g, cfg, 1280, range, {}, 0, true);
+    auto cold = make_ds41_engine(g, cfg, 1280, range, {}, 0, true);
+    for (auto *e : {engine.get(), cold.get()}) {
+        e->set_ignore_eos(true);
+        ds41_set_prefill_window(*e, 0);
+    }
+
+    // At 1088 tokens the SWA ring (window + 1024) has overwritten rows needed by the second shortening.
+    std::vector<uint32_t> ids(1088);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t((i * 11 + i / 7 + 1) % cfg.vocab);
+    engine->spec_begin(ids, 1, 0);
+
+    for (const auto &[size, reuse] : {std::pair{128u, 126u}, std::pair{48u, 0u}}) {
+        ids.resize(size);
+        const std::string label = "wrapped prefix shortening to " + std::to_string(size);
+        const uint32_t actual = engine->prefix_reuse(0, ids);
+        engine->spec_begin(ids, 1, 0);
+        cold->spec_abort(0);
+        cold->spec_begin(ids, 1, 0);
+        compare_gpu(gpu_logits(*engine), gpu_logits(*cold).data(), 1e-4f, label + " logits vs cold");
+        check(engine->spec_tokens(0) == cold->spec_tokens(0), label + " argmax vs cold");
+        check(actual == reuse, label + " reusable tokens");
+    }
+    ids.push_back(1);
+    check(engine->prefix_reuse(0, ids) == 48, "fresh prefill restores reuse after a wrapped ring");
+}
+
 void test_cuda_split_cancel(const std::string &iq_path, int port) {
     const auto g = gguf_open(iq_path);
     const auto cfg = ds41_parse_config(g);
@@ -1708,6 +1739,7 @@ int main() {
     const std::string iq_path = test_cuda_expert_budgets(tmp_dir, big_mult);
     test_cuda_cancel_and_progress(iq_path);
     test_cuda_prefix_cache(iq_path);
+    test_cuda_prefix_ring_wrap(iq_path);
     if (devices >= 2 && device_caps(1).mma_m16n8) {
         const int base_port = 30000 + int(os::process_id() % 20000);
         test_cuda_split(p1, 0, base_port);
