@@ -6,6 +6,7 @@
 #include "stacked_experts.hpp"
 #include "tp_comm.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -98,6 +99,7 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n) {
         const bool masked = cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer;
         const int ih = cfg.indexer_heads, id = cfg.indexer_head_dim;
         const int max_visible = (pos + n) / ratio;
+        lap(Ds41Prof::attn);
         if (max_visible && (candidate_source || max_visible > cfg.indexer_top_k)) {
             project(w.iq.mat, qr, iq, n);
             ds41_rope_tail(iq, ih, id, rd, freq, pos, 1, false, n, s());
@@ -110,6 +112,7 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n) {
                             topk_ids, topk_counts, index_scores, block_max, ih, id, cfg.indexer_top_k,
                             cfg.candidate_block_size, cfg.candidate_top_k_blocks, candidate_source, masked,
                             ratio, pos, max_compressed, block_stride, n, s());
+        lap(Ds41Prof::index);
     }
     const float *comp = source < 0 ? nullptr : compressed[source].row(0, true, 0);
     ds41_sparse_attn(q, w.sinks, ring, comp, topk_ids, topk_counts, attended, heads, D, cfg.sliding_window,
@@ -157,13 +160,23 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
     ds41_check(cudaMemcpyAsync(host_experts.data(), expert_ids, host_experts.size() * sizeof(int),
                               cudaMemcpyDeviceToHost, s()), "reading routed experts");
     synchronize();
+    lap(Ds41Prof::route);
     const int local_layer = layer - lo;
-    for (const auto &wave : stacked_expert_waves(host_experts, K, bank->slots(local_layer))) {
+    const auto waves = stacked_expert_waves(host_experts, K, bank->slots(local_layer));
+    if (prof.on) {
+        auto unique = host_experts;
+        std::sort(unique.begin(), unique.end());
+        prof.chunk.unique += uint64_t(std::unique(unique.begin(), unique.end()) - unique.begin());
+        prof.chunk.waves += waves.size();
+        for (const auto &wave : waves) prof.chunk.requested += wave.ids.size();
+    }
+    for (const auto &wave : waves) {
         const int first = wave.first, count = wave.tokens;
         const auto begin = host_experts.begin() + first * K;
         const auto slots = bank->prepare(local_layer, {begin, begin + count * K});
         ds41_check(cudaMemcpyAsync(expert_ids, slots.data(), slots.size() * sizeof(int), cudaMemcpyHostToDevice, s()),
                    "uploading expert slot IDs");
+        lap(Ds41Prof::load);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
         g.fmt->expert_matvec(g, expert_input + size_t(first) * H, gate_b, F, expert_ids, count, K, false, s());
         u.fmt->expert_matvec(u, expert_input + size_t(first) * H, up_b, F, expert_ids, count, K, false, s());
@@ -173,6 +186,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
         moe_common::moe_sum(down_b, route_weights + first * K, shared_output ? shared_output + size_t(first) * H : nullptr,
                             y + size_t(first) * H, K, H, s(), count);
         synchronize();
+        lap(Ds41Prof::expert);
     }
 }
 
@@ -221,8 +235,10 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                                       cudaMemcpyHostToDevice, s()), "uploading embeddings");
             synchronize();
             ds41_init_pre(pre, hc, n, s());
+            lap(Ds41Prof::embed);
         } else {
             relay(incoming, false, pos, n);
+            lap(Ds41Prof::relay_wait);
         }
         std::vector<int64_t> hashes;
         if (engram.is_open()) {
@@ -247,22 +263,28 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                 synchronize();
                 project(w.engram.mat, engram_input, engram_output, n);
                 ds41_engram_apply(h, engram_output, w.engram_gate, hc, H, cfg.rms_eps, n, s());
+                lap(Ds41Prof::embed);
             }
             prepare(w.attn, n);
             attention(w, l, pos, n);
             ds41_hc_post(y, h, post, comb, h_next, hc, H, n, s());
             std::swap(h, h_next);
+            lap(Ds41Prof::attn);
             prepare(w.ffn, n);
             moe(w, l, n);
             ds41_hc_post(y, h, post, comb, h_next, hc, H, n, s());
             std::swap(h, h_next);
+            lap(Ds41Prof::expert);
             if (capture && l + 1 < cfg.n_layer) {
                 ds41_hc_pre(h, pre, x, hc, H, 1, s());
                 ds41_check(cudaMemcpyAsync(capture + size_t(l) * H, x, H * sizeof(float), cudaMemcpyDeviceToHost, s()),
                            "capturing hidden state");
             }
         }
-        if (hi < cfg.n_layer) relay(outgoing, true, pos, n);
+        if (hi < cfg.n_layer) {
+            relay(outgoing, true, pos, n);
+            lap(Ds41Prof::relay_send);
+        }
         int next = 0;
         if (hi == cfg.n_layer && (sample || capture)) {
             ds41_hc_pre(h + size_t(n - 1) * hc * H, pre + size_t(n - 1) * hc, x, hc, H, 1, s());
@@ -286,6 +308,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             ds41_check(cudaMemcpyAsync(&next, next_token, sizeof(int), cudaMemcpyDeviceToHost, s()), "reading greedy token");
         }
         synchronize();
+        lap(Ds41Prof::head);
         if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
         position = uint32_t(pos + n);
         valid = true;

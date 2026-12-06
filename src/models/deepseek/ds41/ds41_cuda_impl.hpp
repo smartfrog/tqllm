@@ -2,6 +2,7 @@
 
 #include "ds41_cuda.hpp"
 #include "ds41_engram.hpp"
+#include "ds41_prof.hpp"
 #include "ds41_split.hpp"
 #include "engine.hpp"
 #include "kv_store.hpp"
@@ -109,6 +110,7 @@ struct Ds41Cuda final : Engine {
     std::vector<int32_t> history;
     std::vector<float> host_rows;
     std::vector<int> host_experts;
+    Ds41Prof prof;
 
     Ds41Matrix head;
     const float *final_norm = nullptr, *window_freq = nullptr, *compressed_freq = nullptr;
@@ -135,6 +137,9 @@ struct Ds41Cuda final : Engine {
     void moe(const Ds41Layer &w, int layer, int n);
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr);
+    uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample);
+    void lap(Ds41Prof::Phase phase);
+    ExpertCacheStats cache_stats() const { return bank ? bank->stats() : ExpertCacheStats{}; }
     void validate(const uint32_t *ids, uint32_t pos, size_t n) const;
 };
 

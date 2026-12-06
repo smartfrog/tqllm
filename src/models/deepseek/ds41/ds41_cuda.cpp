@@ -19,6 +19,20 @@ void Ds41Cuda::synchronize() {
     ds41_check(cudaStreamSynchronize(s()), "synchronizing CUDA stream");
 }
 
+void Ds41Cuda::lap(Ds41Prof::Phase phase) {
+    if (!prof.on) return;
+    synchronize();
+    prof.lap(phase);
+}
+
+uint32_t Ds41Cuda::prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample) {
+    if (!prof.on) return forward(ids, pos, n, sample);
+    prof.begin_chunk(cache_stats());
+    const uint32_t next = forward(ids, pos, n, sample);
+    prof.end_chunk(tp ? tp->rank() : 0, index, pos, n, cache_stats());
+    return next;
+}
+
 void Ds41Cuda::validate(const uint32_t *ids, uint32_t pos, size_t n) const {
     if (pos > capacity || n > capacity - pos)
         throw std::invalid_argument("deepseek41: tokens exceed context capacity");
@@ -37,8 +51,10 @@ uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) 
 bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     validate(ids.data(), pos, ids.size());
     first_logits_ready = false;
+    prof.begin_request();
     for (size_t i = 0; i < ids.size(); i += chunk)
-        forward(ids.data() + i, int(pos + i), int(std::min<size_t>(chunk, ids.size() - i)), false);
+        prefill_chunk(ids.data() + i, int(i / chunk), int(pos + i), int(std::min<size_t>(chunk, ids.size() - i)), false);
+    if (prof.on) prof.end_request(tp ? tp->rank() : 0);
     return true;
 }
 
@@ -49,12 +65,14 @@ void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int)
     generated.clear();
     first_logits_ready = false;
     generation_limit = uint32_t(std::min<size_t>(limit, capacity - ids.size() + 1));
+    prof.begin_request();
     for (size_t i = 0; i < ids.size(); i += chunk) {
         const int n = int(std::min<size_t>(chunk, ids.size() - i));
-        pending_token = forward(ids.data() + i, int(i), n, i + n == ids.size());
+        pending_token = prefill_chunk(ids.data() + i, int(i / chunk), int(i), n, i + n == ids.size());
     }
     prefill_done = Clock::now();
     prefill_us = elapsed_us(start, prefill_done);
+    if (prof.on) prof.end_request(tp ? tp->rank() : 0);
     first_logits_ready = scores != nullptr;
     if (generation_limit && (ignore_eos || pending_token != eos())) generated.push_back(pending_token);
 }

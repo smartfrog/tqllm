@@ -110,6 +110,7 @@ Generated from `config/debug_keys.yaml`.
 | `draft_split_sync` |  | Metal DFlash2: as draft_split, evaluating at each mark (GPU time per part) |
 | `draft_stages` |  | tqmlx-dflash bench: time the draft-ahead draft per stage |
 | `drip` |  | expert caches: each background refill drip (experts, MB, still queued) on stderr |
+| `ds41_prof` |  | DeepSeek-V4.1 CUDA: per prefill chunk and request, wall ms per phase (synchronized), expert bank hits / misses / upload MB and storage reads on stderr |
 | `dump_attn` | FILE | Flash-Next: keep fp32 attention input rows instead of skipping them |
 | `dump_feats` | DIR | DSpark drafter training data: the target layers' rows per request |
 | `dump_gdn` | FILE | Flash-Next: Gated DeltaNet layer dumps (turns off the FP16 input images so the dump sees fp32 rows) |
