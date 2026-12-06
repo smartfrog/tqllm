@@ -1624,7 +1624,7 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
         bool cancelled = false;
         try {
             PrefillObservation obs([&](uint32_t done, uint32_t, uint32_t) {
-                if (done >= 2048) in_win1.store(true, std::memory_order_relaxed);
+                if (done > 4096 && done < ids_mw.size()) in_win1.store(true, std::memory_order_relaxed);
             });
             PrefillCancellation cancel([&] { return in_win1.load(std::memory_order_relaxed); });
             model.spec_begin(ids_mw, 2, 0);
