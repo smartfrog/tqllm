@@ -76,9 +76,9 @@ const void *Ds41Cuda::upload(const void *src, size_t bytes) {
 }
 
 Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRange range,
-                   std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free)
+                   std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
-      tp(std::move(comm)), reference_quant(quant), chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
+      tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse), chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
       // The window for the first query must survive bulk writes for the rest of the chunk, plus slack for prefix reuse.
       ring_rows(std::min<int64_t>(ctx, int64_t(cfg.sliding_window) + std::max(chunk - 1, kDs41PrefixSlack))),
       max_compressed(std::any_of(cfg.compress_ratios.begin(), cfg.compress_ratios.end(),
@@ -435,7 +435,7 @@ std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg,
 
 std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context, LayerRange range,
                                         std::shared_ptr<TpComm> comm, size_t budget, bool quant,
-                                        size_t keep_free, size_t *planned_experts) {
+                                        size_t keep_free, size_t *planned_experts, bool prompt_reuse) {
     require_mma("DeepSeek-V4.1 (CUDA engine)");
     ds41_validate_schema(g, cfg);
     const double limit = g.num("deepseek41.context_length", 1048576);
@@ -446,7 +446,7 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
         throw std::invalid_argument("deepseek41: geometry is outside the CUDA kernel limits");
     if (quant && (cfg.head_dim % 32 || cfg.indexer_head_dim % 32 || (cfg.n_heads / cfg.o_groups * cfg.head_dim) % 32))
         throw std::invalid_argument("deepseek41: CUDA activation quantization requires 32-element alignment");
-    auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant, keep_free);
+    auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant, keep_free, prompt_reuse);
     if (planned_experts) *planned_experts = engine->expert_bytes;
     return engine;
 }

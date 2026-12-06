@@ -152,6 +152,13 @@ static void run() {
         }
         {
             MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
+            current.set_miss_stream(misses);
+            require(current.split(), "loader misses also upload on the bound miss stream");
+            selected = &current;
+            compare(0, {0, 1, 1, 2});
+        }
+        {
+            MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
             current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
             current.set_miss_stream(misses); selected = &current;
             for (int l = 0; l < layers; ++l) {

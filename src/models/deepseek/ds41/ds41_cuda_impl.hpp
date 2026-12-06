@@ -133,7 +133,7 @@ struct Ds41PrefillWork {
 
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
-             size_t expert_budget, bool reference_quant, size_t keep_free);
+             size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse);
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
@@ -166,7 +166,7 @@ struct Ds41Cuda final : Engine {
     const uint32_t capacity;
     const int lo, hi;
     const std::shared_ptr<TpComm> tp;
-    const bool reference_quant;
+    const bool reference_quant, prompt_reuse;
     const int chunk, ring_rows, max_compressed, block_stride;
     const Ds41Cut incoming, outgoing;
     const int index_group;

@@ -46,6 +46,10 @@ struct TpChannel final : ByteChannel {
     std::shared_ptr<TpComm> tp;
 };
 
+bool ds41_prompt_reuse(const EngineOptions &o) {
+    return o.prompt_cache_set ? o.prompt_cache : tail_prefill_reuse(o);
+}
+
 void check_ds41_split(TpComm &comm, const GgufFile &g, const Ds41Config &cfg, uint32_t context,
                       const EngineOptions &o, uint64_t margin) {
     uint64_t layout = 14695981039346656037ull;
@@ -55,12 +59,13 @@ void check_ds41_split(TpComm &comm, const GgufFile &g, const Ds41Config &cfg, ui
         add(v);
     for (const auto *values : {&cfg.compress_ratios, &cfg.kv_src_of, &cfg.topk_src_of})
         for (int v : *values) add(v);
+    add(ds41_prompt_reuse(o));
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * comm.world());
     comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);
     for (int r = 0; r < comm.world(); ++r)
         if (!std::equal(mine.begin(), mine.end(), ranks.begin() + r * mine.size()))
-            throw std::invalid_argument("deepseek41: all layer-split ranks need the same context, fit settings and model layout");
+            throw std::invalid_argument("deepseek41: all layer-split ranks need the same context, fit settings, prompt cache and model layout");
 }
 // --split layer: each rank loads its layers; the ranks first agree on the layer ranges (by each card's free memory, or
 // --split-at). With the memory fit (-fit, default on) all ranks load at the same context, gather their memory readings
@@ -100,7 +105,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
         ds_range = ranges[o.tp_rank];
     }
     auto load = [&](uint32_t ctx) {
-        return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes)
+        return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes, ds41_prompt_reuse(o))
                   : make_qwen35_split_engine(m, t, ctx, slots, o, comm);
     };
     auto sync_ds41_window = [&](Engine &e) {
@@ -198,7 +203,7 @@ void register_builtin_engines() {
                          auto cfg = ds41_parse_config(g);
                          const uint32_t layers = cfg.n_layer;
                          return make_ds41_engine(g, std::move(cfg), c, {0, layers}, {}, 0, true,
-                                                 fit_margin(o.fit, o.fit_target_mb, false));
+                                                 fit_margin(o.fit, o.fit_target_mb, false), nullptr, ds41_prompt_reuse(o));
                      }, false});
     register_engine({"inkling2", [](const std::filesystem::path & p) {  // the checkpoint folder, or llama.cpp's inkling2_loop GGUF
                          return hf_folder_arch(p.string()) == "inkling2-loop" || (p.extension() == ".gguf" && gguf_architecture(p.string()) == "inkling2_loop");

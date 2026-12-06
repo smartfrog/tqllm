@@ -120,14 +120,17 @@ public:
     // sm_70 one card: a prepare waits for the drip batch in flight only when it reads an expert the batch writes (and
     // never evicts one), instead of every prepare of a bank the batch touches waiting on the bank's ready event
     void set_drip_slot_waits(bool on);
-    // Split mode: misses upload on their own stream; the compute stream waits only in wait_misses(), so routed
-    // experts that hit (last_missed() == 0 per assignment of the last prepare) can run while misses land.
+    // Bind a separate upload stream. Hits (last_missed() == 0 per assignment) can run while misses land.
     void set_miss_stream(cudaStream_t);
     // A sequence's stream that ends: unbinds only when `mine` is the stream bound last (np > 1: another sequence's
     // binding stays, so its misses keep the copy engine)
     void release_miss_stream(cudaStream_t mine);
     void set_staged_misses(bool enabled);
+    // prepare() can enqueue misses on a separate stream (including loader-repacked misses). Call wait_misses()
+    // before consuming missed slots.
     bool split() const;
+    // Split uploads for registered prepacked or staged bank-layout sources.
+    bool split_bank_layout_misses() const;
     const std::vector<uint8_t> & last_missed() const;
     void wait_misses();
     uint64_t prefetched() const;

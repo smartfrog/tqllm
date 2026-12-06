@@ -636,7 +636,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         std::swap(s.staging_ready, s.staging_alt_ready);
         if (s.staging_ready) checked(cudaEventSynchronize(s.staging_ready));
     }
-    const bool split = s.miss_stream && ((s.registered && s.prepacked) || s.staged_misses || all_loader);
+    const bool split = split_bank_layout_misses() || (this->split() && all_loader);
     size_t need = 0;
     for (size_t k = 0; k < incoming.size(); ++k) {
         const bool direct_reg = !stream_payloads && s.prepacked && s.registered && split && !host_coherent() &&
@@ -1298,7 +1298,10 @@ void MixedExpertCache::set_staged_misses(bool enabled) {
     if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
     s.staged_misses = enabled;
 }
-bool MixedExpertCache::split() const { return state_->miss_stream && ((state_->registered && state_->prepacked) || state_->staged_misses); }
+bool MixedExpertCache::split() const { return state_->miss_stream != nullptr; }
+bool MixedExpertCache::split_bank_layout_misses() const {
+    return split() && ((state_->registered && state_->prepacked) || state_->staged_misses);
+}
 const std::vector<uint8_t> & MixedExpertCache::last_missed() const { return state_->missed; }
 void MixedExpertCache::wait_misses() { state_->wait_misses_impl(); }
 uint64_t MixedExpertCache::prefetched() const { return state_->prefetch_count; }

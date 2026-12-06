@@ -1284,6 +1284,8 @@ void test_cuda_split(const std::string &path, uint32_t cut, int port) {
     options.split_layers = true;
     options.tp_world = 2;
     options.tp_port = port;
+    options.exact = false;
+    options.prompt_cache_set = true;
     if (cut) options.split_at = {cut};
     auto peer = std::async(std::launch::async, [&] {
         EngineOptions follower = options;
@@ -1297,6 +1299,7 @@ void test_cuda_split(const std::string &path, uint32_t cut, int port) {
     {
         Model model(path, "", 96, 1, options);
         model.prefill_state({ids.begin(), ids.begin() + 5}, 0);
+        check(model.prefix_reuse(0, ids) == 0, label + " honors --prompt-cache off");
         model.set_ignore_eos(true);
         model.spec_begin(ids, 2, 0);
         std::vector<float> logits;
@@ -1549,6 +1552,29 @@ void test_cuda_prefix_ring_wrap(const std::string &iq_path) {
     check(engine->prefix_reuse(0, ids) == 48, "fresh prefill restores reuse after a wrapped ring");
 }
 
+void test_cuda_prefix_options(const std::string &path) {
+    const std::vector<uint32_t> ids{3, 5, 7, 9, 11, 13, 15, 17, 19};
+    struct Case { bool exact, cache_set, cache; uint32_t reuse; const char *label; };
+    for (const auto &c : {Case{true, false, false, 0, "default exact"},
+                          Case{false, true, false, 0, "explicit cache off"},
+                          Case{true, true, true, 8, "explicit cache on"},
+                          Case{false, false, false, 8, "exact off"}}) {
+        EngineOptions options;
+        options.exact = c.exact;
+        options.prompt_cache_set = c.cache_set;
+        options.prompt_cache = c.cache;
+        Model model(path, "", 96, 1, options);
+        model.prefill_state({ids.begin(), ids.end() - 1}, 0);
+        const uint32_t reuse = model.prefix_reuse(0, ids);
+        uint32_t cached = UINT32_MAX;
+        {
+            PrefillObservation obs([&](uint32_t, uint32_t, uint32_t from_cache) { cached = from_cache; });
+            model.spec_begin(ids, 1, 0);
+        }
+        check(reuse == c.reuse && cached == c.reuse, std::string("single GPU prefix reuse: ") + c.label);
+    }
+}
+
 void test_cuda_split_cancel(const std::string &iq_path, int port) {
     const auto g = gguf_open(iq_path);
     const auto cfg = ds41_parse_config(g);
@@ -1563,6 +1589,7 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
     options.tp_world = 2;
     options.tp_port = port;
     options.split_at = {3};
+    options.prompt_cache = options.prompt_cache_set = true;
     auto peer = std::async(std::launch::async, [&] {
         EngineOptions follower = options;
         follower.tp_rank = 1;
@@ -1660,7 +1687,7 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
     std::fprintf(stderr, "ds41 test: 2-GPU multi-window split cancel & prefix cache OK\n");
 }
 
-void test_cuda_split_options(const std::string &path, int port) {
+void test_cuda_split_options(const std::string &path, int port, bool cache_mismatch) {
     auto rank = [&](int id) {
         EngineOptions options;
         options.split_layers = true;
@@ -1668,11 +1695,13 @@ void test_cuda_split_options(const std::string &path, int port) {
         options.tp_rank = id;
         options.tp_peer = "127.0.0.1";
         options.tp_port = port;
-        options.fit = id == 0;
+        options.fit = cache_mismatch || id == 0;
+        options.prompt_cache_set = cache_mismatch;
+        options.prompt_cache = cache_mismatch && id == 0;
         const auto status = cudaSetDevice(id);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         try {
-            Model model(path, "", 96 + id, 1, options);
+            Model model(path, "", cache_mismatch ? 96 : 96 + id, 1, options);
         } catch (const std::invalid_argument &e) {
             return std::string(e.what()).find("same context, fit settings") != std::string::npos;
         }
@@ -1680,7 +1709,8 @@ void test_cuda_split_options(const std::string &path, int port) {
     };
     auto peer = std::async(std::launch::async, rank, 1);
     const bool refused = rank(0);
-    check(peer.get() && refused, "both ranks reject mismatched context and fit before loading");
+    check(peer.get() && refused, cache_mismatch ? "both ranks reject mismatched prefix reuse before loading"
+                                               : "both ranks reject mismatched context and fit before loading");
 }
 
 void test_cuda_split_mixed_engine(const std::string &path, const std::string &dir, int port) {
@@ -1740,17 +1770,19 @@ int main() {
     test_cuda_cancel_and_progress(iq_path);
     test_cuda_prefix_cache(iq_path);
     test_cuda_prefix_ring_wrap(iq_path);
+    test_cuda_prefix_options(iq_path);
     if (devices >= 2 && device_caps(1).mma_m16n8) {
         const int base_port = 30000 + int(os::process_id() % 20000);
         test_cuda_split(p1, 0, base_port);
         test_cuda_split(p1, 2, base_port + 1);
         test_cuda_split(p1, 4, base_port + 2);
-        test_cuda_split_options(p1, base_port + 3);
+        test_cuda_split_options(p1, base_port + 3, false);
         test_cuda_split_mixed_engine(p1, tmp_dir, base_port + 4);
         test_cuda_split_iq(iq_path, 0, base_port + 5);
         test_cuda_split_iq(iq_path, 2, base_port + 6);
         test_cuda_split_iq(iq_path, 4, base_port + 7);
         test_cuda_split_cancel(iq_path, base_port + 8);
+        test_cuda_split_options(p1, base_port + 9, true);
     }
 #endif
     check(g.tensors.at("per_layer_token_embd.weight").type == GGML_MXFP8_BLK, "2-shard Engram type-43 -> MXFP8_BLK");

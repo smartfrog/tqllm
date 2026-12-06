@@ -86,7 +86,7 @@ void Ds41Cuda::record_cached(const uint32_t *ids, uint32_t pos, int n) {
 }
 
 uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids) const {
-    if (!valid || cached_tokens.empty() || cached_tokens.size() != position || ids.size() < 2) return 0;
+    if (!prompt_reuse || !valid || cached_tokens.empty() || cached_tokens.size() != position || ids.size() < 2) return 0;
     const size_t limit = std::min(cached_tokens.size(), ids.size() - 1);
     size_t match = 0;
     while (match < limit && cached_tokens[match] == ids[match]) ++match;
