@@ -89,6 +89,7 @@ void Ds41Cuda::finish_prefill_cancel(bool broadcast) {
     }
     valid = false;
     generated.clear();
+    cached_tokens.clear();
     first_logits_ready = false;
 }
 
@@ -487,12 +488,15 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
         lap(Ds41Prof::head);
         if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
         position = uint32_t(pos + n);
+        record_cached(ids, uint32_t(pos), n);
         valid = true;
         return uint32_t(next);
     } catch (const PrefillCancelled &) {
         finish_prefill_cancel(gate.broadcast);
         throw;
     } catch (...) {
+        valid = false;
+        cached_tokens.clear();
         if (tp) tp->shutdown();
         throw;
     }
@@ -553,10 +557,11 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work() {
     return *pf_work;
 }
 
-uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample) {
+uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample, uint32_t cached) {
     const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used, E = cfg.n_experts;
     const int D = cfg.head_dim, heads = cfg.n_heads;
     const int win_cap = std::min(total, pf_window);
+    const uint32_t full_total = cached + uint32_t(total);
     uint32_t final_next = 0;
     Ds41CancelGate gate{tp.get(), true};
     try {
@@ -881,8 +886,8 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                 hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);
                 lap(Ds41Prof::expert);
                 if ((!tp || tp->rank() == 0) && prefill_observer) {
-                    const uint32_t layer_done = uint32_t(off) + uint32_t(uint64_t(n) * uint64_t(l - lo + 1) / uint64_t(cfg.n_layer));
-                    prefill_completed(s(), layer_done, uint32_t(total), 0);
+                    const uint32_t layer_done = cached + uint32_t(off) + uint32_t(uint64_t(n) * uint64_t(l - lo + 1) / uint64_t(cfg.n_layer));
+                    prefill_completed(s(), layer_done, full_total, cached);
                 }
             }
 
@@ -911,13 +916,14 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                 ds41_check(cudaMemcpyAsync(&next, next_token, sizeof(int), cudaMemcpyDeviceToHost, s()), "reading greedy token");
             }
             // On single-GPU or after rank 0 received the final sampled logits from the last rank,
-            // every rank has completed up to off + n; on intermediate split windows keep layer-level progress.
+            // every rank has completed up to cached + off + n; on intermediate split windows keep layer-level progress.
             if (!tp || (tp->rank() == 0 && do_sample))
-                prefill_completed(s(), uint32_t(off + n), uint32_t(total), 0);
+                prefill_completed(s(), cached + uint32_t(off + n), full_total, cached);
             synchronize();
             lap(Ds41Prof::head);
             if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
             position = uint32_t(wpos + n);
+            record_cached(ids + off, uint32_t(wpos), n);
             valid = true;
             if (prof.on) prof.end_chunk(tp ? tp->rank() : 0, widx, wpos, n, cache_stats());
             if (do_sample) final_next = uint32_t(next);
@@ -926,6 +932,8 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
         finish_prefill_cancel(gate.broadcast);
         throw;
     } catch (...) {
+        valid = false;
+        cached_tokens.clear();
         if (tp) tp->shutdown();
         throw;
     }

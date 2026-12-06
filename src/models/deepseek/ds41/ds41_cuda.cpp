@@ -4,6 +4,7 @@
 #include "tp_comm.hpp"
 
 #include <algorithm>
+#include <numeric>
 
 namespace tqllm {
 namespace {
@@ -68,22 +69,64 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     return true;
 }
 
+void Ds41Cuda::record_cached(const uint32_t *ids, uint32_t pos, int n) {
+    if (pos == 0) cached_tokens.assign(ids, ids + n);
+    else {
+        cached_tokens.resize(pos);
+        cached_tokens.insert(cached_tokens.end(), ids, ids + n);
+    }
+}
+
+uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids) const {
+    if (!valid || cached_tokens.empty() || cached_tokens.size() != position || ids.size() < 2) return 0;
+    const size_t limit = std::min(cached_tokens.size(), ids.size() - 1);
+    size_t match = 0;
+    while (match < limit && cached_tokens[match] == ids[match]) ++match;
+    uint32_t align = 1;
+    for (int r : cfg.compress_ratios)
+        if (r > 1) align = std::lcm(align, uint32_t(r));
+    const uint32_t resume = uint32_t(match / align) * align;
+    if (!resume) return 0;
+    // All SWA rows needed by query at `resume` must still be intact in the ring buffer after writes up to `position - 1`.
+    const uint32_t win = uint32_t(cfg.sliding_window);
+    const uint32_t oldest_need = resume >= win ? resume - win + 1 : 0;
+    if (position - oldest_need > uint32_t(ring_rows)) return 0;
+    return resume;
+}
+
 void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) {
     if (ids.empty()) throw std::invalid_argument("deepseek41: empty prompt");
     validate(ids.data(), 0, ids.size());
+    const uint32_t resume = compute_resume(ids);
+    if (resume) {
+        // Rewind logical cursor and Engram n-gram history to exact state right before `resume`.
+        position = resume;
+        cached_tokens.resize(resume);
+        history.clear();
+        if (engram.is_open() && cfg.engram_ngram_size > 1) {
+            const uint32_t keep = uint32_t(cfg.engram_ngram_size - 1);
+            const uint32_t from = resume > keep ? resume - keep : 0;
+            history.reserve(resume - from);
+            for (uint32_t t = from; t < resume; ++t) history.push_back(int32_t(ids[t]));
+        }
+    }
+    const size_t fresh = ids.size() - resume;
     const auto start = Clock::now();
     generated.clear();
     first_logits_ready = false;
     generation_limit = uint32_t(std::min<size_t>(limit, capacity - ids.size() + 1));
     prof.begin_request();
-    if (use_layer_major(ids.size())) {
-        pending_token = prefill_layer_major(ids.data(), 0, int(ids.size()), true);
+    if (resume && (!tp || tp->rank() == 0) && prefill_observer) {
+        try { prefill_observer(resume, uint32_t(ids.size()), resume); } catch (...) {}
+    }
+    if (use_layer_major(fresh)) {
+        pending_token = prefill_layer_major(ids.data() + resume, int(resume), int(fresh), true, resume);
     } else {
-        for (size_t i = 0; i < ids.size(); i += chunk) {
-            const int n = int(std::min<size_t>(chunk, ids.size() - i));
-            pending_token = prefill_chunk(ids.data() + i, int(i / chunk), int(i), n, i + n == ids.size());
+        for (size_t i = 0; i < fresh; i += chunk) {
+            const int n = int(std::min<size_t>(chunk, fresh - i));
+            pending_token = prefill_chunk(ids.data() + resume + i, int(i / chunk), int(resume + i), n, i + n == fresh);
             if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0); } catch (...) {}
+                try { prefill_observer(resume + uint32_t(i + n), uint32_t(ids.size()), resume); } catch (...) {}
             }
         }
     }

@@ -1183,7 +1183,8 @@ std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier
               std::max_element(lm_last, lm_last + cfg.vocab) - lm_last,
           "IQ1_S/IQ2_XXS layer-major CPU/CUDA greedy token agrees");
 
-    // Multi-window layer-major (136 tokens across 128 + 8 windows): different GEMM batch shapes may differ by rounding.
+    // Multi-window layer-major (136 tokens across 128 + 8 windows): clear prefix cache so it runs full multi-window from 0.
+    lm_bounded->spec_abort(0);
     ds41_set_prefill_window(*lm_bounded, 128);
     check(ds41_prefill_window(*lm_bounded) == 128, "ds41_set_prefill_window shrinks window to 128");
     lm_bounded->spec_begin(long_ids, 1, 0);
@@ -1433,6 +1434,90 @@ void test_cuda_cancel_and_progress(const std::string &iq_path) {
     std::fprintf(stderr, "ds41 test: single-GPU multi-window & multi-chunk cancel & progress OK\n");
 }
 
+void test_cuda_prefix_cache(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    auto engine = make_ds41_engine(g, cfg, 512, {0, uint32_t(cfg.n_layer)}, {}, 0, true);
+    auto ref_eng = make_ds41_engine(g, cfg, 512, {0, uint32_t(cfg.n_layer)}, {}, 0, true);
+    engine->set_ignore_eos(true);
+    ref_eng->set_ignore_eos(true);
+
+    // Part A: exact same-path (token-major, pf_window=0) prefix reuse — must be near-zero (< 1e-4) including
+    // Engram history rewind, ratio=2 even alignment, SWA ring preservation, and decode step continuation.
+    ds41_set_prefill_window(*engine, 0);
+    ds41_set_prefill_window(*ref_eng, 0);
+    std::vector<uint32_t> p1(136);
+    for (size_t i = 0; i < p1.size(); ++i) p1[i] = uint32_t((i * 5 + 3) % cfg.vocab);
+    engine->spec_begin(p1, 5, 0);
+    for (int s = 0; s < 3; ++s) check(engine->spec_advance(), "prefix turn 1 advance");
+    const auto gen1 = engine->spec_tokens(0);
+    check(gen1.size() == 4, "prefix turn 1 generated 4 tokens");
+
+    // Turn 2a: multi-turn continuation (p1 + 3 stepped tokens + 19 new tokens -> align odd 139 -> even 138).
+    std::vector<uint32_t> p2 = p1;
+    p2.insert(p2.end(), gen1.begin(), gen1.begin() + 3);
+    for (int i = 0; i < 19; ++i) p2.push_back(uint32_t((i * 7 + 2) % cfg.vocab));
+    const uint32_t r2 = engine->prefix_reuse(0, p2);
+    check(r2 == 138, "prefix turn 2a aligns odd match 139 down to even 138");
+    uint32_t seen_cached = 0, seen_done = 0;
+    {
+        PrefillObservation obs([&](uint32_t done, uint32_t total, uint32_t cached) {
+            check(total == p2.size() && cached == r2 && done >= cached && done <= total, "prefix turn 2a progress bounds");
+            seen_cached = cached;
+            seen_done = done;
+        });
+        engine->spec_begin(p2, 2, 0);
+    }
+    check(seen_cached == r2 && seen_done == p2.size(), "prefix turn 2a observer reported cached and final done");
+    const auto l2_cached = gpu_logits(*engine);
+    check(engine->spec_advance(), "prefix turn 2a advance");
+    const auto t2_cached = engine->spec_tokens(0);
+
+    ref_eng->spec_begin(p2, 2, 0);
+    compare_gpu(l2_cached, gpu_logits(*ref_eng).data(), 1e-4f, "prefix turn 2a exact cached vs cold logits");
+    check(ref_eng->spec_advance() && ref_eng->spec_tokens(0) == t2_cached, "prefix turn 2a exact cached vs cold decode");
+
+    // Turn 2c: divergence inside cached prefix (rewind within SWA ring slack) + Engram history rewind.
+    std::vector<uint32_t> p4(p2.begin(), p2.begin() + 100);
+    for (int i = 0; i < 24; ++i) p4.push_back(uint32_t((p2[100 + i] + 1) % cfg.vocab));
+    const uint32_t r4 = engine->prefix_reuse(0, p4);
+    check(r4 == 100, "prefix turn 2c reuses 100 tokens before divergence");
+    engine->spec_begin(p4, 2, 0);
+    const auto l4_cached = gpu_logits(*engine);
+    ref_eng->spec_abort(0);
+    ref_eng->spec_begin(p4, 2, 0);
+    compare_gpu(l4_cached, gpu_logits(*ref_eng).data(), 1e-4f, "prefix turn 2c rewind exact cached vs cold logits");
+
+    // Part B: layer-major prefix reuse (both Turn 1 and Turn 2b fresh tail > 64 run layer-major MMQ).
+    auto lm_eng = make_ds41_engine(g, cfg, 512, {0, uint32_t(cfg.n_layer)}, {}, 0, true);
+    auto lm_ref = make_ds41_engine(g, cfg, 512, {0, uint32_t(cfg.n_layer)}, {}, 0, true);
+    lm_eng->set_ignore_eos(true);
+    lm_ref->set_ignore_eos(true);
+    lm_eng->spec_begin(p2, 2, 0);
+    std::vector<uint32_t> p3 = p2;
+    for (int i = 0; i < 136; ++i) p3.push_back(uint32_t((i * 3 + 11) % cfg.vocab));
+    const uint32_t r3 = lm_eng->prefix_reuse(0, p3);
+    check(r3 == p2.size(), "prefix turn 2b reuses full p2");
+    seen_cached = seen_done = 0;
+    {
+        PrefillObservation obs([&](uint32_t done, uint32_t total, uint32_t cached) {
+            check(total == p3.size() && cached == r3 && done >= cached && done <= total, "prefix turn 2b progress bounds");
+            seen_cached = cached;
+            seen_done = done;
+        });
+        lm_eng->spec_begin(p3, 2, 0);
+    }
+    check(seen_cached == r3 && seen_done == p3.size(), "prefix turn 2b layer-major observer");
+    const auto l3_cached = gpu_logits(*lm_eng);
+    lm_ref->spec_begin(p3, 2, 0);
+    compare_gpu(l3_cached, gpu_logits(*lm_ref).data(), 1e-3f, "prefix turn 2b layer-major cached vs cold logits");
+
+    // Cancel clears prefix cache cleanly.
+    lm_eng->spec_abort(0);
+    check(lm_eng->prefix_reuse(0, p3) == 0, "spec_abort clears prefix cache");
+    std::fprintf(stderr, "ds41 test: single-GPU prefix cache OK\n");
+}
+
 void test_cuda_split_cancel(const std::string &iq_path, int port) {
     const auto g = gguf_open(iq_path);
     const auto cfg = ds41_parse_config(g);
@@ -1511,9 +1596,37 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
         check(model.first_logits(rec_logits) && rec_logits.size() == size_t(cfg.vocab), "2-GPU recovery logits");
         compare_gpu(rec_logits, ref_logits.data(), 0.f, "2-GPU cancel recovery logits");
         check(model.spec_advance() && model.spec_tokens(0) == ref_tokens, "2-GPU cancel recovery decode");
+
+        // 2-GPU prefix cache continuation on the exact same session (ids_lm + stepped token + 80 new tokens -> layer-major tail)
+        std::vector<uint32_t> p2 = ids_lm;
+        p2.push_back(ref_tokens[0]);
+        for (int i = 0; i < 80; ++i) p2.push_back(uint32_t((i * 9 + 4) % cfg.vocab));
+        const uint32_t r2 = model.prefix_reuse(0, p2);
+        check(r2 == ids_lm.size(), "2-GPU prefix_reuse aligns 137 -> 136");
+        uint32_t p2_cached = 0, p2_done = 0;
+        {
+            PrefillObservation obs([&](uint32_t done, uint32_t total, uint32_t cached) {
+                check(total == p2.size() && cached == r2 && done >= cached && done <= total, "2-GPU prefix progress");
+                p2_cached = cached;
+                p2_done = done;
+            });
+            model.spec_begin(p2, 2, 0);
+        }
+        check(p2_cached == r2 && p2_done == p2.size(), "2-GPU prefix observer reported cached tokens");
+        std::vector<float> p2_logits;
+        check(model.first_logits(p2_logits) && p2_logits.size() == size_t(cfg.vocab), "2-GPU prefix logits");
+        check(model.spec_advance(), "2-GPU prefix advance");
+        const auto p2_tokens = model.spec_tokens(0);
+        model.spec_abort(0);
+        check(model.prefix_reuse(0, p2) == 0, "2-GPU spec_abort clears prefix cache");
+        model.spec_begin(p2, 2, 0);
+        std::vector<float> p2_cold;
+        check(model.first_logits(p2_cold), "2-GPU cold reference logits");
+        compare_gpu(p2_logits, p2_cold.data(), 1e-3f, "2-GPU prefix cached vs cold logits");
+        check(model.spec_advance() && model.spec_tokens(0) == p2_tokens, "2-GPU prefix cached vs cold decode");
     }
     peer.get();
-    std::fprintf(stderr, "ds41 test: 2-GPU multi-window split cancel & recovery OK\n");
+    std::fprintf(stderr, "ds41 test: 2-GPU multi-window split cancel & prefix cache OK\n");
 }
 
 void test_cuda_split_options(const std::string &path, int port) {
@@ -1594,6 +1707,7 @@ int main() {
     test_cuda_parity(g, cfg);
     const std::string iq_path = test_cuda_expert_budgets(tmp_dir, big_mult);
     test_cuda_cancel_and_progress(iq_path);
+    test_cuda_prefix_cache(iq_path);
     if (devices >= 2 && device_caps(1).mma_m16n8) {
         const int base_port = 30000 + int(os::process_id() % 20000);
         test_cuda_split(p1, 0, base_port);

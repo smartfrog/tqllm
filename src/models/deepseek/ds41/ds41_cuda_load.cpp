@@ -70,8 +70,8 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                    std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), reference_quant(quant), chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
-      // The window for the first query must survive bulk writes for the rest of the chunk.
-      ring_rows(std::min<int64_t>(ctx, int64_t(cfg.sliding_window) + chunk - 1)),
+      // The window for the first query must survive bulk writes for the rest of the chunk, plus slack for prefix reuse.
+      ring_rows(std::min<int64_t>(ctx, int64_t(cfg.sliding_window) + std::max(chunk - 1, kDs41PrefixSlack))),
       max_compressed(std::any_of(cfg.compress_ratios.begin(), cfg.compress_ratios.end(),
                                 [](int ratio) { return ratio == 1; }) ? int(ctx) : int(ctx / 2)),
       block_stride(cfg.candidate_block_size > 0 ? (max_compressed + cfg.candidate_block_size - 1) / cfg.candidate_block_size : 0),
@@ -387,7 +387,8 @@ size_t Ds41Cuda::kv_device_bytes() const {
 
 std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context) {
     const uint64_t row = sizeof(float) * uint64_t(cfg.head_dim);
-    std::vector<uint64_t> costs(cfg.n_layer, row * (uint64_t(cfg.sliding_window) + kDs41Chunk - 1));
+    const uint64_t swa_rows = std::min<uint64_t>(context, uint64_t(cfg.sliding_window) + std::max(kDs41Chunk - 1, kDs41PrefixSlack));
+    std::vector<uint64_t> costs(cfg.n_layer, row * swa_rows);
     for (const auto &[name, tensor] : g.tensors) {
         if (name.compare(0, 4, "blk.") != 0 || name.find("_vl.") != std::string::npos) continue;
         const int layer = std::stoi(name.substr(4));

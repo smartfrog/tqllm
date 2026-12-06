@@ -19,6 +19,7 @@ inline constexpr int kDs41IndexGroup = 16;
 inline constexpr int kDs41AttnChunk = 256;
 inline constexpr int kDs41PrefillMax = 4096;
 inline constexpr int kDs41BatchAssign = 4096;
+inline constexpr int kDs41PrefixSlack = 1024;
 
 void ds41_check(cudaError_t status, const char *what);
 
@@ -136,12 +137,14 @@ struct Ds41Cuda final : Engine {
     bool spec_advance() override;
     void spec_abort(int) override {
         generated.clear();
+        cached_tokens.clear();
         first_logits_ready = false;
         valid = false;
     }
     std::vector<uint32_t> spec_finish(uint64_t *stats) override;
     std::vector<uint32_t> generate_spec(const std::vector<uint32_t> &ids, uint32_t limit, int drafts, uint64_t *stats) override;
     const std::vector<uint32_t> &spec_tokens(int) const override { return generated; }
+    uint32_t prefix_reuse(int, const std::vector<uint32_t> &prompt) const override { return compute_resume(prompt); }
     bool first_logits(std::vector<float> &out) const override;
     void set_ignore_eos(bool flag) override { ignore_eos = flag; }
     const float *logits() const override { return scores; }
@@ -165,6 +168,7 @@ struct Ds41Cuda final : Engine {
     uint32_t eos_id = 0, position = 0, pending_token = 0, generation_limit = 0;
     bool valid = true, ignore_eos = false, first_logits_ready = false;
     std::vector<uint32_t> generated;
+    std::vector<uint32_t> cached_tokens;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
     size_t expert_bytes = 0;
@@ -237,9 +241,11 @@ struct Ds41Cuda final : Engine {
                        float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand);
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr, bool cancellable = false);
-    uint32_t prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample);
+    uint32_t prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample, uint32_t cached = 0);
     uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample);
     void finish_prefill_cancel(bool broadcast);
+    uint32_t compute_resume(const std::vector<uint32_t> &ids) const;
+    void record_cached(const uint32_t *ids, uint32_t pos, int n);
     void lap(Ds41Prof::Phase phase);
     ExpertCacheStats cache_stats() const { return bank ? bank->stats() : ExpertCacheStats{}; }
     void validate(const uint32_t *ids, uint32_t pos, size_t n) const;
