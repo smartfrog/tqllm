@@ -170,22 +170,24 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
         prof.chunk.waves += waves.size();
         for (const auto &wave : waves) prof.chunk.requested += wave.ids.size();
     }
+    host_slots.resize(host_experts.size());
     for (const auto &wave : waves) {
         const int first = wave.first, count = wave.tokens;
         const auto begin = host_experts.begin() + first * K;
         const auto slots = bank->prepare(local_layer, {begin, begin + count * K});
-        ds41_check(cudaMemcpyAsync(expert_ids, slots.data(), slots.size() * sizeof(int), cudaMemcpyHostToDevice, s()),
-                   "uploading expert slot IDs");
+        std::copy(slots.begin(), slots.end(), host_slots.begin() + first * K);
+        int *wave_ids = expert_ids + first * K;
+        ds41_check(cudaMemcpyAsync(wave_ids, host_slots.data() + first * K, slots.size() * sizeof(int),
+                                  cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
         lap(Ds41Prof::load);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
-        g.fmt->expert_matvec(g, expert_input + size_t(first) * H, gate_b, F, expert_ids, count, K, false, s());
-        u.fmt->expert_matvec(u, expert_input + size_t(first) * H, up_b, F, expert_ids, count, K, false, s());
+        g.fmt->expert_matvec(g, expert_input + size_t(first) * H, gate_b, F, wave_ids, count, K, false, s());
+        u.fmt->expert_matvec(u, expert_input + size_t(first) * H, up_b, F, wave_ids, count, K, false, s());
         const int elements = count * K * F;
         if (elements > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, elements, limit, s());
-        d.fmt->expert_matvec(d, expert_act, down_b, H, expert_ids, count, K, true, s());
+        d.fmt->expert_matvec(d, expert_act, down_b, H, wave_ids, count, K, true, s());
         moe_common::moe_sum(down_b, route_weights + first * K, shared_output ? shared_output + size_t(first) * H : nullptr,
                             y + size_t(first) * H, K, H, s(), count);
-        synchronize();
         lap(Ds41Prof::expert);
     }
 }

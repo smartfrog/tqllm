@@ -67,6 +67,15 @@ struct WeightFormat {
     virtual Basis basis() const = 0;
     // `raw`: GGUF bytes of `rows` rows (one tensor or several row-concatenated tensors of this type).
     virtual Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const = 0;
+    // Optional zero-allocation host repack straight into caller-owned buffers (MixedExpertCache misses):
+    // writes row data into dst_p[dst_bytes] and optional side data into dst_aux[aux_bytes], fills `out`
+    // (runtime fmt/type, p = dst_p, aux = dst_aux), and returns true. Runs serially on the calling thread;
+    // false falls back to load().
+    virtual bool load_into(const char * /*raw*/, size_t /*raw_bytes*/, int /*rows*/, int /*cols*/,
+                           void * /*dst_p*/, size_t /*dst_bytes*/, void * /*dst_aux*/, size_t /*aux_bytes*/,
+                           Mat & /*out*/) const {
+        return false;
+    }
     virtual int max_matvec_cols() const { return 8; }
     // columns one matvec_f32 may take with each column's result equal to launches of max_matvec_cols() (tests/matvec_wide.cu):
     // a several-sequence verify block then reads the weights once, not once per max_matvec_cols() columns

@@ -110,6 +110,7 @@ struct Ds41Cuda final : Engine {
     std::vector<int32_t> history;
     std::vector<float> host_rows;
     std::vector<int> host_experts;
+    std::vector<int> host_slots;
     Ds41Prof prof;
 
     Ds41Matrix head;

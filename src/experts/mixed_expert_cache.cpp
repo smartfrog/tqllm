@@ -1,4 +1,5 @@
 #include "tq3_expert_cache.hpp"
+#include "cpu_pool.hpp"
 #include "cuda_compat.hpp"
 #include "expert_bank_plan.hpp"
 #include "moe_kernels.cuh"
@@ -148,11 +149,12 @@ struct MixedExpertCache::State {
         ++counters.refetch; counters.refetch_bytes += bytes;
         if (layer_calls[size_t(layer)] + 1 - at <= 8) ++counters.refetch_soon;
     }
-    // Misses repack into this pinned buffer and copy straight into their slots (one sync per prepare).
+    // Misses repack into this pinned buffer and copy straight into their slots (double-buffered for loader repacks).
     char * staging = nullptr; size_t staging_bytes = 0;
     char * staging_alt = nullptr; size_t staging_alt_bytes = 0;
     cudaEvent_t staging_ready = nullptr, staging_alt_ready = nullptr;
     bool staged_misses = false;
+    std::unique_ptr<CpuPool> repack_pool;  // persistent workers for loader repacks (no per-wave thread spawn)
     char * device_staging = nullptr;  // prepacked misses: one upload per prepare, then device-side scatter
     cudaStream_t miss_stream = nullptr; cudaEvent_t miss_done = nullptr; bool miss_pending = false;
     // TQueue: the cache owns its demand-miss stream (high priority; a caller's stream only switches split mode on, so the
@@ -615,8 +617,10 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     }
     for (const auto & item : incoming) s.validate_prepacked(*bank, item.prepacked);
     s.active = -1;
-    if (s.staged_misses && !incoming.empty()) {
-        if (!stream_payloads) for (const auto & item : incoming) for (int p=0;p<3;++p)
+    bool all_loader = !stream_payloads && !s.staged_misses && !incoming.empty();
+    if (all_loader && s.prepacked) for (const auto & item : incoming) if (item.prepacked) { all_loader = false; break; }
+    if ((s.staged_misses || all_loader) && !incoming.empty()) {
+        if (s.staged_misses && !stream_payloads) for (const auto & item : incoming) for (int p=0;p<3;++p)
             if (!item.payload[p].row_layout || bank->aux_stride[p] || item.payload[p].bytes.size != bank->stride[p])
                 throw std::invalid_argument("mixed cache: staged misses require bank-layout data without aux");
         std::swap(s.staging, s.staging_alt); std::swap(s.staging_bytes, s.staging_alt_bytes);
@@ -667,56 +671,54 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     std::vector<std::pair<int, int>> batch_commit;
     std::vector<tqllm_cuda::ScatterItem> picked;  // parked experts: device-to-device into their slots, on the link stream
     auto flush_batch = [&] {
+        const bool overlap = split && up != nullptr;
         if (!back_dst.empty()) {  // device to host first: the copies below overwrite those slots (same stream)
-            checked(tqllm_cuda::memcpy_batch_async(back_dst.data(), back_src.data(), back_bytes.data(), back_dst.size(), up, true));
+            checked(tqllm_cuda::memcpy_batch_async(back_dst.data(), back_src.data(), back_bytes.data(), back_dst.size(), up, overlap));
             back_dst.clear(); back_src.clear(); back_bytes.clear();
         }
         if (batch_dst.empty()) return;
         if (s.park) { s.reap(); s.counters.demand_behind_max = std::max<uint64_t>(s.counters.demand_behind_max, s.flights.size()); }
-        checked(tqllm_cuda::memcpy_batch_async(batch_dst.data(), batch_src.data(), batch_bytes.data(), batch_dst.size(), up, true));
+        checked(tqllm_cuda::memcpy_batch_async(batch_dst.data(), batch_src.data(), batch_bytes.data(), batch_dst.size(), up, overlap));
         batch_dst.clear(); batch_src.clear(); batch_bytes.clear();
     };
-    // Misses that need the loader (a format conversion) are converted on worker threads first, each into its own slice of
-    // the staging buffer, in the order the loop below uploads them: one thread faulting in and repacking one expert after
-    // another was the whole miss cost (GLM-5.3 on a GB10: ~0.3 GB/s).
+    // Misses that need the loader (a format conversion) are converted on the persistent worker pool first, each
+    // (expert, projection) straight into its disjoint slice of the pinned staging buffer via zero-alloc load_into()
+    // when available (no per-wave thread spawn, no intermediate std::vector mmap/munmap page faults, no nested threads).
     struct Repacked { std::array<const void *, 3> p{}, aux{}; };
     std::vector<Repacked> repacked;
     size_t per_expert = 0;
-    if (!incoming.empty()) for (int p = 0; p < 3; ++p) per_expert += bank->stride[p] + bank->aux_stride[p];
-    bool all_loader = !stream_payloads && !s.staged_misses && incoming.size() > 1;
-    if (all_loader && s.prepacked) for (const auto & item : incoming) if (item.prepacked) { all_loader = false; break; }
+    std::array<size_t, 3> proj_off{};
+    if (!incoming.empty()) for (int p = 0; p < 3; ++p) { proj_off[size_t(p)] = per_expert; per_expert += bank->stride[p] + bank->aux_stride[p]; }
     if (all_loader) {
-        idle_host();
+        host_idle = true;  // staging_ready for this swapped staging buffer was synchronized above
         repacked.resize(incoming.size());
-        std::atomic<size_t> next{0}; std::exception_ptr error; std::mutex error_mutex;
-        auto work = [&] {
-            for (size_t k; (k = next++) < incoming.size();) {
-                try {
-                    size_t at = k * per_expert;
-                    const size_t end = at + per_expert;
-                    for (int p = 0; p < 3; ++p) {
-                        const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
-                        Upload stage = [&](const void * data, size_t bytes) {
-                            if (at + bytes > end) throw std::invalid_argument("mixed cache: repacked expert larger than its slot");
-                            std::memcpy(s.staging + at, data, bytes); const void * where = s.staging + at; at += bytes; return where;
-                        };
-                        const auto & payload = incoming[k].payload[p];
-                        const auto m = expert_weight_format(payload.type)->load(
-                            std::vector<char>(payload.bytes.data, payload.bytes.data + payload.bytes.size), rows, cols, stage, nullptr);
-                        if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type)
-                            throw std::invalid_argument("mixed cache: per-expert runtime format changed");
-                        repacked[k].p[size_t(p)] = m.p; repacked[k].aux[size_t(p)] = m.aux;
-                    }
-                } catch (...) { std::lock_guard<std::mutex> lock(error_mutex); if (!error) error = std::current_exception(); }
+        if (!s.repack_pool) {
+            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+            s.repack_pool = std::make_unique<CpuPool>(int(std::min(16u, std::max(1u, hw / 2))));
+        }
+        s.repack_pool->run(int(incoming.size() * 3), [&](int task) {
+            const size_t k = size_t(task) / 3;
+            const int p = task % 3;
+            const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
+            const size_t stride = bank->stride[p], aux_stride = bank->aux_stride[p];
+            char * dst_p = s.staging + k * per_expert + proj_off[size_t(p)];
+            char * dst_aux = aux_stride ? (dst_p + stride) : nullptr;
+            const auto & payload = incoming[k].payload[p];
+            const WeightFormat * wf = expert_weight_format(payload.type);
+            Mat m{};
+            if (!wf->load_into(payload.bytes.data, payload.bytes.size, rows, cols, dst_p, stride, dst_aux, aux_stride, m)) {
+                size_t at = k * per_expert + proj_off[size_t(p)];
+                const size_t end = at + stride + aux_stride;
+                Upload stage = [&](const void * data, size_t bytes) {
+                    if (at + bytes > end) throw std::invalid_argument("mixed cache: repacked expert larger than its slot");
+                    std::memcpy(s.staging + at, data, bytes); const void * where = s.staging + at; at += bytes; return where;
+                };
+                m = wf->load(std::vector<char>(payload.bytes.data, payload.bytes.data + payload.bytes.size), rows, cols, stage, nullptr);
             }
-        };
-        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        const size_t workers = std::min<size_t>(incoming.size(), std::min(16u, std::max(1u, hw / 2)));
-        std::vector<std::thread> pool;
-        for (size_t t = 1; t < workers; ++t) pool.emplace_back(work);
-        work();
-        for (auto & t : pool) t.join();
-        if (error) std::rethrow_exception(error);
+            if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type)
+                throw std::invalid_argument("mixed cache: per-expert runtime format changed");
+            repacked[k].p[size_t(p)] = m.p; repacked[k].aux[size_t(p)] = m.aux;
+        });
     }
     try {
     for (size_t inc_idx = 0; inc_idx < incoming.size(); ++inc_idx) {
@@ -854,6 +856,22 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             }
             s.counters.transfer_bytes += total;
             batch_commit.push_back({id, target});
+        } else if (!repacked.empty()) {
+            const auto & r = repacked[inc_idx];
+            for (int p = 0; p < 3; ++p) {
+                const auto & destination = bank->matrices[p];
+                batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p]);
+                batch_src.push_back(r.p[size_t(p)]); batch_bytes.push_back(bank->stride[p]);
+                s.counters.transfer_bytes += bank->stride[p];
+                if (bank->aux_stride[p]) {
+                    batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.aux)) + size_t(target) * bank->aux_stride[p]);
+                    batch_src.push_back(r.aux[size_t(p)]); batch_bytes.push_back(bank->aux_stride[p]);
+                    s.counters.transfer_bytes += bank->aux_stride[p];
+                }
+                offset += bank->stride[p] + bank->aux_stride[p];
+            }
+            dma_issued = true;
+            batch_commit.push_back({id, target});
         } else
         for (int p = 0; p < 3 && (idle_host(), true); ++p) {
             const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
@@ -864,20 +882,6 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
                 std::memcpy(s.staging + offset, data, bytes); const void * at = s.staging + offset;
                 offset += bytes; pieces.push_back({at, bytes}); return at;
             };
-            if (!repacked.empty()) {
-                const auto & r = repacked[inc_idx];
-                const auto & destination = bank->matrices[p];
-                checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p],
-                                        r.p[size_t(p)], bank->stride[p], cudaMemcpyHostToDevice, s.stream));
-                s.counters.transfer_bytes += bank->stride[p];
-                if (bank->aux_stride[p]) {
-                    checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(destination.aux)) + size_t(target) * bank->aux_stride[p],
-                                            r.aux[size_t(p)], bank->aux_stride[p], cudaMemcpyHostToDevice, s.stream));
-                    s.counters.transfer_bytes += bank->aux_stride[p];
-                }
-                offset += bank->stride[p] + bank->aux_stride[p];
-                continue;
-            }
             if (s.staged_misses) {
                 const auto & destination = bank->matrices[p];
                 std::memcpy(s.staging + offset, payload[p].bytes.data, bank->stride[p]);
@@ -928,7 +932,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     } else
         for (const auto & d : direct) { checked(cudaMemcpyAsync(d.dst, d.src, d.bytes, cudaMemcpyHostToDevice, split ? up : s.stream)); ++s.counters.miss_copies; }
     if (!picked.empty()) tqllm_cuda::scatter_copy(picked.data(), int(picked.size()), up);
-    if (s.staged_misses && dma_issued) {
+    if ((s.staged_misses || !repacked.empty()) && dma_issued) {
         if (!s.staging_ready) checked(cudaEventCreateWithFlags(&s.staging_ready, cudaEventDisableTiming));
         checked(cudaEventRecord(s.staging_ready, up));
     }
