@@ -89,7 +89,8 @@ struct Ds41Cuda final : Engine {
     const bool reference_quant;
     const int chunk, ring_rows, max_compressed, block_stride;
     const Ds41Cut incoming, outgoing;
-    int index_group = 0, pf_window = 0;
+    const int index_group;
+    int pf_window = 0;
     uint32_t eos_id = 0, position = 0, pending_token = 0, generation_limit = 0;
     bool valid = true, ignore_eos = false, first_logits_ready = false;
     std::vector<uint32_t> generated;
@@ -134,7 +135,8 @@ struct Ds41Cuda final : Engine {
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
-    void plan_layer_major();
+    void plan_layer_major(size_t keep_free);
+    bool use_layer_major(size_t n) const { return n > size_t(chunk) && pf_window >= 2 * chunk; }
     void allocate_state();
     void project(const Mat &w, const float *input, float *output, int n);
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);

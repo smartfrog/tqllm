@@ -1196,6 +1196,7 @@ struct UdqLoader final : WeightFormat {
                 break;
         }
     }
+    bool has_load_into() const override { return true; }
     bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
                    void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
                    Mat & out) const override {

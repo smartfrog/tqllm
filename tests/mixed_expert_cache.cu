@@ -511,6 +511,54 @@ static void run() {
             std::printf("victim: stale hot experts leave, %llu misses in 60 calls PASS\n", (unsigned long long) missed);
         }
     }
+    {   // UdqLoader::load_into() byte-for-byte parity with UdqLoader::load() across all 5 UDQ types.
+        struct Spec { uint32_t type; int blk_bytes; const char * name; };
+        const std::vector<Spec> specs = {
+            {19, 50, "IQ1_S"}, {16, 66, "IQ2_XXS"}, {17, 74, "IQ2_XS"}, {22, 82, "IQ2_S"}, {10, 84, "Q2_K"}
+        };
+        const int rows = 8, cols = 512;
+        const int nb = rows * cols / 256;
+        for (const auto & sp : specs) {
+            const WeightFormat * wf = weight_format(sp.type);
+            require(wf && wf->has_load_into(), (std::string("missing load_into for ") + sp.name).c_str());
+            std::vector<char> raw(size_t(nb) * size_t(sp.blk_bytes));
+            for (size_t i = 0; i < raw.size(); ++i) raw[i] = char((i * 37 + sp.type * 13 + 5) & 0xff);
+            std::vector<std::vector<char>> ref_pieces;
+            Upload capture = [&](const void * data, size_t bytes) -> const void * {
+                ref_pieces.emplace_back(static_cast<const char *>(data), static_cast<const char *>(data) + bytes);
+                return ref_pieces.back().data();
+            };
+            const Mat ref = wf->load(raw, rows, cols, capture, nullptr);
+            require(ref_pieces.size() == 2, (std::string("unexpected upload piece count for ") + sp.name).c_str());
+            std::vector<char> dst_p(ref_pieces[0].size(), 0x5a), dst_aux(ref_pieces[1].size(), 0x5a);
+            Mat got{};
+            require(wf->load_into(raw.data(), raw.size(), rows, cols, dst_p.data(), dst_p.size(),
+                                  dst_aux.data(), dst_aux.size(), got),
+                    (std::string("load_into refused valid sizes for ") + sp.name).c_str());
+            require(got.fmt == ref.fmt && got.type == ref.type && got.rows == ref.rows && got.cols == ref.cols,
+                    (std::string("load_into metadata mismatch for ") + sp.name).c_str());
+            require(dst_p == ref_pieces[0] && dst_aux == ref_pieces[1],
+                    (std::string("load_into byte mismatch vs load() for ") + sp.name).c_str());
+            require(!wf->load_into(raw.data(), raw.size() - 1, rows, cols, dst_p.data(), dst_p.size(),
+                                   dst_aux.data(), dst_aux.size(), got),
+                    (std::string("load_into accepted truncated raw for ") + sp.name).c_str());
+            require(!wf->load_into(raw.data(), raw.size(), rows, cols, dst_p.data(), dst_p.size() - 1,
+                                   dst_aux.data(), dst_aux.size(), got),
+                    (std::string("load_into accepted undersized dst_p for ") + sp.name).c_str());
+        }
+        std::puts("UdqLoader::load_into byte-for-byte parity across IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/Q2_K PASS");
+    }
+    {   // Unregistered prepacked + alternating large/small miss batches (regression: device_staging_bytes independence).
+        MixedExpertCache unreg(layers, experts, hidden, ff, slots, budget, source, nullptr);
+        unreg.set_prepacked([&](int l, int id) { return (id == 0 || id == 1) ? packed[l * experts + id].data() : nullptr; }, false);
+        selected = &unreg;
+        compare(0, {2, 3, 4, 2});  // 3 loader misses -> grows staging
+        compare(0, {0, 1});        // 2 unregistered prepacked misses -> grows device_staging
+        compare(0, {2, 2});        // 1 loader miss -> swaps staging <-> staging_alt
+        compare(0, {0, 1, 3, 0});  // mixed unregistered prepacked + loader
+        selected = &cache;
+        std::puts("unregistered prepacked + alternating staging/device_staging sizes PASS");
+    }
     std::puts("mixed IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS + IQ4_NL/Q2_0 banks: cold/warm/grouped/duplicates/per-expert/eviction/budget/clear PASS");
 }
 int main() { try { run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }

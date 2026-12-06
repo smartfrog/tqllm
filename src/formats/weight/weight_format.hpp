@@ -71,6 +71,7 @@ struct WeightFormat {
     // writes row data into dst_p[dst_bytes] and optional side data into dst_aux[aux_bytes], fills `out`
     // (runtime fmt/type, p = dst_p, aux = dst_aux), and returns true. Runs serially on the calling thread;
     // false falls back to load().
+    virtual bool has_load_into() const { return false; }
     virtual bool load_into(const char * /*raw*/, size_t /*raw_bytes*/, int /*rows*/, int /*cols*/,
                            void * /*dst_p*/, size_t /*dst_bytes*/, void * /*dst_aux*/, size_t /*aux_bytes*/,
                            Mat & /*out*/) const {

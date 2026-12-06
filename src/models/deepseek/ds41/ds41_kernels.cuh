@@ -58,10 +58,9 @@ void ds41_scatter_cols(const float * in, int width, int total_out, int col_off, 
 // Gather half rows: dst[r, c] = src[row_ids[r], c] for r < rows, c < width.
 void ds41_gather_rows_h(const __half * src, const int * row_ids, __half * dst, int rows, int width, cudaStream_t s);
 
-// Deterministic routed-expert accumulation into FP32 y[N, H]: for each token t and slot k with lot_asg[t*topk + k] >= 0,
-// y[t, d] += weights[t*topk + k] * float(down[lot_asg[t*topk + k], d]).
-void ds41_moe_accum_bf16(const __nv_bfloat16 * down, const float * weights, const int * lot_asg,
-                         float * y, int topk, int H, int N, cudaStream_t s);
+// Scatter BF16 rows: dst[row_ids[r], c] = src[r, c] for r < rows, c < width.
+void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv_bfloat16 * dst,
+                            int rows, int width, cudaStream_t s);
 
 // ---- ds41_attn.cu ----
 

@@ -301,20 +301,21 @@ __global__ void k_gather_rows_h8(const uint4 * src, const int * row_ids, uint4 *
     dst[idx] = src[size_t(row_ids[r]) * width8 + c];
 }
 
-__global__ void k_moe_accum_bf16(const __nv_bfloat16 * down, const float * weights, const int * lot_asg,
-                                 float * y, int topk, int H, int N) {
+__global__ void k_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv_bfloat16 * dst,
+                                    int rows, int width) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= size_t(N) * H) return;
-    const int t = int(idx / size_t(H));
-    const int d = int(idx % size_t(H));
-    const int * la = lot_asg + size_t(t) * topk;
-    const float * wt = weights + size_t(t) * topk;
-    float acc = y[idx];
-    for (int k = 0; k < topk; ++k) {
-        const int a = la[k];
-        if (a >= 0) acc += wt[k] * __bfloat162float(down[size_t(a) * H + d]);
-    }
-    y[idx] = acc;
+    if (idx >= size_t(rows) * width) return;
+    const int r = int(idx / size_t(width));
+    const int c = int(idx % size_t(width));
+    dst[size_t(row_ids[r]) * width + c] = src[idx];
+}
+
+__global__ void k_scatter_rows_bf16x8(const uint4 * src, const int * row_ids, uint4 * dst, int rows, int width8) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(rows) * width8) return;
+    const int r = int(idx / size_t(width8));
+    const int c = int(idx % size_t(width8));
+    dst[size_t(row_ids[r]) * width8 + c] = src[idx];
 }
 
 }  // namespace
@@ -422,11 +423,18 @@ void ds41_gather_rows_h(const __half * src, const int * row_ids, __half * dst, i
     k_gather_rows_h<<<unsigned((n + 255) / 256), 256, 0, s>>>(src, row_ids, dst, rows, width);
 }
 
-void ds41_moe_accum_bf16(const __nv_bfloat16 * down, const float * weights, const int * lot_asg,
-                         float * y, int topk, int H, int N, cudaStream_t s) {
-    const size_t n = size_t(N) * H;
-    if (!n || topk <= 0) return;
-    k_moe_accum_bf16<<<unsigned((n + 255) / 256), 256, 0, s>>>(down, weights, lot_asg, y, topk, H, N);
+void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv_bfloat16 * dst,
+                            int rows, int width, cudaStream_t s) {
+    if (rows <= 0 || width <= 0) return;
+    if ((width & 7) == 0 && (reinterpret_cast<uintptr_t>(src) & 15) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+        const int w8 = width / 8;
+        const size_t n = size_t(rows) * w8;
+        k_scatter_rows_bf16x8<<<unsigned((n + 255) / 256), 256, 0, s>>>(
+            reinterpret_cast<const uint4 *>(src), row_ids, reinterpret_cast<uint4 *>(dst), rows, w8);
+        return;
+    }
+    const size_t n = size_t(rows) * width;
+    k_scatter_rows_bf16<<<unsigned((n + 255) / 256), 256, 0, s>>>(src, row_ids, dst, rows, width);
 }
 
 }  // namespace tqllm_cuda

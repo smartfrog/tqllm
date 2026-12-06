@@ -102,10 +102,23 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
         return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes)
                   : make_qwen35_split_engine(m, t, ctx, slots, o, comm);
     };
+    auto sync_ds41_window = [&](Engine &e) {
+        if (!ds) return;
+        const int32_t local_win = ds41_prefill_window(e);
+        std::vector<int32_t> all(static_cast<size_t>(comm->world()), 0);
+        comm->ctl_all_gather(&local_win, all.data(), sizeof local_win);
+        int agreed = local_win;
+        for (int32_t w : all) agreed = std::min(agreed, int(w));
+        ds41_set_prefill_window(e, agreed);
+    };
     auto wrap = [&](std::unique_ptr<Engine> e) {
         return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), o.tp_rank);
     };
-    if (!o.fit) return wrap(load(c));
+    if (!o.fit) {
+        auto e = load(c);
+        sync_ds41_window(*e);
+        return wrap(std::move(e));
+    }
     SplitFit fit(c, o.fit_min_ctx, margin);
     struct Wire { uint32_t ctx; uint32_t loaded; uint64_t free_b, total_b; uint32_t lossy, pad; };
     for (uint32_t ctx = c;;) {
@@ -150,6 +163,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
                           " GPUs (--split layer): context " + std::to_string(ctx);
                 std::fprintf(stderr, "tqserve: fit: %s (choose yourself with a smaller --context or --split-at)\n", e->note.c_str());
             }
+            sync_ds41_window(*e);
             return wrap(std::move(e));
         }
         e.reset();

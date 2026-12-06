@@ -875,7 +875,7 @@ void test_exact_numerics_and_rounding(const std::string & dir) {
 // Build a 2-shard 6-layer DS4.1 fixture:
 // - Shard 1: metadata + 0 tensors (matches real UD-IQ1_S layout!)
 // - Shard 2: all tensors, with Engram table as Unsloth type-43 MXFP8_BLK and routed experts on layer 0 as MXFP4!
-template<bool iq = false>
+template<bool iq = false, bool mixed_float0 = false>
 std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult_over_2p53) {
     constexpr int L = 6, V = 24, nh = 4, D = 32, rd = 8, qr = 16, og = 2, orank = 8, hc = 4;
     constexpr int idx_h = 2, idx_d = 32, E = 4, K = 2, ngram = 4, e_heads = 2, e_hd = 32, e_cols = 6;
@@ -1015,6 +1015,25 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
         s2.add_f32(p + "ffn_gate_inp.weight", {H, E}, det_weights(H * E, ++seed, 0.2f));
         s2.add_f32(p + "exp_probs_b.bias", {E}, det_weights(E, ++seed, 0.05f));
         if constexpr (iq) {
+            if constexpr (mixed_float0) {
+                if (i == 0) {
+                    auto make_mx_exps = [&](uint8_t base_e) {
+                        std::vector<uint8_t> raw;
+                        for (int e = 0; e < E; ++e)
+                            for (int r = 0; r < F; ++r)
+                                for (int blk_i = 0; blk_i < H / 32; ++blk_i) {
+                                    auto blk = make_mxfp4_block(uint8_t(base_e + ((e + blk_i) & 1)),
+                                                                uint8_t((e + r + blk_i) & 3), uint8_t(8 + ((e + r) & 3)));
+                                    raw.insert(raw.end(), blk.begin(), blk.end());
+                                }
+                        return raw;
+                    };
+                    s2.add_raw(p + "ffn_gate_exps.weight", GGML_MXFP4, {H, F, E}, make_mx_exps(124));
+                    s2.add_raw(p + "ffn_up_exps.weight", GGML_MXFP4, {H, F, E}, make_mx_exps(124));
+                    s2.add_raw(p + "ffn_down_exps.weight", GGML_MXFP4, {F, H, E}, make_mx_exps(124));
+                }
+            }
+            if (!mixed_float0 || i != 0) {
             const auto add_iq = [&](const char *name, uint32_t type, int bytes) {
                 std::vector<uint8_t> raw(size_t(F) * E * bytes);
                 for (int r = 0; r < F * E; ++r) {
@@ -1028,6 +1047,7 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
             add_iq("ffn_gate_exps.weight", GGML_IQ1_S, 50);
             add_iq("ffn_up_exps.weight", GGML_IQ1_S, 50);
             add_iq("ffn_down_exps.weight", GGML_IQ2_XXS, 66);
+            }
         } else if (i == 0) {
             // Layer 0 uses MXFP4 routed experts (17 B per 32 weights) on shard 2!
             auto make_mx_exps = [&](uint8_t base_e) {
@@ -1053,7 +1073,7 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
     }
 
     s1.kv_u32("split.tensors.count", uint32_t(s2.tensors.size()));
-    const std::string stem = dir + (iq ? "/ds41_iq_2s-" : "/ds41_2s-");
+    const std::string stem = dir + (iq ? (mixed_float0 ? "/ds41_mix_2s-" : "/ds41_iq_2s-") : "/ds41_2s-");
     const std::string p1 = stem + "00001-of-00002.gguf";
     const std::string p2 = stem + "00002-of-00002.gguf";
     s1.write(p1);
@@ -1109,8 +1129,9 @@ void test_cuda_parity(const GgufFile &g, const Ds41Config &cfg) {
     }
 }
 
-void test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier) {
-    const auto g = gguf_open(write_2shard_ds41_fixture<true>(dir, multiplier));
+std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier) {
+    const std::string iq_path = write_2shard_ds41_fixture<true>(dir, multiplier);
+    const auto g = gguf_open(iq_path);
     const auto cfg = ds41_parse_config(g);
     const LayerRange range{0, uint32_t(cfg.n_layer)};
     const size_t one_slot = size_t(cfg.ff_exp) * (2 * 52 + 68);
@@ -1125,19 +1146,65 @@ void test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier) {
     compare_gpu(gpu_logits(*bounded), expected.data() + (ids.size() - 1) * cfg.vocab, 0.02f,
                 "IQ1_S/IQ2_XXS CPU -> CUDA logits");
 
-    // Layer-major MMQ grouped prefill (N > kDs41Chunk = 64) with bounded vs full bank parity and CPU check.
+    // Layer-major MMQ grouped prefill (N > kDs41Chunk = 64): verify active window, bit-exact bounded vs full,
+    // multi-window (total > pf_window), and prefill_state(pos > 0) continuation.
     auto lm_bounded = make_ds41_engine(g, cfg, 192, range, {}, cfg.n_layer * cfg.n_experts_used * one_slot, false);
     auto lm_full = make_ds41_engine(g, cfg, 192, range, {}, cfg.n_layer * cfg.n_experts * one_slot, false);
+    check(ds41_prefill_window(*lm_bounded) >= 128 && ds41_prefill_window(*lm_full) >= 128,
+          "layer-major prefill window enabled for IQ1_S/IQ2_XXS");
     std::vector<uint32_t> long_ids(136);
     for (size_t i = 0; i < long_ids.size(); ++i) long_ids[i] = uint32_t((i * 7 + i / 5 + 3) % cfg.vocab);
     lm_bounded->spec_begin(long_ids, 1, 0);
     lm_full->spec_begin(long_ids, 1, 0);
     const auto b_lg = gpu_logits(*lm_bounded);
     const auto f_lg = gpu_logits(*lm_full);
-    compare_gpu(b_lg, f_lg.data(), 1e-4f, "IQ1_S/IQ2_XXS layer-major bounded vs full bank logits");
+    compare_gpu(b_lg, f_lg.data(), 0.f, "IQ1_S/IQ2_XXS layer-major bounded vs full bank logits");
     const auto lm_cpu = cpu.forward_sequence({long_ids.begin(), long_ids.end()});
-    compare_gpu(b_lg, lm_cpu.data() + (long_ids.size() - 1) * cfg.vocab, 0.03f,
-                "IQ1_S/IQ2_XXS layer-major CPU -> CUDA logits");
+    const float *lm_last = lm_cpu.data() + (long_ids.size() - 1) * cfg.vocab;
+    // MMQ uses int8 activation quantization across 6 layers of IQ1_S/IQ2_XXS (~0.05 max abs diff vs FP32 CPU).
+    compare_gpu(b_lg, lm_last, 0.06f, "IQ1_S/IQ2_XXS layer-major CPU -> CUDA logits");
+    check(std::max_element(b_lg.begin(), b_lg.end()) - b_lg.begin() ==
+              std::max_element(lm_last, lm_last + cfg.vocab) - lm_last,
+          "IQ1_S/IQ2_XXS layer-major CPU/CUDA greedy token agrees");
+
+    // Multi-window layer-major (136 tokens across 128 + 8 windows) must be bit-identical to single-window.
+    ds41_set_prefill_window(*lm_bounded, 128);
+    check(ds41_prefill_window(*lm_bounded) == 128, "ds41_set_prefill_window shrinks window to 128");
+    lm_bounded->spec_begin(long_ids, 1, 0);
+    compare_gpu(gpu_logits(*lm_bounded), f_lg.data(), 0.f, "IQ1_S/IQ2_XXS multi-window layer-major logits");
+
+    // prefill_state(pos > 0) continuation through layer-major (5 chunk + 130 layer-major + 1 step).
+    lm_bounded->prefill_state({long_ids.begin(), long_ids.begin() + 5}, 0);
+    lm_bounded->prefill_state({long_ids.begin() + 5, long_ids.end() - 1}, 5);
+    lm_bounded->step(long_ids.back(), uint32_t(long_ids.size() - 1), true, nullptr);
+    lm_full->prefill_state({long_ids.begin(), long_ids.begin() + 5}, 0);
+    lm_full->prefill_state({long_ids.begin() + 5, long_ids.end() - 1}, 5);
+    lm_full->step(long_ids.back(), uint32_t(long_ids.size() - 1), true, nullptr);
+    const auto cont_b = gpu_logits(*lm_bounded);
+    compare_gpu(cont_b, gpu_logits(*lm_full).data(), 0.f, "IQ1_S/IQ2_XXS layer-major prefill_state(pos>0) bounded vs full");
+    compare_gpu(cont_b, lm_cpu.data() + (long_ids.size() - 1) * cfg.vocab, 0.03f,
+                "IQ1_S/IQ2_XXS layer-major prefill_state(pos>0) CPU -> CUDA");
+
+    // Mixed float (layer 0 MXFP4) + IQ1_S/IQ2_XXS (layers 1..5) layer-major prefill (N > 64).
+    {
+        const auto gm = gguf_open(write_2shard_ds41_fixture<true, true>(dir, multiplier));
+        const auto cfgm = ds41_parse_config(gm);
+        auto mix_b = make_ds41_engine(gm, cfgm, 192, range, {}, (cfgm.n_layer - 1) * cfgm.n_experts_used * one_slot, false);
+        auto mix_f = make_ds41_engine(gm, cfgm, 192, range, {}, (cfgm.n_layer - 1) * cfgm.n_experts * one_slot, false);
+        check(ds41_prefill_window(*mix_b) >= 128, "mixed float+IQ enables layer-major window");
+        mix_b->spec_begin(long_ids, 1, 0);
+        mix_f->spec_begin(long_ids, 1, 0);
+        const auto mb_lg = gpu_logits(*mix_b);
+        compare_gpu(mb_lg, gpu_logits(*mix_f).data(), 0.f, "mixed MXFP4+IQ layer-major bounded vs full");
+        Ds41CpuRef cpum(gm, cfgm, Ds41ActQuant::None);
+        const auto m_cpu = cpum.forward_sequence({long_ids.begin(), long_ids.end()});
+        const float *m_last = m_cpu.data() + (long_ids.size() - 1) * cfgm.vocab;
+        compare_gpu(mb_lg, m_last, 0.06f, "mixed MXFP4+IQ layer-major CPU -> CUDA");
+        check(std::max_element(mb_lg.begin(), mb_lg.end()) - mb_lg.begin() ==
+                  std::max_element(m_last, m_last + cfgm.vocab) - m_last,
+              "mixed MXFP4+IQ layer-major CPU/CUDA greedy token agrees");
+    }
+    return iq_path;
 }
 
 void test_cuda_split(const std::string &path, uint32_t cut, int port) {
@@ -1178,6 +1245,47 @@ void test_cuda_split(const std::string &path, uint32_t cut, int port) {
         check(model.first_logits(logits) && logits.size() == size_t(cfg.vocab), label + " returns logits on rank 0");
         compare_gpu(logits, last, 5e-4f, label);
         check(model.spec_advance() && model.spec_tokens(0) == std::vector<uint32_t>{first, second}, label + " CPU/GPU greedy decode");
+    }
+    peer.get();
+}
+
+void test_cuda_split_iq(const std::string &path, uint32_t cut, int port) {
+    const std::string label = "IQ layer-major split at " + (cut ? std::to_string(cut) : std::string("auto"));
+    const auto g = gguf_open(path);
+    const auto cfg = ds41_parse_config(g);
+    std::vector<uint32_t> ids(136);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t((i * 7 + i / 5 + 3) % cfg.vocab);
+    auto single = make_ds41_engine(g, cfg, 192, {0, uint32_t(cfg.n_layer)}, {}, 0, true);
+    check(ds41_prefill_window(*single) >= 128, label + " single-GPU layer-major enabled");
+    single->set_ignore_eos(true);
+    single->spec_begin(ids, 2, 0);
+    const auto ref_logits = gpu_logits(*single);
+    check(single->spec_advance(), label + " single-GPU advance");
+    const auto ref_tokens = single->spec_tokens(0);
+    single.reset();
+
+    EngineOptions options;
+    options.split_layers = true;
+    options.tp_world = 2;
+    options.tp_port = port;
+    if (cut) options.split_at = {cut};
+    auto peer = std::async(std::launch::async, [&] {
+        EngineOptions follower = options;
+        follower.tp_rank = 1;
+        follower.tp_peer = "127.0.0.1";
+        const auto status = cudaSetDevice(1);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        Model model(path, "", 192, 1, follower);
+        model.follow();
+    });
+    {
+        Model model(path, "", 192, 1, options);
+        model.set_ignore_eos(true);
+        model.spec_begin(ids, 2, 0);
+        std::vector<float> logits;
+        check(model.first_logits(logits) && logits.size() == size_t(cfg.vocab), label + " returns logits on rank 0");
+        compare_gpu(logits, ref_logits.data(), 0.f, label + " logits vs single-GPU");
+        check(model.spec_advance() && model.spec_tokens(0) == ref_tokens, label + " greedy decode matches single-GPU");
     }
     peer.get();
 }
@@ -1258,7 +1366,7 @@ int main() {
     ds41_validate_schema(g, cfg);
 #ifdef DS41_TEST_CUDA
     test_cuda_parity(g, cfg);
-    test_cuda_expert_budgets(tmp_dir, big_mult);
+    const std::string iq_path = test_cuda_expert_budgets(tmp_dir, big_mult);
     if (devices >= 2 && device_caps(1).mma_m16n8) {
         const int base_port = 30000 + int(os::process_id() % 20000);
         test_cuda_split(p1, 0, base_port);
@@ -1266,6 +1374,9 @@ int main() {
         test_cuda_split(p1, 4, base_port + 2);
         test_cuda_split_options(p1, base_port + 3);
         test_cuda_split_mixed_engine(p1, tmp_dir, base_port + 4);
+        test_cuda_split_iq(iq_path, 0, base_port + 5);
+        test_cuda_split_iq(iq_path, 2, base_port + 6);
+        test_cuda_split_iq(iq_path, 4, base_port + 7);
     }
 #endif
     check(g.tensors.at("per_layer_token_embd.weight").type == GGML_MXFP8_BLK, "2-shard Engram type-43 -> MXFP8_BLK");

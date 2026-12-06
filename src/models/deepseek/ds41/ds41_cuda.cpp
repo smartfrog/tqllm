@@ -52,7 +52,7 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     validate(ids.data(), pos, ids.size());
     first_logits_ready = false;
     prof.begin_request();
-    if (ids.size() > size_t(chunk) && pf_window >= 2 * chunk) {
+    if (use_layer_major(ids.size())) {
         prefill_layer_major(ids.data(), int(pos), int(ids.size()), false);
     } else {
         for (size_t i = 0; i < ids.size(); i += chunk)
@@ -70,7 +70,7 @@ void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int)
     first_logits_ready = false;
     generation_limit = uint32_t(std::min<size_t>(limit, capacity - ids.size() + 1));
     prof.begin_request();
-    if (ids.size() > size_t(chunk) && pf_window >= 2 * chunk) {
+    if (use_layer_major(ids.size())) {
         pending_token = prefill_layer_major(ids.data(), 0, int(ids.size()), true);
     } else {
         for (size_t i = 0; i < ids.size(); i += chunk) {
