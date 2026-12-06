@@ -88,4 +88,12 @@ void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ri
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                       float scale, bool has_ckv, int T, cudaStream_t s);
 
+// ---- ds41_attn_mqa.cu ----
+
+// Multi-head MQA shared-KV variant of ds41_sparse_attn; returns false when geometry/alignment falls back to ds41_attn.cu.
+bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
+                          const int * topk_ids, const int * topk_counts, float * out,
+                          int nh, int D, int win, int ring_cap, int pos0, int max_topk,
+                          float scale, bool has_ckv, int T, cudaStream_t s);
+
 }  // namespace tqllm_cuda

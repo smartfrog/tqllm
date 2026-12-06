@@ -222,9 +222,11 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     size_t free = 0, total = 0;
     ds41_check(cudaMemGetInfo(&free, &total), "sizing expert banks");
     // The mixed-bank allocator pads each of up to six device pieces by 64 KiB.
+    constexpr size_t kMinExpertReserve = size_t(1536) << 20;
+    constexpr size_t kPrefExpertReserve = size_t(1664) << 20;
     const size_t padding = std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }) * (size_t(384) << 10);
-    const size_t min_reserve = std::max(keep_free, size_t(1536) << 20) + padding;
-    const size_t pref_reserve = std::max(keep_free, size_t(1664) << 20) + padding;
+    const size_t min_reserve = std::max(keep_free, kMinExpertReserve) + padding;
+    const size_t pref_reserve = std::max(keep_free, kPrefExpertReserve) + padding;
     const size_t min_bank = slot_total * size_t(cfg.n_experts_used);
     const size_t reserve = (!budget && free > pref_reserve + min_bank) ? pref_reserve : min_reserve;
     const size_t available = free > reserve ? free - reserve : 0;
@@ -253,46 +255,57 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
 
 void Ds41Cuda::plan_layer_major(size_t keep_free) {
     if (!bank) return;
+    constexpr size_t kMinPlanMargin = size_t(384) << 20;
+    constexpr size_t kAllocSlack = size_t(32) << 20;  // cudaMalloc granularity across ~35 persistent buffers
     size_t free = 0, total = 0;
     ds41_check(cudaMemGetInfo(&free, &total), "sizing layer-major prefill");
     // Expert banks are allocated lazily on first use, so subtract their full planned footprint.
     const size_t post_bank = free > expert_bytes ? free - expert_bytes : 0;
-    const size_t margin = std::max(keep_free, size_t(384) << 20);
-    if (post_bank <= margin) return;
+    const size_t margin = std::max(keep_free, kMinPlanMargin);
+    if (post_bank <= margin) {
+        if (!tp) std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill disabled (%.2f GiB post-bank <= %.2f GiB margin)\n",
+                              lo, hi - 1, double(post_bank) / (size_t(1) << 30), double(margin) / (size_t(1) << 30));
+        return;
+    }
     const size_t avail = post_bank - margin;
-    const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used;
-    const int D = cfg.head_dim, heads = cfg.n_heads, E = cfg.n_experts;
-    const int max_slots = bank->slots();
+    const size_t H = size_t(cfg.hidden), hc = size_t(cfg.hc_mult), F = size_t(cfg.ff_exp), K = size_t(cfg.n_experts_used);
+    const size_t D = size_t(cfg.head_dim), heads = size_t(cfg.n_heads), E = size_t(cfg.n_experts);
+    const size_t max_slots = size_t(bank->slots());
     const size_t per_tok =
-        size_t(hc * H + H) * sizeof(float) + size_t(H) * sizeof(__half) +
-        size_t(K) * size_t(H) * sizeof(__nv_bfloat16) +
-        size_t(hc + hc + hc * hc + hc * (2 + hc)) * sizeof(float) +
-        size_t(cfg.q_lora_rank + D + E + cfg.indexer_heads) * sizeof(float) +
-        size_t(K) * (sizeof(int) + sizeof(float)) +
+        (hc * H + H) * sizeof(float) + H * sizeof(__half) +
+        K * H * sizeof(__nv_bfloat16) +
+        (hc + hc + hc * hc + hc * (2 + hc)) * sizeof(float) +
+        (size_t(cfg.q_lora_rank) + D + E + size_t(cfg.indexer_heads)) * sizeof(float) +
+        K * (sizeof(int) + sizeof(float)) +
         size_t(cfg.indexer_top_k + 1) * sizeof(int) + size_t(block_stride);
     const int max_win = int((std::min<size_t>(capacity, size_t(kDs41PrefillMax)) / size_t(chunk)) * size_t(chunk));
     auto work_bytes = [&](int w) -> size_t {
-        const int batch_cap = std::min(kDs41BatchAssign, w * K);
-        const int attn_s = std::min(w, kDs41AttnChunk);
-        const size_t mq_x_b = (H % 128 == 0) ? tqllm_cuda::mmq_act_bytes(batch_cap, H) : 0;
-        const size_t mq_a_b = (F % 128 == 0) ? tqllm_cuda::mmq_act_bytes(batch_cap, F) : 0;
+        const size_t batch_cap = std::min<size_t>(size_t(kDs41BatchAssign), size_t(w) * K);
+        const size_t attn_s = std::min<size_t>(size_t(w), size_t(kDs41AttnChunk));
+        const size_t mq_x_b = (H % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), int(H)) : 0;
+        const size_t mq_a_b = (F % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), int(F)) : 0;
         const size_t attn_bytes =
-            size_t(attn_s) * (size_t(2) * heads * D + size_t(cfg.o_groups) * cfg.o_lora_rank +
-                              size_t(heads * D / cfg.o_groups) + size_t(cfg.o_lora_rank)) * sizeof(float);
+            attn_s * (size_t(2) * heads * D + size_t(cfg.o_groups) * size_t(cfg.o_lora_rank) +
+                      (heads * D / size_t(cfg.o_groups)) + size_t(cfg.o_lora_rank)) * sizeof(float);
         const size_t batch_bytes =
-            size_t(batch_cap) * (size_t(H) * 4 + size_t(F) * 6 + 2 * sizeof(int)) + mq_x_b + mq_a_b +
-            size_t(max_slots + batch_cap) * sizeof(int2) + size_t(max_slots) * sizeof(int) +
-            size_t(max_slots) * size_t(std::min(w, batch_cap)) * sizeof(int);
-        return size_t(w) * per_tok + batch_bytes + attn_bytes;
+            batch_cap * (H * 4 + F * 6 + 2 * sizeof(int)) + mq_x_b + mq_a_b +
+            (max_slots + batch_cap) * sizeof(int2) + max_slots * sizeof(int) +
+            max_slots * std::min<size_t>(size_t(w), batch_cap) * sizeof(int);
+        return size_t(w) * per_tok + batch_bytes + attn_bytes + kAllocSlack;
     };
     int mine = 0;
     for (int w = max_win; w >= 2 * chunk; w -= chunk) {
         if (work_bytes(w) <= avail) { mine = w; break; }
     }
     pf_window = mine;
-    if (!tp && pf_window >= 2 * chunk)
-        std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill window %d tokens (MMQ grouped experts)\n",
-                     lo, hi - 1, pf_window);
+    if (!tp) {
+        if (pf_window >= 2 * chunk)
+            std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill window %d tokens (MMQ grouped experts)\n",
+                         lo, hi - 1, pf_window);
+        else
+            std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill disabled (%.2f GiB headroom)\n",
+                         lo, hi - 1, double(avail) / (size_t(1) << 30));
+    }
 }
 
 void Ds41Cuda::allocate_state() {
@@ -409,14 +422,17 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
 
 int ds41_prefill_window(const Engine &engine) {
     const auto *ds = dynamic_cast<const Ds41Cuda *>(&engine);
-    return ds ? ds->pf_window : 0;
+    if (!ds) throw std::logic_error("deepseek41: ds41_prefill_window called on non-ds41 engine");
+    return ds->pf_window;
 }
 
 void ds41_set_prefill_window(Engine &engine, int window) {
     auto *ds = dynamic_cast<Ds41Cuda *>(&engine);
-    if (!ds) return;
+    if (!ds) throw std::logic_error("deepseek41: ds41_set_prefill_window called on non-ds41 engine");
     const int clamped = std::min(ds->pf_window, std::max(0, window));
-    ds->pf_window = clamped >= 2 * ds->chunk ? (clamped / ds->chunk) * ds->chunk : 0;
+    const int next_win = clamped >= 2 * ds->chunk ? (clamped / ds->chunk) * ds->chunk : 0;
+    if (next_win != ds->pf_window) ds->pf_work.reset();
+    ds->pf_window = next_win;
     if (ds->pf_window >= 2 * ds->chunk)
         std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill window %d tokens (MMQ grouped experts)\n",
                      ds->lo, ds->hi - 1, ds->pf_window);

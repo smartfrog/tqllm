@@ -69,7 +69,10 @@ TpComm::~TpComm() {
     if (!impl_) return;
     impl_->stop = true;
     if (impl_->watchdog.joinable()) impl_->watchdog.join();
-    if (impl_->comm) ncclCommDestroy(impl_->comm);
+    if (impl_->comm) {
+        if (impl_->aborted) ncclCommAbort(impl_->comm);
+        else ncclCommDestroy(impl_->comm);
+    }
 }
 void TpComm::all_reduce_sum(float * x, size_t n, cudaStream_t s) { impl_->live(); nck(ncclAllReduce(x, x, n, ncclFloat, ncclSum, impl_->comm, s), "all-reduce"); }
 void TpComm::broadcast(void * buf, size_t bytes, int root, cudaStream_t s) { impl_->live(); nck(ncclBroadcast(buf, buf, bytes, ncclUint8, root, impl_->comm, s), "broadcast"); }

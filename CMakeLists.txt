@@ -419,7 +419,8 @@ if(TQLLM_CUDA)
   # weights through MappedGguf, which moves here from the per-tool source lists (tqserve, tqfn-stage).
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
   target_sources(tqllm PRIVATE src/models/deepseek/ds41/ds41_cuda.cpp src/models/deepseek/ds41/ds41_cuda_load.cpp
-    src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_kernels.cu src/models/deepseek/ds41/ds41_attn.cu)
+    src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_kernels.cu
+    src/models/deepseek/ds41/ds41_attn.cu src/models/deepseek/ds41/ds41_attn_mqa.cu)
   if(BUILD_TESTING)
     add_executable(test-ds41-cuda tests/ds41_cuda.cpp)
     target_link_libraries(test-ds41-cuda PRIVATE tqllm CUDA::cudart)

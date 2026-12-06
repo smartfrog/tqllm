@@ -59,6 +59,72 @@ struct Ds41Kv {
     }
 };
 
+struct Ds41PrefillWork {
+    cudaStream_t stream = nullptr;
+    int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0;
+    size_t q_floats = 0, attended_floats = 0;
+    std::vector<Ds41Allocation> owned;
+    Ds41Allocation groups_alloc;
+    int *d_groups = nullptr;
+    size_t groups_cap = 0;
+
+    int *h_meta[2]{};
+    size_t h_meta_cap[2]{};
+    cudaEvent_t meta_ev[2]{};
+
+    float *h = nullptr, *pre = nullptr, *post = nullptr, *comb = nullptr, *y = nullptr, *weights = nullptr;
+    float *qr = nullptr, *kv = nullptr, *mix = nullptr, *route_scores = nullptr, *iw = nullptr;
+    float *q = nullptr, *attended = nullptr, *o_mid = nullptr, *group_in = nullptr, *group_out = nullptr;
+    __half *xh = nullptr, *batch_xh = nullptr, *batch_act = nullptr;
+    __nv_bfloat16 *down_b = nullptr, *batch_gate_b = nullptr, *batch_up_b = nullptr, *batch_down_b = nullptr;
+    int *ids = nullptr, *topk_ids = nullptr, *topk_counts = nullptr;
+    int *d_counts = nullptr, *d_tok_of = nullptr, *d_asg_of = nullptr;
+    int2 *d_tiles = nullptr;
+    uint8_t *cand = nullptr;
+    void *mq_x = nullptr, *mq_a = nullptr;
+
+    std::vector<int> h_all_ids;
+    std::vector<std::vector<int>> buckets;
+
+    template <class T = float>
+    T *alloc(size_t count) {
+        if (!count) return nullptr;
+        void *p = nullptr;
+        ds41_check(cudaMalloc(&p, count * sizeof(T)), "allocating layer-major prefill buffer");
+        owned.emplace_back(p);
+        return static_cast<T *>(p);
+    }
+    void ensure_groups(size_t need) {
+        if (need <= groups_cap) return;
+        ds41_check(cudaStreamSynchronize(stream), "growing layer-major expert groups");
+        groups_alloc.reset();
+        void *p = nullptr;
+        ds41_check(cudaMalloc(&p, need * sizeof(int)), "allocating layer-major expert groups");
+        groups_alloc.reset(p);
+        d_groups = static_cast<int *>(p);
+        groups_cap = need;
+    }
+    int *ensure_meta(int buf, size_t need) {
+        if (meta_ev[buf]) ds41_check(cudaEventSynchronize(meta_ev[buf]), "waiting for prefill metadata upload");
+        if (need > h_meta_cap[buf]) {
+            if (h_meta[buf]) cudaFreeHost(h_meta[buf]);
+            h_meta[buf] = nullptr;
+            h_meta_cap[buf] = 0;
+            ds41_check(cudaMallocHost(reinterpret_cast<void **>(&h_meta[buf]), need * sizeof(int)),
+                       "allocating pinned prefill metadata");
+            h_meta_cap[buf] = need;
+        }
+        return h_meta[buf];
+    }
+    ~Ds41PrefillWork() {
+        if (stream) cudaStreamSynchronize(stream);
+        for (int b = 0; b < 2; ++b) {
+            if (meta_ev[b]) cudaEventDestroy(meta_ev[b]);
+            if (h_meta[b]) cudaFreeHost(h_meta[b]);
+        }
+    }
+};
+
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free);
@@ -111,6 +177,7 @@ struct Ds41Cuda final : Engine {
     std::vector<float *> pending_values, pending_gates;
     std::vector<Ds41Layer> local;
     std::unique_ptr<MixedExpertCache> bank;
+    std::unique_ptr<Ds41PrefillWork> pf_work;
     std::vector<std::unique_ptr<MappedGguf>> maps;
     Ds41RowReader embedding, engram;
     std::vector<int32_t> history;
@@ -130,6 +197,7 @@ struct Ds41Cuda final : Engine {
     uint8_t *candidates;
     __half *input_half, *dequant_half, *expert_input, *expert_act;
     size_t input_half_elems = 0;
+    const void *dequant_owner = nullptr;
     __nv_bfloat16 *gate_b, *up_b, *down_b;
 
     void *allocate(size_t bytes);
@@ -138,16 +206,28 @@ struct Ds41Cuda final : Engine {
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
     void plan_layer_major(size_t keep_free);
+    Ds41PrefillWork &ensure_prefill_work();
     bool use_layer_major(size_t n) const { return n > size_t(chunk) && pf_window >= 2 * chunk; }
     void allocate_state();
+    bool dequant_once(const Mat &w);
     void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized);
     void project(const Mat &w, const float *input, float *output, int n);
+    void prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
+                      float *post_out, float *comb_out, int n);
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
     void prepare(const Ds41Mhc &w, int n);
+    void compress_into(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
+                       const float *x_in, float *vals, float *gates, float *lat, float *ik_out);
+    void compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n);
+    void index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
+                             const float *x_in, const float *qr_in, float *iw_out,
+                             int *tk_ids, int *tk_counts, uint8_t *cand);
+    void attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
+                             float *att, float *mid, float *gin, float *gout, float *y_out);
+    void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention_at(const Ds41Layer &w, int layer, int pos, int n,
                       int *tk_ids, int *tk_counts, uint8_t *cand);
     void attention(const Ds41Layer &w, int layer, int pos, int n);
-    void compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n);
     void moe(const Ds41Layer &w, int layer, int n);
     void relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
                        float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand);

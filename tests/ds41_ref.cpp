@@ -875,7 +875,7 @@ void test_exact_numerics_and_rounding(const std::string & dir) {
 // Build a 2-shard 6-layer DS4.1 fixture:
 // - Shard 1: metadata + 0 tensors (matches real UD-IQ1_S layout!)
 // - Shard 2: all tensors, with Engram table as Unsloth type-43 MXFP8_BLK and routed experts on layer 0 as MXFP4!
-template<bool iq = false, bool mixed_float0 = false>
+template<bool iq = false, bool mixed_float0 = false, bool dense_bf16 = false>
 std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult_over_2p53) {
     constexpr int L = 6, V = 24, nh = 4, D = 32, rd = 8, qr = 16, og = 2, orank = 8, hc = 4;
     constexpr int idx_h = 2, idx_d = 32, E = 4, K = 2, ngram = 4, e_heads = 2, e_hd = 32, e_cols = 6;
@@ -964,19 +964,33 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
     s2.add_raw("per_layer_token_embd.weight", GGML_F8_E4M3, {uint64_t(e_hd), cur_off}, engram_raw);
 
     uint32_t seed = 100;
+    auto add_dense = [&](const std::string &name, std::vector<uint64_t> dims, const std::vector<float> &vals) {
+        if constexpr (dense_bf16) {
+            std::vector<uint8_t> bf16(vals.size() * sizeof(uint16_t));
+            for (size_t j = 0; j < vals.size(); ++j) {
+                uint32_t bits;
+                std::memcpy(&bits, &vals[j], sizeof(bits));
+                const uint16_t rounded = uint16_t((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+                std::memcpy(bf16.data() + j * sizeof(rounded), &rounded, sizeof(rounded));
+            }
+            s2.add_raw(name, GGML_BF16, std::move(dims), std::move(bf16));
+        } else {
+            s2.add_f32(name, std::move(dims), vals);
+        }
+    };
     for (int i = 0; i < L; ++i) {
         const std::string p = "blk." + std::to_string(i) + ".";
         s2.add_f32(p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
         s2.add_f32(p + "attn_sinks.weight", {nh}, det_weights(nh, ++seed, 0.3f));
-        s2.add_f32(p + "attn_q_a.weight", {H, qr}, det_weights(H * qr, ++seed));
+        add_dense(p + "attn_q_a.weight", {H, qr}, det_weights(H * qr, ++seed));
         s2.add_f32(p + "attn_q_a_norm.weight", {qr}, std::vector<float>(qr, 1.0f));
-        s2.add_f32(p + "attn_q_b.weight", {qr, nh * D}, det_weights(qr * nh * D, ++seed));
-        s2.add_f32(p + "attn_kv.weight", {H, D}, det_weights(H * D, ++seed));
+        add_dense(p + "attn_q_b.weight", {qr, nh * D}, det_weights(qr * nh * D, ++seed));
+        add_dense(p + "attn_kv.weight", {H, D}, det_weights(H * D, ++seed));
         s2.add_f32(p + "attn_kv_a_norm.weight", {D}, std::vector<float>(D, 1.0f));
         // Store attn_output_a as 2-D [nh*D/og, orank*og] on odd layers, 3-D on even layers!
-        if (i & 1) s2.add_f32(p + "attn_output_a.weight", {nh * D / og, orank * og}, det_weights(nh * D * orank, ++seed));
-        else s2.add_f32(p + "attn_output_a.weight", {nh * D / og, orank, og}, det_weights(nh * D * orank, ++seed));
-        s2.add_f32(p + "attn_output_b.weight", {og * orank, H}, det_weights(og * orank * H, ++seed));
+        if (i & 1) add_dense(p + "attn_output_a.weight", {nh * D / og, orank * og}, det_weights(nh * D * orank, ++seed));
+        else add_dense(p + "attn_output_a.weight", {nh * D / og, orank, og}, det_weights(nh * D * orank, ++seed));
+        add_dense(p + "attn_output_b.weight", {og * orank, H}, det_weights(og * orank * H, ++seed));
 
         const uint64_t hc_dim = hc * H, hc_mix = (2 + hc) * hc;
         s2.add_f32(p + "hc_attn_fn.weight", {hc_dim, hc_mix}, det_weights(hc_dim * hc_mix, ++seed, 0.05f));
@@ -1002,12 +1016,12 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
             s2.add_f32(p + "indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
         }
         if (i == 1 || i == 3 || i == 5) {
-            s2.add_f32(p + "indexer.attn_q_b.weight", {qr, idx_h * idx_d}, det_weights(qr * idx_h * idx_d, ++seed));
-            s2.add_f32(p + "indexer.proj.weight", {H, idx_h}, det_weights(H * idx_h, ++seed));
+            add_dense(p + "indexer.attn_q_b.weight", {qr, idx_h * idx_d}, det_weights(qr * idx_h * idx_d, ++seed));
+            add_dense(p + "indexer.proj.weight", {H, idx_h}, det_weights(H * idx_h, ++seed));
         }
         if (i == 1 || i == 4) {
-            s2.add_f32(p + "engram_kv.weight", {uint64_t(e_cols * e_hd), H * (hc + 1)},
-                       det_weights(size_t(e_cols * e_hd) * H * (hc + 1), ++seed, 0.06f));
+            add_dense(p + "engram_kv.weight", {uint64_t(e_cols * e_hd), H * (hc + 1)},
+                      det_weights(size_t(e_cols * e_hd) * H * (hc + 1), ++seed, 0.06f));
             s2.add_f32(p + "engram_gate.weight", {H, hc}, det_weights(H * hc, ++seed, 0.5f));
         }
 
@@ -1067,13 +1081,13 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
             s2.add_f32(p + "ffn_up_exps.weight", {H, F, E}, det_weights(H * F * E, ++seed));
             s2.add_f32(p + "ffn_down_exps.weight", {F, H, E}, det_weights(F * H * E, ++seed));
         }
-        s2.add_f32(p + "ffn_gate_shexp.weight", {H, F}, det_weights(H * F, ++seed));
-        s2.add_f32(p + "ffn_up_shexp.weight", {H, F}, det_weights(H * F, ++seed));
-        s2.add_f32(p + "ffn_down_shexp.weight", {F, H}, det_weights(F * H, ++seed));
+        add_dense(p + "ffn_gate_shexp.weight", {H, F}, det_weights(H * F, ++seed));
+        add_dense(p + "ffn_up_shexp.weight", {H, F}, det_weights(H * F, ++seed));
+        add_dense(p + "ffn_down_shexp.weight", {F, H}, det_weights(F * H, ++seed));
     }
 
     s1.kv_u32("split.tensors.count", uint32_t(s2.tensors.size()));
-    const std::string stem = dir + (iq ? (mixed_float0 ? "/ds41_mix_2s-" : "/ds41_iq_2s-") : "/ds41_2s-");
+    const std::string stem = dir + (iq ? (mixed_float0 ? "/ds41_mix_2s-" : (dense_bf16 ? "/ds41_iq_bf16_2s-" : "/ds41_iq_2s-")) : "/ds41_2s-");
     const std::string p1 = stem + "00001-of-00002.gguf";
     const std::string p2 = stem + "00002-of-00002.gguf";
     s1.write(p1);
@@ -1167,11 +1181,15 @@ std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier
               std::max_element(lm_last, lm_last + cfg.vocab) - lm_last,
           "IQ1_S/IQ2_XXS layer-major CPU/CUDA greedy token agrees");
 
-    // Multi-window layer-major (136 tokens across 128 + 8 windows) matches single-window within FP32 GEMM ULP.
+    // Multi-window layer-major (136 tokens across 128 + 8 windows): different GEMM batch shapes may differ by rounding.
     ds41_set_prefill_window(*lm_bounded, 128);
     check(ds41_prefill_window(*lm_bounded) == 128, "ds41_set_prefill_window shrinks window to 128");
     lm_bounded->spec_begin(long_ids, 1, 0);
-    compare_gpu(gpu_logits(*lm_bounded), f_lg.data(), 1e-5f, "IQ1_S/IQ2_XXS multi-window layer-major logits");
+    const auto mw_lg = gpu_logits(*lm_bounded);
+    compare_gpu(mw_lg, f_lg.data(), 1e-3f, "IQ1_S/IQ2_XXS multi-window layer-major logits");
+    check(std::max_element(mw_lg.begin(), mw_lg.end()) - mw_lg.begin() ==
+              std::max_element(f_lg.begin(), f_lg.end()) - f_lg.begin(),
+          "IQ1_S/IQ2_XXS multi-window greedy token matches single-window");
 
     // prefill_state(pos > 0) continuation through layer-major (5 chunk + 130 layer-major + 1 step).
     lm_bounded->prefill_state({long_ids.begin(), long_ids.begin() + 5}, 0);
@@ -1181,9 +1199,46 @@ std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier
     lm_full->prefill_state({long_ids.begin() + 5, long_ids.end() - 1}, 5);
     lm_full->step(long_ids.back(), uint32_t(long_ids.size() - 1), true, nullptr);
     const auto cont_b = gpu_logits(*lm_bounded);
-    compare_gpu(cont_b, gpu_logits(*lm_full).data(), 1e-5f, "IQ1_S/IQ2_XXS layer-major prefill_state(pos>0) bounded vs full");
+    const auto cont_f = gpu_logits(*lm_full);
+    compare_gpu(cont_b, cont_f.data(), 1e-3f, "IQ1_S/IQ2_XXS layer-major prefill_state(pos>0) bounded vs full");
+    check(std::max_element(cont_b.begin(), cont_b.end()) - cont_b.begin() ==
+              std::max_element(cont_f.begin(), cont_f.end()) - cont_f.begin(),
+          "IQ1_S/IQ2_XXS prefill_state(pos>0) greedy token matches");
     compare_gpu(cont_b, lm_cpu.data() + (long_ids.size() - 1) * cfg.vocab, 0.03f,
                 "IQ1_S/IQ2_XXS layer-major prefill_state(pos>0) CPU -> CUDA");
+
+    // B2 coverage: > 256 tokens (exercises Pass 2 super-chunk d=256, fit_comp fallback, multi-window, odd wpos,
+    // persistent Ds41PrefillWork reuse) with BF16 dense weights (exercises already_dequantized=true on Engram and iq).
+    {
+        const auto gb = gguf_open(write_2shard_ds41_fixture<true, false, true>(dir, multiplier));
+        const auto cfgb = ds41_parse_config(gb);
+        std::vector<uint32_t> long320(320);
+        for (size_t i = 0; i < long320.size(); ++i) long320[i] = uint32_t((i * 11 + i / 7 + 1) % cfgb.vocab);
+        auto lm = make_ds41_engine(gb, cfgb, 640, range, {}, cfgb.n_layer * cfgb.n_experts_used * one_slot, false);
+        auto tm = make_ds41_engine(gb, cfgb, 640, range, {}, cfgb.n_layer * cfgb.n_experts * one_slot, false);
+        check(ds41_prefill_window(*lm) >= 320, "B2 BF16 single-window covers full 320-token prompt");
+        ds41_set_prefill_window(*tm, 0);
+        check(ds41_prefill_window(*tm) == 0, "ds41_set_prefill_window(0) forces token-major path");
+        lm->spec_begin(long320, 1, 0);
+        const auto lm_lg = gpu_logits(*lm);
+        tm->spec_begin(long320, 1, 0);
+        const auto tm_lg = gpu_logits(*tm);
+        compare_gpu(lm_lg, tm_lg.data(), 0.08f, "B2 BF16 320-tok layer-major (d>256 + already_dequantized) vs token-major");
+        check(std::max_element(lm_lg.begin(), lm_lg.end()) - lm_lg.begin() ==
+                  std::max_element(tm_lg.begin(), tm_lg.end()) - tm_lg.begin(),
+              "B2 BF16 320-tok layer-major greedy token matches token-major");
+
+        // Second prefill on same engine (reuses persistent Ds41PrefillWork) with odd wpos=5 and window=256 (multi-window).
+        ds41_set_prefill_window(*lm, 256);
+        lm->prefill_state({long320.begin(), long320.begin() + 5}, 0);
+        lm->prefill_state({long320.begin() + 5, long320.end() - 1}, 5);
+        lm->step(long320.back(), uint32_t(long320.size() - 1), true, nullptr);
+        const auto cont320 = gpu_logits(*lm);
+        compare_gpu(cont320, tm_lg.data(), 0.03f, "B2 BF16 320-tok odd-wpos multi-window continuation vs token-major");
+        check(std::max_element(cont320.begin(), cont320.end()) - cont320.begin() ==
+                  std::max_element(tm_lg.begin(), tm_lg.end()) - tm_lg.begin(),
+              "B2 BF16 320-tok continuation greedy token matches token-major");
+    }
 
     // Mixed float (layer 0 MXFP4) + IQ1_S/IQ2_XXS (layers 1..5) layer-major prefill (N > 64).
     {

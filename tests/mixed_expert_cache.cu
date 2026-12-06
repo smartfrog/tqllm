@@ -552,10 +552,16 @@ static void run() {
         MixedExpertCache unreg(layers, experts, hidden, ff, slots, budget, source, nullptr);
         unreg.set_prepacked([&](int l, int id) { return (id == 0 || id == 1) ? packed[l * experts + id].data() : nullptr; }, false);
         selected = &unreg;
-        compare(0, {2, 3, 4, 2});  // 3 loader misses -> grows staging
-        compare(0, {0, 1});        // 2 unregistered prepacked misses -> grows device_staging
-        compare(0, {2, 2});        // 1 loader miss -> swaps staging <-> staging_alt
-        compare(0, {0, 1, 3, 0});  // mixed unregistered prepacked + loader
+        compare(0, {2, 3, 4, 2});  // 3 loader misses -> grows staging + device_staging to 3 experts
+        const size_t dev3 = unreg.device_staging_bytes();
+        require(dev3 >= 3 * packed[0].size(), "device_staging_bytes smaller than 3 experts");
+        compare(1, {2, 2});        // 1 loader miss on cold layer 1 -> swaps staging <-> staging_alt (1-expert alt)
+        require(unreg.device_staging_bytes() == dev3, "device_staging_bytes shrank after small host staging swap");
+        compare(2, {2, 2});        // 1 loader miss on cold layer 2 -> swaps back to 3-expert staging
+        require(unreg.device_staging_bytes() == dev3, "device_staging_bytes changed after returning to large host staging");
+        compare(0, {0, 1});        // 2 unregistered prepacked misses
+        compare(1, {0, 1, 3, 0});  // mixed 2 unregistered prepacked + 1 loader miss on layer 1 (only 2 resident)
+        require(unreg.device_staging_bytes() >= dev3, "device_staging_bytes shrank after mixed prepacked+loader batch");
         selected = &cache;
         std::puts("unregistered prepacked + alternating staging/device_staging sizes PASS");
     }
