@@ -34,6 +34,45 @@ int main() {
         tqserve::extract_tool_calls(r);
         expect(r.tool_calls.empty() && r.text == "No tools needed: 42." && r.finish_reason == "length", "no calls: unchanged");
     }
+    {
+        // DeepSeek-V4.1 DSML format after tokenizer drops special token ｜DSML｜
+        tqserve::DecodeResult r;
+        r.text = "Je vais explorer le repo pour me faire une idee.\n"
+                 "< calls>\n"
+                 "< invoke name=\"shell\">\n"
+                 "< parameter name=\"command\" string=\"true\">ls -la /home/fred/projects/tqllm</ parameter>\n"
+                 "< parameter name=\"tag\" string=\"true\">123</ parameter>\n"
+                 "</ invoke>\n"
+                 "< invoke name=\"glob\">\n"
+                 "< parameter name=\"pattern\" string=\"true\">**/*</ parameter>\n"
+                 "< parameter name=\"path\" string=\"true\">/home/fred/projects/tqllm</ parameter>\n"
+                 "< parameter name=\"limit\" string=\"false\">200</ parameter>\n"
+                 "</ invoke>\n"
+                 "</ calls>";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.size() == 2, "DSML: two parallel calls");
+        expect(r.tool_calls.size() == 2 && r.tool_calls[0].name == "shell" &&
+               r.tool_calls[0].arguments == "{\"command\": \"ls -la /home/fred/projects/tqllm\", \"tag\": \"123\"}",
+               "DSML: string=true keeps numeric text as JSON string");
+        expect(r.tool_calls.size() == 2 && r.tool_calls[1].name == "glob" &&
+               r.tool_calls[1].arguments == "{\"pattern\": \"**/*\", \"path\": \"/home/fred/projects/tqllm\", \"limit\": 200}",
+               "DSML: string=false keeps JSON number");
+        expect(r.text == "Je vais explorer le repo pour me faire une idee." && r.finish_reason == "tool_calls",
+               "DSML: prose before < calls> preserved and finish_reason=tool_calls");
+    }
+    {
+        // DeepSeek-V4.1 DSML with literal ｜DSML｜ preserved
+        tqserve::DecodeResult r;
+        r.text = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+                 "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"ping\">\n"
+                 "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"ok\" string=\"false\">true</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+                 "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+                 "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ping" &&
+               r.tool_calls[0].arguments == "{\"ok\": true}" && r.text.empty() && r.finish_reason == "tool_calls",
+               "DSML with literal marker parsed");
+    }
     std::printf("tool calls: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }
