@@ -35,7 +35,7 @@ int main() {
         expect(r.tool_calls.empty() && r.text == "No tools needed: 42." && r.finish_reason == "length", "no calls: unchanged");
     }
     {
-        // DeepSeek-V4.1 DSML format after tokenizer drops special token ｜DSML｜
+        // DeepSeek-V4.1 DSML format after the tokenizer drops the marker.
         tqserve::DecodeResult r;
         r.text = "Je vais explorer le repo pour me faire une idee.\n"
                  "< calls>\n"
@@ -61,7 +61,7 @@ int main() {
                "DSML: prose before < calls> preserved and finish_reason=tool_calls");
     }
     {
-        // DeepSeek-V4.1 DSML with literal ｜DSML｜ preserved
+        // DeepSeek-V4.1 DSML with the literal marker preserved.
         tqserve::DecodeResult r;
         r.text = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
                  "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"ping\">\n"

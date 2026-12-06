@@ -112,7 +112,6 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
 
 Ds41Cuda::~Ds41Cuda() {
     if (stream) cudaStreamSynchronize(stream.get());
-    if (miss_stream) cudaStreamSynchronize(miss_stream.get());
     if (bank && miss_stream) bank->release_miss_stream(miss_stream.get());
 }
 

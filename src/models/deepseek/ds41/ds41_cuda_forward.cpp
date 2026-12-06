@@ -82,8 +82,7 @@ void Ds41Cuda::finish_prefill_cancel(bool broadcast) {
         if (tp) tp->shutdown();
         return;
     }
-    cudaError_t err = s() ? cudaStreamSynchronize(s()) : cudaSuccess;
-    if (err == cudaSuccess && miss_stream) err = cudaStreamSynchronize(miss_stream.get());
+    const cudaError_t err = s() ? cudaStreamSynchronize(s()) : cudaSuccess;
     if (err != cudaSuccess) {
         if (tp) tp->shutdown();
         ds41_check(err, "synchronizing CUDA stream after prefill cancel");
@@ -360,20 +359,18 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
                                       cudaMemcpyHostToDevice, s()), "uploading split expert slot IDs");
             ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
-            // Run resident VRAM hits immediately while misses transfer over PCIe on miss_stream.
-            g.fmt->expert_matvec(g, expert_input, gate_b, F, expert_ids, 1, n_hit, false, s());
-            u.fmt->expert_matvec(u, expert_input, up_b, F, expert_ids, 1, n_hit, false, s());
-            moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, n_hit * F, limit, s());
-            d.fmt->expert_matvec(d, expert_act, decode_tmp_b, H, expert_ids, 1, n_hit, true, s());
-            ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids, down_b, n_hit, H, s());
-
+            auto project_assignments = [&](int offset, int count) {
+                const int *slot_ids = expert_ids + offset;
+                g.fmt->expert_matvec(g, expert_input, gate_b, F, slot_ids, 1, count, false, s());
+                u.fmt->expert_matvec(u, expert_input, up_b, F, slot_ids, 1, count, false, s());
+                moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * F, limit, s());
+                d.fmt->expert_matvec(d, expert_act, decode_tmp_b, H, slot_ids, 1, count, true, s());
+                ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + offset, down_b, count, H, s());
+            };
+            project_assignments(0, n_hit);
             bank->wait_misses();
             lap(Ds41Prof::load);
-            g.fmt->expert_matvec(g, expert_input, gate_b, F, expert_ids + n_hit, 1, n_miss, false, s());
-            u.fmt->expert_matvec(u, expert_input, up_b, F, expert_ids + n_hit, 1, n_miss, false, s());
-            moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, n_miss * F, limit, s());
-            d.fmt->expert_matvec(d, expert_act, decode_tmp_b, H, expert_ids + n_hit, 1, n_miss, true, s());
-            ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + n_hit, down_b, n_miss, H, s());
+            project_assignments(n_hit, n_miss);
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             lap(Ds41Prof::expert);
         } else {
@@ -909,7 +906,6 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                     gate.check();
                     const auto &lot = lots[li];
                     const auto phys = bank->prepare(local_layer, lot);
-                    lap(Ds41Prof::load);
 
                     int cap = 1, a_batch = 0;
                     for (int e : lot) {

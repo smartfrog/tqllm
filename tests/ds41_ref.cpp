@@ -1354,7 +1354,7 @@ void test_cuda_split_iq(const std::string &path, uint32_t cut, int port) {
 void test_cuda_cancel_and_progress(const std::string &iq_path) {
     const auto g = gguf_open(iq_path);
     const auto cfg = ds41_parse_config(g);
-    auto engine = make_ds41_engine(g, cfg, 384, {0, uint32_t(cfg.n_layer)}, {}, 0, true);
+    auto engine = make_ds41_engine(g, cfg, 384, {0, uint32_t(cfg.n_layer)}, {}, 0, true, 0, nullptr, false);
     check(ds41_prefill_window(*engine) >= 128, "single-GPU cancel test has layer-major enabled");
     engine->set_ignore_eos(true);
 
@@ -1382,7 +1382,7 @@ void test_cuda_cancel_and_progress(const std::string &iq_path) {
     bool cancelled = false;
     try {
         PrefillObservation obs([&](uint32_t done, uint32_t, uint32_t) {
-            if (done >= 128) in_win1.store(true, std::memory_order_relaxed);
+            if (done > 128 && done < ids_lm.size()) in_win1.store(true, std::memory_order_relaxed);
         });
         PrefillCancellation cancel([&] { return in_win1.load(std::memory_order_relaxed); });
         engine->spec_begin(ids_lm, 2, 0);
@@ -1445,7 +1445,7 @@ void test_cuda_prefix_cache(const std::string &iq_path) {
     engine->set_ignore_eos(true);
     ref_eng->set_ignore_eos(true);
 
-    // Part A: exact same-path (token-major, pf_window=0) prefix reuse — must be near-zero (< 1e-4) including
+    // Part A: exact same-path (token-major, pf_window=0) prefix reuse must be near-zero (< 1e-4) including
     // Engram history rewind, ratio=2 even alignment, SWA ring preservation, and decode step continuation.
     ds41_set_prefill_window(*engine, 0);
     ds41_set_prefill_window(*ref_eng, 0);

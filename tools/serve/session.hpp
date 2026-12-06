@@ -1411,9 +1411,7 @@ inline void extract_inkling_tool_calls(DecodeResult & r) {
     }
 }
 
-// DeepSeek-V4.1 DSML tool calls:
-// <｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter name="..." string="true|false">...</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>
-// Because ｜DSML｜ (token 128825) is a special token dropped by tokenizer.decode(), decoded text normally contains
+// The tokenizer normally drops the special DSML marker (token 128825), leaving
 // `< calls>`, `< invoke name="...">`, `< parameter name="..." string="...">`, `</ parameter>`, `</ invoke>`, `</ calls>`.
 inline bool dsml_attr(std::string_view tag, std::string_view attr, std::string & out) {
     const std::string key = std::string(attr) + "=\"";

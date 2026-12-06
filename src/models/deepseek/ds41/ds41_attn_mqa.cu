@@ -245,7 +245,7 @@ __global__ void k_sparse_attn_mqa_reduce(const float * __restrict__ part_acc, co
             s_w[sp] = w;
             den += d * w;
         }
-        s_inv_den = den > 0.0f ? (1.0f / den) : 0.0f;
+        s_inv_den = den <= 0.0f ? 0.0f : (1.0f / den);
     }
     __syncthreads();
     const float inv_den = s_inv_den;

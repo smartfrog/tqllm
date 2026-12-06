@@ -178,7 +178,8 @@ void test_mqa_sparse_attn_512() {
     run_case(11, 96, 11, 4, 2, 8, 8, false, false);     // D=96 (<8,4> multi-elem/lane), pos0 < win, no ckv
 
     // Split-K FlashDecoding (T=1, D=512 and D=96, S=16, n_total >= 128, including -inf sink and wrapped ring).
-    auto run_split = [&](int nh, int D, int win, int ring_cap, int pos0, int max_topk, int n_comp, bool has_ckv, int splits) {
+    auto run_split = [&](int nh, int D, int win, int ring_cap, int pos0, int max_topk, int n_comp, bool has_ckv, int splits,
+                         float special_sink) {
         const float scale = 1.0f / std::sqrt(float(D));
         const int ckv_rows = std::max(1, max_topk + 17);
         float *q = nullptr, *sinks = nullptr, *ring = nullptr, *ckv = nullptr, *out_ref = nullptr, *out_sp = nullptr, *scratch = nullptr;
@@ -194,7 +195,8 @@ void test_mqa_sparse_attn_512() {
             check(cudaMallocManaged(&tk_ids, size_t(max_topk) * sizeof(int)));
             check(cudaMallocManaged(&tk_cnt, sizeof(int)));
             for (int i = 0; i < nh * D; ++i) q[i] = 0.08f * std::sin(0.11f * i + 0.5f);
-            for (int h = 0; h < nh; ++h) sinks[h] = (h == nh - 1) ? -INFINITY : (-0.3f + 0.05f * h);
+            for (int h = 0; h < nh; ++h) sinks[h] = (h == nh - 1) ? special_sink : (-0.3f + 0.05f * h);
+            scratch[0] = NAN;
             for (int i = 0; i < ring_cap * D; ++i) ring[i] = 0.08f * std::cos(0.07f * i - 0.3f);
             for (int i = 0; i < ckv_rows * D; ++i) ckv[i] = 0.08f * std::sin(0.13f * i + 1.1f);
             tk_cnt[0] = n_comp;
@@ -205,9 +207,16 @@ void test_mqa_sparse_attn_512() {
             tqllm_cuda::ds41_sparse_attn(q, sinks, ring, has_ckv ? ckv : nullptr, tk_ids, tk_cnt, out_sp,
                                          nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, 1, nullptr, scratch, splits);
             check(cudaDeviceSynchronize());
+            if (!std::isfinite(scratch[0])) throw std::runtime_error("Split-K MQA did not write partial output");
             double max_err = 0.0;
             for (int i = 0; i < nh * D; ++i) {
-                if (!std::isfinite(out_sp[i])) throw std::runtime_error("Split-K MQA produced non-finite output");
+                if (i / D == nh - 1 && std::isnan(special_sink)) {
+                    if (!std::isnan(out_ref[i]) || !std::isnan(out_sp[i]))
+                        throw std::runtime_error("Split-K and single-block MQA must both propagate a NaN sink");
+                    continue;
+                }
+                if (!std::isfinite(out_ref[i]) || !std::isfinite(out_sp[i]))
+                    throw std::runtime_error("Split-K or single-block MQA produced non-finite output for a valid sink");
                 max_err = std::max(max_err, std::abs(double(out_sp[i]) - double(out_ref[i])));
             }
             if (!(max_err < 1e-5)) throw std::runtime_error("Split-K MQA error: " + std::to_string(max_err));
@@ -220,8 +229,9 @@ void test_mqa_sparse_attn_512() {
         check(cudaFree(out_ref)); check(cudaFree(out_sp)); check(cudaFree(scratch));
         check(cudaFree(tk_ids)); check(cudaFree(tk_cnt));
     };
-    run_split(64, 512, 256, 300, 417, 192, 160, true, 16);  // D=512, nh=64, wrapped ring + compressed KV
-    run_split(13, 96, 160, 200, 220, 64, 0, false, 16);     // D=96, odd nh=13, SWA only
+    run_split(64, 512, 256, 300, 417, 192, 160, true, 16, -INFINITY);
+    run_split(13, 96, 160, 200, 220, 64, 0, false, 16, -INFINITY);
+    run_split(13, 96, 160, 200, 220, 64, 0, false, 16, NAN);
 }
 
 }  // namespace
