@@ -960,23 +960,29 @@ inline size_t orphan_tool_tail(std::string_view t, bool partial = false) {
     return end;
 }
 
+inline constexpr std::string_view kDsmlCalls0 = "< calls>";
+inline constexpr std::string_view kDsmlCalls1 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
 inline constexpr std::string_view kToolOpenMarkers[] = {
     "<" "function=", "<" "tool_call>",
-    "< calls>", "< invoke ",
-    "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>", "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke "
+    kDsmlCalls0, kDsmlCalls1
 };
+
+inline size_t tool_tail_limit(std::string_view t) {
+    size_t end = t.size();
+    for (const auto & m : kToolOpenMarkers)
+        for (size_t k = std::min(end, m.size() - 1); k > 0; --k)
+            if (t.compare(end - k, k, m.substr(0, k)) == 0) { end -= k; break; }
+    return orphan_tool_tail(t.substr(0, end), true);
+}
 
 // Streaming with tools: how much of the raw answer text can go out now. extract_tool_calls() cuts the answer at the
 // first tool-call marker and keeps the prose before it, so that prose is final and can stream; a tail that could
 // still grow into any marker is held back (as emit() holds back stop-sequence prefixes).
-inline size_t tool_stream_limit(const std::string & t) {
+inline size_t tool_stream_limit(std::string_view t) {
     if (serve_options().keep_high) return 0;  // Inkling-2: a call starts with its bare name, so the answer streams at the end
     size_t end = t.size();
-    for (const auto & m : kToolOpenMarkers) { const auto p = t.find(m); if (p != std::string::npos) end = std::min(end, p); }
-    for (const auto & m : kToolOpenMarkers)
-        for (size_t k = std::min(end, m.size() - 1); k > 0; --k)
-            if (t.compare(end - k, k, m.data(), k) == 0) { end -= k; break; }
-    return orphan_tool_tail(std::string_view(t).substr(0, end));
+    for (const auto & m : kToolOpenMarkers) end = std::min(end, t.find(m));
+    return tool_tail_limit(t.substr(0, end));
 }
 
 // stats from generate_spec / spec_finish: steps, drafted, accepted, decode us, prefill us
@@ -1430,9 +1436,15 @@ inline size_t dsml_find_any(std::string_view text, size_t from, std::string_view
     return pb;
 }
 
-inline bool extract_dsml_tool_calls(DecodeResult & r) {
-    static constexpr std::string_view kCalls0 = "< calls>";
-    static constexpr std::string_view kCalls1 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+inline size_t dsml_tag_size(std::string_view text, size_t at, std::string_view a, std::string_view b) {
+    if (text.compare(at, a.size(), a) == 0) return a.size();
+    if (text.compare(at, b.size(), b) == 0) return b.size();
+    return 0;
+}
+
+inline void extract_dsml_tool_calls(DecodeResult & r, size_t first, size_t calls_len) {
+    static constexpr std::string_view kCallsClose0 = "</ calls>";
+    static constexpr std::string_view kCallsClose1 = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
     static constexpr std::string_view kInvOpen0 = "< invoke ";
     static constexpr std::string_view kInvOpen1 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke ";
     static constexpr std::string_view kInvClose0 = "</ invoke>";
@@ -1442,40 +1454,39 @@ inline bool extract_dsml_tool_calls(DecodeResult & r) {
     static constexpr std::string_view kParClose0 = "</ parameter>";
     static constexpr std::string_view kParClose1 = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>";
 
-    size_t len = 0;
-    const size_t first_inv = dsml_find_any(r.text, 0, kInvOpen0, kInvOpen1, len);
-    if (first_inv == std::string_view::npos) return false;
-    size_t calls_len = 0;
-    const size_t first_calls = dsml_find_any(r.text, 0, kCalls0, kCalls1, calls_len);
-    const size_t first = std::min(first_inv, first_calls);
-
-    size_t at = first_inv;
-    while ((at = dsml_find_any(r.text, at, kInvOpen0, kInvOpen1, len)) != std::string_view::npos) {
-        const size_t tag_end = r.text.find('>', at + len);
-        if (tag_end == std::string::npos) break;
-        std::string name;
-        const std::string_view inv_hdr = std::string_view(r.text).substr(at + len, tag_end - (at + len));
-        size_t close_len = 0;
-        const size_t inv_end = dsml_find_any(r.text, tag_end + 1, kInvClose0, kInvClose1, close_len);
-        const std::string_view body = std::string_view(r.text).substr(
-            tag_end + 1, inv_end == std::string_view::npos ? std::string_view::npos : inv_end - (tag_end + 1));
-        at = inv_end == std::string_view::npos ? r.text.size() : inv_end + close_len;
-        if (!dsml_attr(inv_hdr, "name", name) || name.empty()) continue;
-
+    const std::string_view env(r.text);
+    size_t at = first + calls_len;
+    for (;;) {
+        at = env.find_first_not_of(" \t\r\n", at);
+        if (at == std::string_view::npos || dsml_tag_size(env, at, kCallsClose0, kCallsClose1)) {
+            if (!r.tool_calls.empty()) r.finish_reason = "tool_calls";
+            break;
+        }
+        const size_t inv_len = dsml_tag_size(env, at, kInvOpen0, kInvOpen1);
+        if (!inv_len) break;
+        at += inv_len;
+        const size_t tag_end = env.find_first_of("<>", at);
         ToolCall call;
-        call.name = std::move(name);
+        if (tag_end == std::string_view::npos || env[tag_end] != '>' ||
+            !dsml_attr(env.substr(at, tag_end - at), "name", call.name) || call.name.empty()) break;
+        at = tag_end + 1;
         std::string args = "{";
-        size_t p = 0, plen = 0;
-        while ((p = dsml_find_any(body, p, kParOpen0, kParOpen1, plen)) != std::string_view::npos) {
-            const size_t pe = body.find('>', p + plen);
-            if (pe == std::string_view::npos) break;
-            const std::string_view phdr = body.substr(p + plen, pe - (p + plen));
-            size_t pclen = 0;
-            const size_t ve = dsml_find_any(body, pe + 1, kParClose0, kParClose1, pclen);
-            const std::string value(body.substr(pe + 1, ve == std::string_view::npos ? std::string_view::npos : ve - (pe + 1)));
-            p = ve == std::string_view::npos ? body.size() : ve + pclen;
+        size_t inv_close = 0;
+        while ((at = env.find_first_not_of(" \t\r\n", at)) != std::string_view::npos) {
+            inv_close = dsml_tag_size(env, at, kInvClose0, kInvClose1);
+            if (inv_close) break;
+            const size_t par_len = dsml_tag_size(env, at, kParOpen0, kParOpen1);
+            if (!par_len) break;
+            at += par_len;
+            const size_t pe = env.find_first_of("<>", at);
+            if (pe == std::string_view::npos || env[pe] != '>') break;
+            const std::string_view phdr = env.substr(at, pe - at);
             std::string key;
-            if (!dsml_attr(phdr, "name", key)) continue;
+            size_t pclen = 0;
+            const size_t ve = dsml_find_any(env, pe + 1, kParClose0, kParClose1, pclen);
+            if (ve == std::string_view::npos || !dsml_attr(phdr, "name", key)) break;
+            const std::string value(env.substr(pe + 1, ve - (pe + 1)));
+            at = ve + pclen;
             std::string is_str;
             const bool force_string = dsml_attr(phdr, "string", is_str) && is_str == "true";
             if (args.size() > 1) args += ", ";
@@ -1484,35 +1495,34 @@ inline bool extract_dsml_tool_calls(DecodeResult & r) {
             bool as_json = false;
             if (!force_string) {
                 try {
-                    const auto j = tqllm::parse_json(value);
+                    (void)tqllm::parse_json(value);  // Keep the original JSON digits beyond double's precision.
                     as_json = true;
-                    args += dump(j);
+                    args += trim(value);
                 } catch (const std::exception &) {}
             }
             if (!as_json) jstr(args, value);
         }
+        if (!inv_close) break;
         call.arguments = args + "}";
         r.tool_calls.push_back(std::move(call));
+        at += inv_close;
     }
-    if (!r.tool_calls.empty()) {
-        r.text = trim(r.text.substr(0, first));
-        r.finish_reason = "tool_calls";
-        return true;
-    }
-    return false;
+    r.text = trim(r.text.substr(0, first));
 }
 
 inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params) {
     if (serve_options().keep_high) { extract_inkling_tool_calls(r); return; }
     // <tool_call> / </tool_call> are special tokens the detokenizer drops, so blocks are found by <function=...>.
     const auto first_fn = r.text.find("<function=");
+    const auto first_tc = r.text.find("<tool_call>");
+    const size_t first = std::min(first_fn, first_tc);
+    size_t calls_len = 0;
+    const size_t dsml = dsml_find_any(r.text, 0, kDsmlCalls0, kDsmlCalls1, calls_len);
+    if (dsml < first) { extract_dsml_tool_calls(r, dsml, calls_len); return; }
     if (first_fn == std::string::npos) {
-        if (extract_dsml_tool_calls(r)) return;
         if (const size_t o = orphan_tool_tail(r.text); o < r.text.size()) r.text = trim(r.text.substr(0, o));
         return;
     }
-    const auto first_tc = r.text.find("<tool_call>");
-    const size_t first = std::min(first_fn, first_tc);
     size_t at = first_fn;
     while ((at = r.text.find("<function=", at)) != std::string::npos) {
         const auto end = r.text.find("</function>", at);
@@ -1722,7 +1732,7 @@ public:
             out += "\"text\":\"\",";
         }
         out += "\"finish_reason\":";
-        jstr(out, result.tool_calls.empty() ? result.finish_reason : std::string("tool_calls"));
+        jstr(out, result.finish_reason);
         out += "}]";
         usage_timings(out, result);
         out += "}";
@@ -1733,7 +1743,7 @@ public:
     bool flush(const DecodeResult & r) {
         if (!emit(r.reasoning, sr_, true, true)) return false;
         if (!req_.tools) return emit(r.text, sc_, false, true);
-        const size_t end = rstrip(r.text, tool_text_limit(r.text));  // tool markup: nothing past the first block is ours to send
+        const size_t end = rstrip(r.text, tool_stream_limit(r.text));  // tool markup: nothing past the first block is ours to send
         return end <= sc_.size() ? true : emit(r.text.substr(0, end), sc_, false, true);
     }
     void mark_role_sent() { role_sent_ = true; }
@@ -1759,12 +1769,11 @@ private:
         }
         return 0;
     }
-    static size_t tool_text_limit(const std::string & t) { return tool_stream_limit(t); }
     bool emit_tool_text(const std::string & raw, std::string & sent) {
         const size_t lead = raw.find_first_not_of(" \t\r\n");
         if (lead == std::string::npos) return true;
         const std::string t = raw.substr(lead);
-        const size_t end = rstrip(t, tool_text_limit(t));
+        const size_t end = rstrip(t, tool_stream_limit(t));
         return end <= sent.size() ? true : emit(t.substr(0, end), sent, false, false);
     }
     // tools mode holds trailing whitespace: finish() trims the prose before a tool call
@@ -1816,11 +1825,7 @@ private:
             for (const auto & m : kToolOpenMarkers) if (const auto p = t.find(m, from); p != std::string::npos) tool_at_ = std::min(tool_at_, p);
             tool_scan_ = t.size();
         }
-        size_t end = std::min(t.size(), tool_at_);
-        for (const auto & m : kToolOpenMarkers)
-            for (size_t k = std::min(end, m.size() - 1); k > 0; --k)
-                if (t.compare(end - k, k, m.data(), k) == 0) {end -= k; break;}
-        return orphan_tool_tail(t.substr(0, end), true);
+        return tool_tail_limit(t.substr(0, std::min(t.size(), tool_at_)));
     }
     static size_t unstable_tail_view(std::string_view t) {
         if (t.size() >= 3 && t.compare(t.size() - 3, 3, "\xEF\xBF\xBD") == 0) return 3;
@@ -1839,11 +1844,16 @@ private:
         while (end > 0 && end < t.size() && (static_cast<unsigned char>(t[end]) & 0xC0) == 0x80) --end;
         return end;
     }
+    size_t answer_delta_end(std::string_view full, size_t end) const {
+        end = end > hold_ ? end - hold_ : 0;
+        if (!req_.tools) return end;
+        // A pending stop string can leave a tool closer at the end of the final answer.
+        return rstrip(full, hold_ ? orphan_tool_tail(full.substr(0, end), true) : end);
+    }
     bool emit_view(std::string_view full, std::string & sent, bool reasoning) {
         if (full.size() <= sent.size()) return true;
         size_t end = full.size() - std::min(full.size(), unstable_tail_view(full));
-        if (!reasoning) end = end > hold_ ? end - hold_ : 0;
-        if (!reasoning && req_.tools) end = rstrip(full, end);
+        if (!reasoning) end = answer_delta_end(full, end);
         end = char_boundary(full, end);
         if (end <= sent.size()) return true;
         return send_piece(std::string(full.substr(sent.size(), end - sent.size())), sent, reasoning);
@@ -1853,8 +1863,7 @@ private:
         size_t end = full.size();
         if (!final) {
             end -= std::min(end, unstable_tail(full));
-            if (!reasoning) end = end > hold_ ? end - hold_ : 0;
-            if (!reasoning && req_.tools) end = rstrip(full, end);
+            if (!reasoning) end = answer_delta_end(full, end);
             end = char_boundary(full, end);
         }
         if (end <= sent.size()) return true;

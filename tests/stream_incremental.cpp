@@ -83,7 +83,9 @@ int main() {
     tok.load(mock(dir.string()));
     std::mt19937 rng(23);
     const std::vector<std::string> pieces = {"hello ", "world", "\n", "\n\n", "  ", "\t", "STOP", "ST", "OP", "<tool_call>", "<tool_", "call>",
-                                             "<function=", "x", "{\"a\": 1}", "\xc3\xa9", "\xe6\x9d\xb1", "\xf0\x9f\x98\x8a", "end", "."};
+                                             "<function=", "< calls>", "</ calls>", "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>",
+                                             "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>", "</ invoke>", "</ parameter>",
+                                             "x", "{\"a\": 1}", "\xc3\xa9", "\xe6\x9d\xb1", "\xf0\x9f\x98\x8a", "end", "."};
     int failures = 0, cases = 0, final_failures = 0;
     for (int trial = 0; trial < 600; ++trial) {
         tqserve::ChatRequest req;
@@ -141,6 +143,26 @@ int main() {
     }
     std::printf("STREAM_INCREMENTAL %d / %d streams byte-identical to the whole-prefix reference\n", cases - failures, cases);
     std::printf("STREAM_FINAL %d / %d streams concatenate to the non-stream answer\n", cases - final_failures, cases);
+    {
+        const auto gen = bytes("Checking.\n< calls>< invoke name=\"ping\"></ invoke>< invoke name=\"write\">< parameter name=\"text\"");
+        tqserve::ChatRequest req;
+        req.chat = req.tools = true;
+        req.max_tokens = uint32_t(gen.size());
+        std::string out;
+        tqserve::StreamWriter writer(tok, req, "m", [&](const std::string & s) { out += s; return true; });
+        writer.update(gen);
+        tqserve::DecodeResult fin;
+        tqserve::finish(tok, req, gen, fin);
+        writer.close(fin);
+        const bool ok = out.find("\"finish_reason\":\"length\"") != std::string::npos &&
+                        out.find("\"name\":\"ping\"") != std::string::npos &&
+                        out.find("\"name\":\"write\"") == std::string::npos &&
+                        out.find("< calls>") == std::string::npos && out.find("< invoke") == std::string::npos;
+        if (!ok) {
+            std::printf("DSML cut: expected only the complete call and length; got %s\n", out.c_str());
+            ++final_failures;
+        }
+    }
     // per-token cost: linear in the stream length
     auto per_token = [&](size_t n, bool reference) {
         tqserve::ChatRequest req; req.thinking = true; req.stop = {"STOP"};

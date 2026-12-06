@@ -73,6 +73,70 @@ int main() {
                r.tool_calls[0].arguments == "{\"ok\": true}" && r.text.empty() && r.finish_reason == "tool_calls",
                "DSML with literal marker parsed");
     }
+    {
+        tqserve::DecodeResult r;
+        r.text = "Writing.\n< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">abc";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Writing.",
+               "DSML: call cut inside a parameter is dropped, finish_reason kept, markup not answered");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">abc</ parameter>\n</ inv";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text.empty(), "DSML: call cut before </ invoke> is dropped");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "< calls>\n< invoke name=\"ping\">\n</ invoke>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">ab";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ping" && r.finish_reason == "length" && r.text.empty(),
+               "DSML: a cut second invocation leaves only the first call and keeps length");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">see <tool_call><function=ping></function></tool_call> here</ parameter>\n"
+                 "</ invoke>\n</ calls>";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].name == "write" &&
+                   r.tool_calls[0].arguments == "{\"text\": \"see <tool_call><function=ping></function></tool_call> here\"}",
+               "DSML: dialect chosen by the earliest opener, not by argument content");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">a </ calls> b</ parameter>\n</ invoke>\n</ calls>";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{\"text\": \"a </ calls> b\"}",
+               "DSML: </ calls> inside a value does not end the envelope early");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "< calls>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">a </ invoke> b</ parameter>\n</ invoke>\n</ calls>";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{\"text\": \"a </ invoke> b\"}",
+               "DSML: </ invoke> inside a value does not end the invocation early");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "< calls></ calls>< invoke name=\"ping\"></ invoke>";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.empty() && r.finish_reason == "length", "DSML: invocation after an empty envelope is outside it");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "Use `< invoke name=\"ping\"></ invoke>` to ping.";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Use `< invoke name=\"ping\"></ invoke>` to ping.",
+               "DSML: bare invoke without envelope stays prose");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "< calls>\n< invoke name=\"get\">\n< parameter name=\"id\" string=\"false\">9007199254740993</ parameter>\n"
+                 "< parameter name=\"o\" string=\"false\"> {\"k\": [1, 2]} </ parameter>\n</ invoke>\n</ calls>";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{\"id\": 9007199254740993, \"o\": {\"k\": [1, 2]}}",
+               "DSML: JSON arguments keep their exact text");
+    }
     std::printf("tool calls: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

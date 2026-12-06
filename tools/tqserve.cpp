@@ -1269,7 +1269,7 @@ int main(int argc, char ** argv) {
                         auto first = run_stream(phase1, w1);
                         if (!first.error.empty()) w1.error(first.error);
                         else if (first.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
-                        else if (first.finish_reason != "length") w1.close(first);
+                        else if (first.finish_reason != "length" || !first.tool_calls.empty()) w1.close(first);
                         else {
                             const bool closed = !first.text.empty();
                             if (!closed) first.reasoning = tqserve::trim_incomplete_utf8(first.reasoning) + parsed.budget_message;
@@ -1344,7 +1344,7 @@ int main(int argc, char ** argv) {
                         phase1.continuation = 1;
                         generated = run(phase1);
                         const bool closed = !generated.text.empty() || generated.finish_reason == "stop";
-                        if (generated.error.empty() && generated.finish_reason == "length") {
+                        if (generated.error.empty() && generated.finish_reason == "length" && generated.tool_calls.empty()) {
                             auto phase2 = parsed;
                             phase2.thinking = false;
                             phase2.continuation = 2;
