@@ -74,6 +74,14 @@ std::string mock(const std::string & dir) {
     return path;
 }
 std::vector<uint32_t> bytes(const std::string & s) {std::vector<uint32_t> v; for (unsigned char c : s) v.push_back(c); return v;}
+void append_content(std::string & content, const std::string & s, bool chat) {
+    if (s.rfind("data: {", 0) != 0) return;
+    const auto j = tqllm::parse_json(s.substr(6));
+    const auto * ch = j.get("choices");
+    if (!ch || ch->arr.empty()) return;
+    const auto * d = chat ? ch->arr[0].get("delta") : &ch->arr[0];
+    if (const auto * t = d ? d->get(chat ? "content" : "text") : nullptr; t && t->kind == tqllm::Json::String) content += t->str;
+}
 }  // namespace
 
 int main() {
@@ -114,12 +122,7 @@ int main() {
         // the deltas of a whole stream (update() then close()) concatenate to finish()'s non-stream answer
         std::string content;
         tqserve::StreamWriter c(tok, req, "m", [&](const std::string & s) {
-            if (s.rfind("data: {", 0) != 0) return true;
-            const auto j = tqllm::parse_json(s.substr(6));
-            const auto * ch = j.get("choices");
-            if (!ch || ch->arr.empty()) return true;
-            const auto * d = req.chat ? ch->arr[0].get("delta") : &ch->arr[0];
-            if (const auto * t = d ? d->get(req.chat ? "content" : "text") : nullptr; t && t->kind == tqllm::Json::String) content += t->str;
+            append_content(content, s, req.chat);
             return true;
         });
         std::vector<uint32_t> fed2;
@@ -143,23 +146,68 @@ int main() {
     }
     std::printf("STREAM_INCREMENTAL %d / %d streams byte-identical to the whole-prefix reference\n", cases - failures, cases);
     std::printf("STREAM_FINAL %d / %d streams concatenate to the non-stream answer\n", cases - final_failures, cases);
-    {
-        const auto gen = bytes("Checking.\n< calls>< invoke name=\"ping\"></ invoke>< invoke name=\"write\">< parameter name=\"text\"");
+    const std::string frame = "Checking.\n< calls>" + std::string(32, ' ') + "< invoke name=\"ping\"></ invoke>";
+    struct StreamCase { std::string raw, text; bool calls; std::string stop = {}; };
+    for (const StreamCase &c : {StreamCase{frame + "</ calls>", "Checking.", true},
+                                StreamCase{frame, "Checking.", false},
+                                StreamCase{frame + " \t\n", "Checking.", false},
+                                StreamCase{"Checking.\n< calls>< invoke name=\"ping\">< parameter name=\"text\" string=\"true\">test", "Checking.", false},
+                                StreamCase{frame + "< invoke name=\"write\">< parameter name=\"text\"", "Checking.", false},
+                                StreamCase{"Checking.\n< calls>< invoke", "Checking.", false},
+                                StreamCase{"Checking.\n< calls>< invSTOP tail", "Checking.", false, "STOP"},
+                                StreamCase{"The marker < calls>", "The marker < calls>", false},
+                                StreamCase{"The marker < calls> is literal.", "The marker < calls> is literal.", false},
+                                StreamCase{"The marker < calls> is literal. <function=ping></function>", "The marker < calls> is literal.", true}}) {
+        const auto gen = bytes(c.raw);
         tqserve::ChatRequest req;
         req.chat = req.tools = true;
         req.max_tokens = uint32_t(gen.size());
-        std::string out;
-        tqserve::StreamWriter writer(tok, req, "m", [&](const std::string & s) { out += s; return true; });
+        if (!c.stop.empty()) req.stop.push_back(c.stop);
+        std::string out, content;
+        tqserve::StreamWriter writer(tok, req, "m", [&](const std::string & s) { out += s; append_content(content, s, true); return true; });
         writer.update(gen);
         tqserve::DecodeResult fin;
         tqserve::finish(tok, req, gen, fin);
         writer.close(fin);
-        const bool ok = out.find("\"finish_reason\":\"length\"") != std::string::npos &&
-                        out.find("\"name\":\"ping\"") != std::string::npos &&
-                        out.find("\"name\":\"write\"") == std::string::npos &&
-                        out.find("< calls>") == std::string::npos && out.find("< invoke") == std::string::npos;
+        const std::string reason = c.calls ? "tool_calls" : c.stop.empty() ? "length" : "stop";
+        const bool ok = out.find("\"finish_reason\":\"" + reason + "\"") != std::string::npos &&
+                        (out.find("\"tool_calls\":[") != std::string::npos) == c.calls &&
+                        (out.find("\"name\":\"ping\"") != std::string::npos) == c.calls &&
+                        content == c.text && fin.text == content;
         if (!ok) {
-            std::printf("DSML cut: expected only the complete call and length; got %s\n", out.c_str());
+            std::printf("DSML stream for %s: got content '%s' and finish '%s'\n", c.raw.c_str(), content.c_str(), fin.finish_reason.c_str());
+            ++final_failures;
+        }
+    }
+    {
+        std::string content;
+        auto send = [&](const std::string & s) { append_content(content, s, true); return true; };
+        auto first_ids = bytes("Thinking.");
+        first_ids.push_back(257);
+        for (auto id : bytes("Done. </par")) first_ids.push_back(id);
+        tqserve::ChatRequest phase1;
+        phase1.chat = phase1.tools = phase1.thinking = true;
+        phase1.max_tokens = phase1.thinking_budget = uint32_t(first_ids.size());
+        phase1.continuation = 1;
+        tqserve::StreamWriter w1(tok, phase1, "m", send);
+        w1.update(first_ids);
+        tqserve::DecodeResult first;
+        tqserve::finish(tok, phase1, first_ids, first);
+        w1.flush(first);
+
+        auto phase2 = phase1;
+        phase2.thinking = false;
+        phase2.continuation = 2;
+        const auto more_ids = bytes(" continues.");
+        tqserve::StreamWriter w2(tok, phase2, "m", send);
+        w2.mark_role_sent();
+        w2.update(more_ids);
+        tqserve::DecodeResult more;
+        tqserve::finish(tok, phase2, more_ids, more);
+        w2.close(more);
+        if (first.finish_reason != "length" || first.text != "Done. </par" || content != first.text + more.text) {
+            std::printf("Thinking budget: stream '%s' differs from finalized phases '%s%s'\n",
+                        content.c_str(), first.text.c_str(), more.text.c_str());
             ++final_failures;
         }
     }

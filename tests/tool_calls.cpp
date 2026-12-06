@@ -90,8 +90,29 @@ int main() {
         tqserve::DecodeResult r;
         r.text = "< calls>\n< invoke name=\"ping\">\n</ invoke>\n< invoke name=\"write\">\n< parameter name=\"text\" string=\"true\">ab";
         tqserve::extract_tool_calls(r);
-        expect(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ping" && r.finish_reason == "length" && r.text.empty(),
-               "DSML: a cut second invocation leaves only the first call and keeps length");
+        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text.empty(),
+               "DSML: a cut second invocation discards the whole envelope");
+    }
+    for (const std::string tail : {"", " \t\n"}) {
+        tqserve::DecodeResult r;
+        r.text = "Checking.\n< calls>< invoke name=\"ping\"></ invoke>" + tail;
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Checking.",
+               "DSML: a closed invocation alone is not a closed envelope");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "Checking.\n< calls>< invoke";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "Checking.",
+               "DSML: an envelope cut before its first invocation discards the markup");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "The marker < calls>";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "The marker < calls>",
+               "DSML: a bare envelope opener at EOF stays prose");
     }
     {
         tqserve::DecodeResult r;
@@ -131,11 +152,35 @@ int main() {
     }
     {
         tqserve::DecodeResult r;
-        r.text = "< calls>\n< invoke name=\"get\">\n< parameter name=\"id\" string=\"false\">9007199254740993</ parameter>\n"
-                 "< parameter name=\"o\" string=\"false\"> {\"k\": [1, 2]} </ parameter>\n</ invoke>\n</ calls>";
+        r.text = "The marker < calls> is literal.";
         tqserve::extract_tool_calls(r);
-        expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{\"id\": 9007199254740993, \"o\": {\"k\": [1, 2]}}",
-               "DSML: JSON arguments keep their exact text");
+        expect(r.tool_calls.empty() && r.finish_reason == "length" && r.text == "The marker < calls> is literal.",
+               "DSML: a marker mentioned in prose stays literal");
+    }
+    {
+        tqserve::DecodeResult r;
+        r.text = "The marker < calls> is literal.\n<function=ping></function>";
+        tqserve::extract_tool_calls(r);
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].name == "ping" && r.finish_reason == "tool_calls" &&
+                   r.text == "The marker < calls> is literal.",
+               "DSML: a prose mention before a legacy call does not select DSML");
+    }
+    struct ArgumentCase { std::string value, expected; };
+    for (const ArgumentCase &c : {ArgumentCase{"9007199254740993", "9007199254740993"},
+                                  ArgumentCase{"1e400", "1e400"},
+                                  ArgumentCase{"01", "\"01\""},
+                                  ArgumentCase{"1+2", "\"1+2\""},
+                                  ArgumentCase{"{\"k\":[9007199254740993, 1e400, {\"n\":-0.01e+10}]}",
+                                               "{\"k\":[9007199254740993, 1e400, {\"n\":-0.01e+10}]}"},
+                                  ArgumentCase{" {\"k\": [1, 2]} ", " {\"k\": [1, 2]} "},
+                                  ArgumentCase{"\"\xc0\"", R"("\"\ufffd\"")"},
+                                  ArgumentCase{"\"9007199254740993\"", "\"9007199254740993\""}}) {
+        tqserve::DecodeResult r;
+        r.text = "< calls>< invoke name=\"get\">< parameter name=\"id\" string=\"false\">" + c.value +
+                 "</ parameter></ invoke></ calls>";
+        tqserve::extract_tool_calls(r);
+        const std::string label = "DSML: strict JSON argument " + c.value;
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{\"id\": " + c.expected + "}", label.c_str());
     }
     std::printf("tool calls: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
