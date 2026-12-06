@@ -33,7 +33,7 @@ include(GNUInstallDirs)
 include(CTest)
 # Source layout (AGENTS.md): one folder per component and per model architecture, host and device code together.
 # Includes name the file only; these folders are the search path.
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/deepseek/ds41 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
@@ -353,6 +353,21 @@ target_include_directories(glm-ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(glm-ref PRIVATE OpenMP::OpenMP_CXX)
+endif()
+# DeepSeek-V4.1 host config, schema check, Engram reader and CPU reference (no CUDA).
+add_library(tqllm-ds41-host OBJECT src/models/deepseek/ds41/ds41_config.cpp src/models/deepseek/ds41/ds41_engram.cpp src/models/deepseek/ds41/ds41_cpu_ref.cpp)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(tqllm-ds41-host PUBLIC OpenMP::OpenMP_CXX)
+endif()
+if(NOT TQLLM_CUDA)  # tqllm compiles src/formats/weight/dequant.cpp when TQLLM_CUDA=ON
+  target_sources(tqllm-ds41-host INTERFACE $<TARGET_OBJECTS:tqllm-dequant-host>)
+endif()
+add_executable(ds41-ref tools/ds41_ref.cpp)
+target_link_libraries(ds41-ref PRIVATE tqllm-ds41-host tqllm)
+if(BUILD_TESTING)
+  add_executable(test-ds41-ref tests/ds41_ref.cpp)
+  target_link_libraries(test-ds41-ref PRIVATE tqllm-ds41-host tqllm)
+  add_test(NAME ds41-ref COMMAND test-ds41-ref)
 endif()
 # chat templates and the serve session are host code: built in CPU-only builds too (tests run in the PR CI)
 add_library(tqjinja STATIC third_party/jinja/jinja/lexer.cpp third_party/jinja/jinja/parser.cpp third_party/jinja/jinja/runtime.cpp

@@ -50,10 +50,12 @@ private:
     bool o200k_ = false;             // MiniMax-M3 pre-tokenizer: o200k-style case-aware letter runs
     bool digits3_ = false;           // GLM-4 / GLM-5 pre-tokenizer: digit runs of up to 3
     bool spm_ = false;               // Nanbeige (pre "nanbeige"): Llama-style BPE, Metaspace pre-tokenizer, <0xXX> byte fallback
+    bool deepseek3_ = false;         // DeepSeek-V3 / V4 / V4.1 ("deepseek3", "deepseek-v3", "joyai-llm")
     bool ignore_merges_ = false;     // Qwen4 (pre "qwen4", tiktoken-style): a pre-token that is a vocabulary piece is one token
     std::vector<std::tuple<uint32_t, uint32_t, uint8_t>> case_ranges_;  // 16 = Lu / Lt, 32 = Ll
     uint8_t letter_case(uint32_t cp) const;
     std::vector<std::string> pretokenize_o200k(const std::string & text) const;
+    std::vector<std::string> pretokenize_deepseek3(const std::string & text) const;
     uint8_t category(uint32_t cp) const;
     void load_gguf(const std::string & path);
     std::vector<std::string> pretokenize(const std::string & text) const;
