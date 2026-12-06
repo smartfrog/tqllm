@@ -192,6 +192,17 @@ __global__ void route_partial_warp_k(const float * __restrict__ partial, float *
     }
 }
 
+__global__ void swiglu_clamp_bf16_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out, int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gate = __bfloat162float(g[i]), up = __bfloat162float(u[i]);
+    if (limit > 1e-6f) {
+        gate = fminf(gate, limit);
+        up = fminf(fmaxf(up, -limit), limit);
+    }
+    out[i] = __float2half((gate / (1.0f + expf(-gate))) * up);
+}
+
 template<class T>
 __global__ void moe_sum_k(const T * y, const float * w, const float * shared, float * out, int k, int hidden) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
@@ -238,6 +249,10 @@ void route_partial(const float * partial, float * logits, const float * bias, in
         route_partial_k<<<n, 256, 0, s>>>(partial, logits, bias, ids, w, experts, k, norm, scale, splits);
     }
     check_launch("moe_common kernel: ");
+}
+void swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out,
+                       int n, float limit, cudaStream_t s) {
+    swiglu_clamp_bf16_k<<<blocks(n, 256), 256, 0, s>>>(g, u, out, n, limit);
 }
 void moe_sum(const __nv_bfloat16 * y, const float * w, const float * shared, float * out, int k, int hidden,
                  cudaStream_t s, int n) {

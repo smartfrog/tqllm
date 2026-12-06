@@ -167,7 +167,8 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
         g.fmt->expert_matvec(g, expert_input + size_t(first) * H, gate_b, F, expert_ids, count, K, false, s());
         u.fmt->expert_matvec(u, expert_input + size_t(first) * H, up_b, F, expert_ids, count, K, false, s());
-        ds41_swiglu_clamp_bf16(gate_b, up_b, expert_act, count * K * F, limit, s());
+        const int elements = count * K * F;
+        if (elements > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, elements, limit, s());
         d.fmt->expert_matvec(d, expert_act, down_b, H, expert_ids, count, K, true, s());
         moe_common::moe_sum(down_b, route_weights + first * K, shared_output ? shared_output + size_t(first) * H : nullptr,
                             y + size_t(first) * H, K, H, s(), count);

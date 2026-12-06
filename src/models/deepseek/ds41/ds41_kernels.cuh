@@ -46,8 +46,6 @@ void ds41_engram_apply(float * h, const float * kv, const float * egate,
                        int hc, int H, float rms_eps, int T, cudaStream_t s);
 
 // Clamped SwiGLU (limit > 1e-6f clamps gate <= limit and up in [-limit, limit]).
-void ds41_swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out,
-                            int n, float limit, cudaStream_t s);
 void ds41_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out,
                                   int n, float limit, cudaStream_t s);
 

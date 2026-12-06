@@ -58,7 +58,9 @@ void *Ds41Cuda::allocate(size_t bytes) {
 
 const void *Ds41Cuda::upload(const void *src, size_t bytes) {
     void *ptr = allocate(bytes);
-    ds41_check(cudaMemcpy(ptr, src, bytes, cudaMemcpyHostToDevice), "uploading weights");
+    ds41_check(cudaMemcpyAsync(ptr, src, bytes, cudaMemcpyHostToDevice, s()), "uploading weights");
+    // Loaders can release the host buffer as soon as upload returns.
+    ds41_check(cudaStreamSynchronize(s()), "waiting for weight upload");
     return ptr;
 }
 

@@ -267,11 +267,6 @@ __device__ __forceinline__ float swiglu_clamp_val(float g, float u, float limit)
     return (g / (1.0f + expf(-g))) * u;
 }
 
-__global__ void k_swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out, int n, float limit) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __float2half(swiglu_clamp_val(__bfloat162float(g[i]), __bfloat162float(u[i]), limit));
-}
-
 __global__ void k_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out, int n, float limit) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = swiglu_clamp_val(g[i], u[i], limit);
@@ -363,12 +358,6 @@ void ds41_engram_apply(float * h, const float * kv, const float * egate,
                        int hc, int H, float rms_eps, int T, cudaStream_t s) {
     if (T <= 0 || hc <= 0) return;
     k_engram_apply<<<unsigned(T * hc), 256, 0, s>>>(h, kv, egate, hc, H, rms_eps, 1.0f / std::sqrt(float(H)));
-}
-
-void ds41_swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out,
-                            int n, float limit, cudaStream_t s) {
-    if (n <= 0) return;
-    k_swiglu_clamp_bf16<<<unsigned((n + 255) / 256), 256, 0, s>>>(g, u, out, n, limit);
 }
 
 void ds41_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out,

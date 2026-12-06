@@ -8,8 +8,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
-#include <iterator>
-#include <numeric>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -60,24 +58,7 @@ inline std::vector<LayerRange> agree_split(TpComm & tp, const std::vector<uint64
             std::fprintf(stderr, "tqllm: --split layer: the last rank (%s) has the least host RAM room and also holds the head's prompt buffers: "
                                  "start the box with the most RAM as the last rank (--tp-rank %d)\n", all[size_t(world - 1)].host, world - 1);
         bounds = manual.empty() ? bounds_by_budget(cost, budget, cap) : manual;
-        if (manual.empty() && clean_cut) {
-            std::vector<uint64_t> sum(1, 0);
-            std::partial_sum(cost.begin(), cost.end(), std::back_inserter(sum));
-            for (size_t i = 0; i < bounds.size(); ++i) {
-                if (clean_cut(bounds[i])) continue;
-                const uint32_t lo = i ? bounds[i - 1] : 0;
-                const uint32_t hi = i + 1 < bounds.size() ? bounds[i + 1] : layers;
-                for (int delta : {-1, 1, -2, 2}) {
-                    const int64_t cut = int64_t(bounds[i]) + delta;
-                    if (cut <= lo || cut >= hi || !clean_cut(uint32_t(cut))) continue;
-                    const uint64_t left = sum[cut] - sum[lo], right = sum[hi] - sum[cut];
-                    if (left > budget[i] || right > budget[i + 1] ||
-                        (cap[i] && left > cap[i]) || (cap[i + 1] && right > cap[i + 1])) continue;
-                    bounds[i] = uint32_t(cut);
-                    break;
-                }
-            }
-        }
+        if (manual.empty() && clean_cut) prefer_clean_cuts(bounds, cost, budget, cap, clean_cut);
         split_ranges(layers, world, bounds);  // validates --split-at
         tp.ctl_send(bounds.data(), bounds.size() * sizeof(uint32_t));
     } else {
