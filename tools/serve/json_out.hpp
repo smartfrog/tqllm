@@ -24,6 +24,56 @@ inline bool take_json_utf8(std::string_view value, size_t & i) {
     return extra && i == start + 1 + extra;
 }
 
+inline bool valid_json_text(std::string_view text) {
+    auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    auto digits = [&](size_t & at) {
+        const size_t start = at;
+        while (at < text.size() && digit(text[at])) ++at;
+        return at > start;
+    };
+    // Validate number lexemes before substituting null so the metadata parser can check structure without rounding or overflow.
+    std::string syntax;
+    syntax.reserve(text.size());
+    bool quoted = false;
+    for (size_t at = 0; at < text.size();) {
+        const char c = text[at];
+        if (quoted) {
+            if (static_cast<unsigned char>(c) >= 0x80) {
+                const size_t start = at;
+                if (!take_json_utf8(text, at)) return false;
+                syntax += text.substr(start, at - start);
+                continue;
+            }
+            syntax += text[at++];
+            if (c == '\\' && at < text.size()) syntax += text[at++];
+            else if (c == '"') quoted = false;
+        } else if (digit(c) || c == '-') {
+            if (c == '-') ++at;
+            if (at < text.size() && text[at] == '0') ++at;
+            else if (!digits(at)) return false;
+            if (at < text.size() && text[at] == '.') {
+                ++at;
+                if (!digits(at)) return false;
+            }
+            if (at < text.size() && (text[at] == 'e' || text[at] == 'E')) {
+                ++at;
+                if (at < text.size() && (text[at] == '+' || text[at] == '-')) ++at;
+                if (!digits(at)) return false;
+            }
+            if (at < text.size() && std::string_view(" \t\r\n,]}").find(text[at]) == std::string_view::npos) return false;
+            syntax += "null";
+        } else {
+            if (std::string_view("\" \t\r\n{}[],:truefalsn").find(c) == std::string_view::npos) return false;
+            quoted = c == '"';
+            syntax += text[at++];
+        }
+    }
+    try { (void)tqllm::parse_json(syntax); }
+    catch (const std::runtime_error &) { return false; }
+    catch (const std::invalid_argument &) { return false; }
+    return true;
+}
+
 inline void jstr(std::string & out, const std::string & value) {
     out.push_back('"');
     for (size_t i = 0; i < value.size();) {
@@ -67,6 +117,7 @@ inline void dump(std::string & out, const tqllm::Json & v) {
             break;
         }
         case tqllm::Json::String: jstr(out, v.str); break;
+        case tqllm::Json::Raw: out += v.str; break;
         case tqllm::Json::Array:
             out.push_back('[');
             for (size_t i = 0; i < v.arr.size(); ++i) {

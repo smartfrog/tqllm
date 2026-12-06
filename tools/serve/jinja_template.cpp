@@ -45,6 +45,7 @@ static jinja::value to_value(const tqllm::Json & j, bool mark_input) {
             for (const auto & [k, v] : j.obj) o->insert(k, to_value(v, mark_input));
             return o;
         }
+        case K::Raw: break;
     }
     throw std::runtime_error("unsupported JSON value");
 }

@@ -473,10 +473,14 @@ inline Json anthropic_usage(const Json * u) {
               {"output_tokens", N(u && field(*u, "completion_tokens") ? field(*u, "completion_tokens")->num : 0)}});
 }
 inline Json tool_input(const std::string & args) {
-    try {
-        Json j = tqllm::parse_json(args.empty() ? "{}" : args);
-        if (j.kind == Json::Object) return j;
-    } catch (...) {}
+    if (args.empty()) return O({});
+    const size_t start = args.find_first_not_of(" \t\r\n");
+    if (start != std::string::npos && args[start] == '{' && valid_json_text(args)) {
+        Json input;
+        input.kind = Json::Raw;
+        input.str = args;
+        return input;
+    }
     return O({{"_raw", S(args)}});
 }
 } // namespace adapt

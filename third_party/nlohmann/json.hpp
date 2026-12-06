@@ -12,7 +12,7 @@ namespace tqllm {
 
 // Just enough JSON for safetensors headers and index files: objects, arrays, strings, integers, literals.
 struct Json {
-    enum Kind { Null, Bool, Number, String, Array, Object } kind = Null;
+    enum Kind { Null, Bool, Number, String, Array, Object, Raw } kind = Null;  // Raw is writer-only, validated text.
     std::string str;
     double num = 0;
     std::vector<Json> arr;

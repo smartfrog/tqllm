@@ -150,6 +150,28 @@ static void test_messages() {
     CHECK(!has(sent, "thinking"));  // unsigned thinking blocks stall Anthropic clients
 }
 
+static void test_messages_tool_input() {
+    struct InputCase { const char * args; bool object; };
+    for (const InputCase &c : {InputCase{R"({"id":1e400,"mode":"read"})", true},
+                               InputCase{R"({"id":9007199254740993,"mode":"read"})", true},
+                               InputCase{R"({"id":01,"mode":"read"})", false},
+                               InputCase{R"({"mode":"read"},"extra":1)", false},
+                               InputCase{R"(["read"])", false}}) {
+        std::string chat = R"({"choices":[{"message":{"tool_calls":[{"id":"call_0","function":{"name":"lookup","arguments":)";
+        tqserve::jstr(chat, c.args);
+        chat += R"(}}]},"finish_reason":"tool_calls"}]})";
+        const auto answer = tqserve::chat_to_messages(chat, "tqllm");
+        std::string expected = "\"input\": ";
+        if (c.object) expected += c.args;
+        else {
+            expected += "{\"_raw\": ";
+            tqserve::jstr(expected, c.args);
+            expected += "}";
+        }
+        CHECK(has(answer, expected));
+    }
+}
+
 // Heartbeats are real events of the stream's API (Hermes on /v1/responses drops a stream with no event for 12 s; SSE
 // comments do not count), and none follow a finished Responses stream
 static void test_heartbeat_events() {
@@ -202,6 +224,7 @@ int main() {
     test_responses_stream(false);
     test_responses_stream(true);
     test_messages();
+    test_messages_tool_input();
     test_heartbeat_events();
     test_stream_heartbeat();
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
