@@ -176,6 +176,52 @@ void test_mqa_sparse_attn_512() {
     };
     run_case(13, 512, 11, 5, 23, 19, 13, true, true);   // D=512 (<16,4>), wrapped ring, compressed KV, -inf sink
     run_case(11, 96, 11, 4, 2, 8, 8, false, false);     // D=96 (<8,4> multi-elem/lane), pos0 < win, no ckv
+
+    // Split-K FlashDecoding (T=1, D=512 and D=96, S=16, n_total >= 128, including -inf sink and wrapped ring).
+    auto run_split = [&](int nh, int D, int win, int ring_cap, int pos0, int max_topk, int n_comp, bool has_ckv, int splits) {
+        const float scale = 1.0f / std::sqrt(float(D));
+        const int ckv_rows = std::max(1, max_topk + 17);
+        float *q = nullptr, *sinks = nullptr, *ring = nullptr, *ckv = nullptr, *out_ref = nullptr, *out_sp = nullptr, *scratch = nullptr;
+        int *tk_ids = nullptr, *tk_cnt = nullptr;
+        try {
+            check(cudaMallocManaged(&q, size_t(nh) * D * sizeof(float)));
+            check(cudaMallocManaged(&sinks, size_t(nh) * sizeof(float)));
+            check(cudaMallocManaged(&ring, size_t(ring_cap) * D * sizeof(float)));
+            check(cudaMallocManaged(&ckv, size_t(ckv_rows) * D * sizeof(float)));
+            check(cudaMallocManaged(&out_ref, size_t(nh) * D * sizeof(float)));
+            check(cudaMallocManaged(&out_sp, size_t(nh) * D * sizeof(float)));
+            check(cudaMallocManaged(&scratch, size_t(splits) * size_t(nh) * (size_t(D) + 2) * sizeof(float)));
+            check(cudaMallocManaged(&tk_ids, size_t(max_topk) * sizeof(int)));
+            check(cudaMallocManaged(&tk_cnt, sizeof(int)));
+            for (int i = 0; i < nh * D; ++i) q[i] = 0.08f * std::sin(0.11f * i + 0.5f);
+            for (int h = 0; h < nh; ++h) sinks[h] = (h == nh - 1) ? -INFINITY : (-0.3f + 0.05f * h);
+            for (int i = 0; i < ring_cap * D; ++i) ring[i] = 0.08f * std::cos(0.07f * i - 0.3f);
+            for (int i = 0; i < ckv_rows * D; ++i) ckv[i] = 0.08f * std::sin(0.13f * i + 1.1f);
+            tk_cnt[0] = n_comp;
+            for (int i = 0; i < max_topk; ++i) tk_ids[i] = (i * 5 + 3) % ckv_rows;
+
+            tqllm_cuda::ds41_sparse_attn(q, sinks, ring, has_ckv ? ckv : nullptr, tk_ids, tk_cnt, out_ref,
+                                         nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, 1, nullptr);
+            tqllm_cuda::ds41_sparse_attn(q, sinks, ring, has_ckv ? ckv : nullptr, tk_ids, tk_cnt, out_sp,
+                                         nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, 1, nullptr, scratch, splits);
+            check(cudaDeviceSynchronize());
+            double max_err = 0.0;
+            for (int i = 0; i < nh * D; ++i) {
+                if (!std::isfinite(out_sp[i])) throw std::runtime_error("Split-K MQA produced non-finite output");
+                max_err = std::max(max_err, std::abs(double(out_sp[i]) - double(out_ref[i])));
+            }
+            if (!(max_err < 1e-5)) throw std::runtime_error("Split-K MQA error: " + std::to_string(max_err));
+        } catch (...) {
+            cudaFree(q); cudaFree(sinks); cudaFree(ring); cudaFree(ckv);
+            cudaFree(out_ref); cudaFree(out_sp); cudaFree(scratch); cudaFree(tk_ids); cudaFree(tk_cnt);
+            throw;
+        }
+        check(cudaFree(q)); check(cudaFree(sinks)); check(cudaFree(ring)); check(cudaFree(ckv));
+        check(cudaFree(out_ref)); check(cudaFree(out_sp)); check(cudaFree(scratch));
+        check(cudaFree(tk_ids)); check(cudaFree(tk_cnt));
+    };
+    run_split(64, 512, 256, 300, 417, 192, 160, true, 16);  // D=512, nh=64, wrapped ring + compressed KV
+    run_split(13, 96, 160, 200, 220, 64, 0, false, 16);     // D=96, odd nh=13, SWA only
 }
 
 }  // namespace

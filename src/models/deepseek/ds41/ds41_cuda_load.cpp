@@ -58,6 +58,15 @@ void *Ds41Cuda::allocate(size_t bytes) {
     return ptr;
 }
 
+void *Ds41Cuda::allocate_host(size_t bytes) {
+    if (!bytes) return nullptr;
+    void *ptr = nullptr;
+    ds41_check(cudaMallocHost(&ptr, bytes), "allocating pinned host memory");
+    Ds41HostAllocation owned(ptr);
+    host_memory.push_back(std::move(owned));
+    return ptr;
+}
+
 const void *Ds41Cuda::upload(const void *src, size_t bytes) {
     void *ptr = allocate(bytes);
     ds41_check(cudaMemcpyAsync(ptr, src, bytes, cudaMemcpyHostToDevice, s()), "uploading weights");
@@ -82,6 +91,12 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     cudaStream_t new_stream = nullptr;
     ds41_check(cudaStreamCreateWithFlags(&new_stream, cudaStreamNonBlocking), "creating CUDA stream");
     stream.reset(new_stream);
+    cudaStream_t new_miss_stream = nullptr;
+    ds41_check(cudaStreamCreateWithFlags(&new_miss_stream, cudaStreamNonBlocking), "creating expert miss CUDA stream");
+    miss_stream.reset(new_miss_stream);
+    cudaEvent_t new_route_ev = nullptr;
+    ds41_check(cudaEventCreateWithFlags(&new_route_ev, cudaEventDisableTiming), "creating router CUDA event");
+    route_ev.reset(new_route_ev);
     cublasHandle_t new_blas = nullptr;
     if (cublasCreate(&new_blas) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("deepseek41: creating cuBLAS handle failed");
@@ -93,6 +108,12 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     setup_experts(g, expert_budget, keep_free);
     plan_layer_major(keep_free);
     synchronize();
+}
+
+Ds41Cuda::~Ds41Cuda() {
+    if (stream) cudaStreamSynchronize(stream.get());
+    if (miss_stream) cudaStreamSynchronize(miss_stream.get());
+    if (bank && miss_stream) bank->release_miss_stream(miss_stream.get());
 }
 
 void Ds41Cuda::load_weights(const GgufFile &g) {
@@ -249,6 +270,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     auto caps = plan.slots;
     for (int &cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
+    bank->set_miss_stream(miss_stream.get());
     std::fprintf(stderr, "deepseek41: layers %d..%d, expert banks up to %d/%d slots (%.2f GiB planned)\n",
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
 }
@@ -337,14 +359,17 @@ void Ds41Cuda::allocate_state() {
     x = alloc(size_t(chunk) * H); y = alloc(size_t(chunk) * H);
     qr = alloc(chunk * cfg.q_lora_rank); q = alloc(size_t(chunk) * heads * D); kv = alloc(chunk * D);
     attended = alloc(size_t(chunk) * heads * D); o_mid = alloc(chunk * cfg.o_groups * cfg.o_lora_rank);
+    attn_split_buf = alloc(size_t(kDs41AttnSplits) * size_t(heads) * (size_t(D) + 2));
     group_input = alloc(size_t(chunk) * heads * D / cfg.o_groups);
     group_output = alloc(chunk * cfg.o_lora_rank);
     const int engram_width = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
     if (engram_width) {
         engram_input = alloc(size_t(chunk) * engram_width);
         engram_output = alloc(size_t(chunk) * (hc + 1) * H);
+        pinned_engram = alloc_host<float>(std::max<size_t>(1, cfg.engram_layers.size()) * size_t(engram_width));
         history.reserve(cfg.engram_ngram_size - 1);
     }
+    if (lo == 0) pinned_embed = alloc_host<float>(size_t(hc) * H);
     host_rows.resize(size_t(chunk) * std::max(hc * H, engram_width));
     latent = alloc(chunk * D); comp_values = alloc(chunk * D); comp_gates = alloc(chunk * D);
     ik = alloc(chunk * index_d); iq = alloc(size_t(chunk) * index_h * index_d); iw = alloc(chunk * index_h);
@@ -354,12 +379,17 @@ void Ds41Cuda::allocate_state() {
     topk_ids = alloc<int>(chunk * cfg.indexer_top_k); topk_counts = alloc<int>(chunk);
     route_scores = alloc(chunk * cfg.n_experts); route_weights = alloc(assign);
     expert_ids = alloc<int>(assign); host_experts.resize(assign);
+    decode_asg_ids = alloc<int>(cfg.n_experts_used);
+    pinned_experts = alloc_host<int>(cfg.n_experts_used);
+    pinned_slots = alloc_host<int>(std::max<size_t>(1, local.size()) * size_t(cfg.n_experts_used));
+    pinned_asg = alloc_host<int>(std::max<size_t>(1, local.size()) * size_t(cfg.n_experts_used));
     shared = alloc(size_t(chunk) * H);
     const size_t f_scratch = std::max(size_t(chunk) * Fsh, size_t(assign) * F);
     gate_f = alloc(f_scratch); up_f = alloc(f_scratch); act_f = alloc(f_scratch); down_f = alloc(size_t(assign) * H);
     gate_b = alloc<__nv_bfloat16>(size_t(assign) * F);
     up_b = alloc<__nv_bfloat16>(size_t(assign) * F);
     down_b = alloc<__nv_bfloat16>(size_t(assign) * H);
+    decode_tmp_b = alloc<__nv_bfloat16>(size_t(cfg.n_experts_used) * H);
     expert_input = alloc<__half>(size_t(chunk) * H); expert_act = alloc<__half>(size_t(assign) * F);
     input_half_elems = size_t(chunk) * std::max({hc * H, engram_width, Fsh, cfg.o_groups * cfg.o_lora_rank,
                                                  cfg.q_lora_rank, heads * D / cfg.o_groups});

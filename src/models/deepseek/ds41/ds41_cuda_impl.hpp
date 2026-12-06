@@ -20,13 +20,18 @@ inline constexpr int kDs41AttnChunk = 256;
 inline constexpr int kDs41PrefillMax = 4096;
 inline constexpr int kDs41BatchAssign = 4096;
 inline constexpr int kDs41PrefixSlack = 1024;
+inline constexpr int kDs41AttnSplits = 16;
 
 void ds41_check(cudaError_t status, const char *what);
 
 struct Ds41DeviceFree {
     void operator()(void *p) const { cudaFree(p); }
 };
+struct Ds41HostFree {
+    void operator()(void *p) const { cudaFreeHost(p); }
+};
 using Ds41Allocation = std::unique_ptr<void, Ds41DeviceFree>;
+using Ds41HostAllocation = std::unique_ptr<void, Ds41HostFree>;
 
 struct Ds41Matrix {
     Mat mat;
@@ -129,6 +134,7 @@ struct Ds41PrefillWork {
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free);
+    ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
     bool prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) override;
@@ -174,11 +180,15 @@ struct Ds41Cuda final : Engine {
     size_t expert_bytes = 0;
 
     struct StreamFree { void operator()(cudaStream_t s) const { cudaStreamDestroy(s); } };
+    struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream;
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> miss_stream;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     cudaStream_t s() const { return stream.get(); }
     std::vector<Ds41Allocation> memory;
+    std::vector<Ds41HostAllocation> host_memory;
     std::unique_ptr<KvMemory> kv_memory;
     Ds41Kv swa;
     std::vector<Ds41Kv> compressed;
@@ -201,15 +211,20 @@ struct Ds41Cuda final : Engine {
     float *engram_input = nullptr, *engram_output = nullptr;
     float *latent, *comp_values, *comp_gates, *ik, *iq, *iw, *index_scores, *block_max;
     float *route_scores, *route_weights, *shared, *gate_f, *up_f, *act_f, *down_f, *scores = nullptr;
-    int *expert_ids, *topk_ids, *topk_counts, *next_token;
+    float *attn_split_buf = nullptr;
+    int *expert_ids, *decode_asg_ids = nullptr, *topk_ids, *topk_counts, *next_token;
+    int *pinned_experts = nullptr, *pinned_slots = nullptr, *pinned_asg = nullptr;
+    float *pinned_embed = nullptr, *pinned_engram = nullptr;
     uint8_t *candidates;
     __half *input_half, *dequant_half, *expert_input, *expert_act;
     size_t input_half_elems = 0;
     const void *dequant_owner = nullptr;
-    __nv_bfloat16 *gate_b, *up_b, *down_b;
+    __nv_bfloat16 *gate_b, *up_b, *down_b, *decode_tmp_b = nullptr;
 
     void *allocate(size_t bytes);
+    void *allocate_host(size_t bytes);
     template <class T = float> T *alloc(size_t count) { return static_cast<T *>(allocate(count * sizeof(T))); }
+    template <class T = float> T *alloc_host(size_t count) { return static_cast<T *>(allocate_host(count * sizeof(T))); }
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);

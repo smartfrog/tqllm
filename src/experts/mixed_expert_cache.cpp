@@ -636,7 +636,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         std::swap(s.staging_ready, s.staging_alt_ready);
         if (s.staging_ready) checked(cudaEventSynchronize(s.staging_ready));
     }
-    const bool split = s.miss_stream && ((s.registered && s.prepacked) || s.staged_misses);
+    const bool split = s.miss_stream && ((s.registered && s.prepacked) || s.staged_misses || all_loader);
     size_t need = 0;
     for (size_t k = 0; k < incoming.size(); ++k) {
         const bool direct_reg = !stream_payloads && s.prepacked && s.registered && split && !host_coherent() &&
@@ -671,7 +671,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             host_idle = true;
         }
     };
-    // Split mode: registered misses go to the miss stream once the compute stream has released this bank.
+    // Split mode: misses upload on the miss stream once the compute stream has released this bank.
     cudaStream_t up = split ? s.miss_stream : s.stream;
     if (split && !incoming.empty() && bank->used) checked(cudaStreamWaitEvent(up, bank->released, 0));
     if (split && !incoming.empty() && bank->ready) checked(cudaStreamWaitEvent(up, bank->ready, 0));  // a victim may be an in-flight prefetch

@@ -121,17 +121,174 @@ __global__ void k_sparse_attn_mqa(const float * __restrict__ q, const float * __
     }
 }
 
+// Split-K FlashDecoding for T == 1: splits the n_swa + n_comp KV rows across `splits` blocks per head group
+// so all SMs saturate memory bandwidth on single-token decode (128 blocks vs 8 blocks on RTX 3090).
+template <int ELEMS_PER_LANE, int TILE_K>
+__global__ void k_sparse_attn_mqa_split(const float * __restrict__ q, const float * __restrict__ sinks,
+                                        const float * __restrict__ swa_ring, const float * __restrict__ ckv_cache,
+                                        const int * __restrict__ topk_ids, const int * __restrict__ topk_counts,
+                                        float * __restrict__ part_acc, float * __restrict__ part_md,
+                                        int nh, int D, int win, int ring_cap, int pos0,
+                                        int max_topk, float scale, bool has_ckv, int splits) {
+    extern __shared__ float4 kv_s4[];
+    float * kv_s = reinterpret_cast<float *>(kv_s4);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = blockIdx.x * kMqaWarps + warp;
+    const int sp = blockIdx.y;
+    const int n_swa = min(pos0 + 1, win);
+    const int p_start = pos0 + 1 - n_swa;
+    const int n_comp = (has_ckv && ckv_cache) ? min(max(topk_counts[0], 0), max_topk) : 0;
+    const int n_total = n_swa + n_comp;
+    const int chunk_k = (n_total + splits - 1) / splits;
+    const int k0 = sp * chunk_k;
+    const int k1 = min(n_total, k0 + chunk_k);
+    const int n_elems = D >> 5;
+    const int d4 = D >> 2;
+
+    float q_reg[ELEMS_PER_LANE];
+    float acc[ELEMS_PER_LANE];
+    float m = -1e30f;
+    float den = 0.0f;
+
+    if (h < nh) {
+        const float * qh = q + size_t(h) * D;
+        #pragma unroll
+        for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+            if (ELEMS_PER_LANE == 16 || e < n_elems) {
+                q_reg[e] = qh[e * 32 + lane];
+                acc[e] = 0.0f;
+            }
+        }
+        if (sp == 0) {
+            const float sink = sinks[h];
+            m = fmaxf(sink, -1e30f);
+            den = expf(sink - m);
+        }
+    }
+
+    for (int base = k0; base < k1; base += TILE_K) {
+        const int count = min(TILE_K, k1 - base);
+        const int total_f4 = count * d4;
+        for (int idx = threadIdx.x; idx < total_f4; idx += kMqaBlock) {
+            const int r = idx / d4;
+            const int c4 = idx - r * d4;
+            const int k = base + r;
+            const float * src = (k < n_swa)
+                ? (swa_ring + size_t((p_start + k) % ring_cap) * D)
+                : (ckv_cache + size_t(topk_ids[k - n_swa]) * D);
+            kv_s4[r * d4 + c4] = reinterpret_cast<const float4 *>(src)[c4];
+        }
+        __syncthreads();
+        if (h < nh) {
+            for (int r = 0; r < count; ++r) {
+                const float * kv = kv_s + r * D;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                    if (ELEMS_PER_LANE == 16 || e < n_elems) dot += q_reg[e] * kv[e * 32 + lane];
+                }
+                dot = common::warp_sum(dot);
+                const float s = dot * scale;
+                if (s > m) {
+                    const float alpha = expf(m - s);
+                    den = den * alpha + 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                        if (ELEMS_PER_LANE == 16 || e < n_elems) acc[e] = acc[e] * alpha + kv[e * 32 + lane];
+                    }
+                    m = s;
+                } else {
+                    const float p = expf(s - m);
+                    den += p;
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                        if (ELEMS_PER_LANE == 16 || e < n_elems) acc[e] += p * kv[e * 32 + lane];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (h < nh) {
+        const size_t slot = size_t(sp) * nh + h;
+        if (lane == 0) {
+            part_md[slot * 2 + 0] = m;
+            part_md[slot * 2 + 1] = den;
+        }
+        float * pa = part_acc + slot * D;
+        #pragma unroll
+        for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+            if (ELEMS_PER_LANE == 16 || e < n_elems) pa[e * 32 + lane] = acc[e];
+        }
+    }
+}
+
+__global__ void k_sparse_attn_mqa_reduce(const float * __restrict__ part_acc, const float * __restrict__ part_md,
+                                         float * __restrict__ out, int nh, int D, int splits) {
+    __shared__ float s_w[32];
+    __shared__ float s_inv_den;
+    const int h = blockIdx.x;
+    if (h >= nh) return;
+    if (threadIdx.x == 0) {
+        float m_max = -1e30f;
+        for (int sp = 0; sp < splits; ++sp) {
+            const size_t slot = size_t(sp) * nh + h;
+            if (part_md[slot * 2 + 1] > 0.0f) m_max = fmaxf(m_max, part_md[slot * 2 + 0]);
+        }
+        float den = 0.0f;
+        for (int sp = 0; sp < splits; ++sp) {
+            const size_t slot = size_t(sp) * nh + h;
+            const float d = part_md[slot * 2 + 1];
+            const float w = (d > 0.0f) ? expf(part_md[slot * 2 + 0] - m_max) : 0.0f;
+            s_w[sp] = w;
+            den += d * w;
+        }
+        s_inv_den = den > 0.0f ? (1.0f / den) : 0.0f;
+    }
+    __syncthreads();
+    const float inv_den = s_inv_den;
+    float * oh = out + size_t(h) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float sum = 0.0f;
+        for (int sp = 0; sp < splits; ++sp) {
+            const float w = s_w[sp];
+            if (w != 0.0f) sum += part_acc[(size_t(sp) * nh + h) * D + d] * w;
+        }
+        oh[d] = sum * inv_den;
+    }
+}
+
 }  // namespace
 
 bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
                           const int * topk_ids, const int * topk_counts, float * out,
                           int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                          float scale, bool has_ckv, int T, cudaStream_t s) {
+                          float scale, bool has_ckv, int T, cudaStream_t s,
+                          float * split_scratch, int split_k) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
     if (nh < 4 || (D & 31) != 0 || !aligned16) return false;
-    const dim3 grid(unsigned((nh + kMqaWarps - 1) / kMqaWarps), unsigned(T));
     const size_t smem = size_t(kMqaTileK) * size_t(D) * sizeof(float);
+    const int max_rows = (pos0 + 1 < win ? pos0 + 1 : win) + (has_ckv && ckv_cache ? max_topk : 0);
+    if (T == 1 && split_scratch && split_k >= 2 && split_k <= 32 && max_rows >= 128 && (D == 512 || D <= 256)) {
+        const dim3 grid(unsigned((nh + kMqaWarps - 1) / kMqaWarps), unsigned(split_k));
+        float * part_acc = split_scratch;
+        float * part_md = split_scratch + size_t(split_k) * size_t(nh) * size_t(D);
+        if (D == 512) {
+            k_sparse_attn_mqa_split<16, kMqaTileK><<<grid, kMqaBlock, smem, s>>>(
+                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
+                nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, split_k);
+        } else {
+            k_sparse_attn_mqa_split<8, kMqaTileK><<<grid, kMqaBlock, smem, s>>>(
+                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
+                nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, split_k);
+        }
+        k_sparse_attn_mqa_reduce<<<unsigned(nh), 256, 0, s>>>(part_acc, part_md, out, nh, D, split_k);
+        return true;
+    }
+    const dim3 grid(unsigned((nh + kMqaWarps - 1) / kMqaWarps), unsigned(T));
     if (D == 512) {
         k_sparse_attn_mqa<16, kMqaTileK><<<grid, kMqaBlock, smem, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,

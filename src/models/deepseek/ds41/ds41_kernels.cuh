@@ -83,10 +83,12 @@ void ds41_indexer_select(const float * iq, const float * iw, const float * ik_ca
 
 // Sparse SWA + compressed attention for T tokens starting at pos0.
 // SWA window uses ring[(p) % ring_cap] for p in [max(0, pos - win + 1), pos].
+// Optional split_scratch ([split_k, nh, D + 2] floats) enables Split-K FlashDecoding when T == 1.
 void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
                       const int * topk_ids, const int * topk_counts, float * out,
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                      float scale, bool has_ckv, int T, cudaStream_t s);
+                      float scale, bool has_ckv, int T, cudaStream_t s,
+                      float * split_scratch = nullptr, int split_k = 0);
 
 // ---- ds41_attn_mqa.cu ----
 
@@ -94,6 +96,7 @@ void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ri
 bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
                           const int * topk_ids, const int * topk_counts, float * out,
                           int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                          float scale, bool has_ckv, int T, cudaStream_t s);
+                          float scale, bool has_ckv, int T, cudaStream_t s,
+                          float * split_scratch = nullptr, int split_k = 0);
 
 }  // namespace tqllm_cuda

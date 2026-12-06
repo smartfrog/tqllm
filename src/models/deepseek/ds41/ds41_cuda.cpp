@@ -47,7 +47,11 @@ void Ds41Cuda::validate(const uint32_t *ids, uint32_t pos, size_t n) const {
 uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) {
     validate(&id, pos, 1);
     first_logits_ready = false;
-    return forward(&id, int(pos), 1, sample, capture);
+    if (!prof.on) return forward(&id, int(pos), 1, sample, capture);
+    prof.begin_chunk(cache_stats());
+    const uint32_t next = forward(&id, int(pos), 1, sample, capture);
+    prof.end_chunk(tp ? tp->rank() : 0, -1, int(pos), 1, cache_stats());
+    return next;
 }
 
 bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
