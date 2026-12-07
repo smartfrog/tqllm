@@ -84,13 +84,15 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false) + (slots > 1 ? uint64_t(slots) * (uint64_t(reserve_mb) << 20) : 0);
     Ds41Config ds_cfg;
     LayerRange ds_range{};
-    size_t expert_bytes = 0;
+    size_t expert_bytes = 0, tier_allowance = 0;
     {
         std::vector<uint64_t> cost; uint64_t fixed = 0;
         std::function<bool(uint32_t)> clean_cut;
         if (ds) {
             ds_cfg = ds41_parse_config(*ds);
             ds41_validate_schema(*ds, ds_cfg);
+            // Every rank samples host headroom before the split handshake and before any rank pins its share.
+            tier_allowance = ds41_host_tier_allowance(comm->local_ranks());
             check_ds41_split(*comm, *ds, ds_cfg, c, o, margin);
             cost = ds41_split_costs(*ds, ds_cfg, c);
             fixed = std::max(uint64_t(2) << 30, margin) + ds->tensors.at("output.weight").bytes;
@@ -105,7 +107,8 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
         ds_range = ranges[o.tp_rank];
     }
     auto load = [&](uint32_t ctx) {
-        return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes, ds41_prompt_reuse(o))
+        return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes,
+                                     ds41_prompt_reuse(o), tier_allowance)
                   : make_qwen35_split_engine(m, t, ctx, slots, o, comm);
     };
     auto sync_ds41_window = [&](Engine &e) {

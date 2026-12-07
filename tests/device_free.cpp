@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 #include "device_free.hpp"
+#include "ds41_expert_tier.hpp"
 
 #include <cstdio>
 #include <string>
@@ -52,6 +53,22 @@ int main() {
     expect(tqllm::cgroup_available("max\n", stat), SIZE_MAX, "no limit");
     expect(tqllm::cgroup_available("8589934592\n", stat), 0, "over the limit: nothing left");
     expect(tqllm::cgroup_available("68719476736\n", ""), 68719476736ull, "no stat: the limit");
+
+    // DS41 splits the per-host budget before applying a layer range's packing and wave requirements.
+    constexpr size_t layer_bytes_sum = 256 * MiB;
+    const auto budget = [&](size_t ram, size_t available, int ranks, size_t cap = tqllm::kDs41HostTierCap) {
+        const auto allowance = tqllm::ds41_host_tier_allowance(ram, available, ranks, cap);
+        return tqllm::ds41_host_tier_bytes(allowance, layer_bytes_sum, 32, 256);
+    };
+    expect(budget(125 * GiB, 115 * GiB, 2), 24 * GiB, "DS41 host tier splits the cap between local ranks");
+    expect(budget(125 * GiB, 105 * GiB, 1), 42 * GiB + GiB / 2, "DS41 reserves half the host RAM");
+    expect(budget(64 * GiB, 56 * GiB, 2), 12 * GiB, "DS41 uses the cgroup-limited budget");
+    expect(budget(125 * GiB, 72 * GiB, 2), 0, "DS41 uses the loader if a full bank wave cannot fit");
+    expect(budget(125 * GiB, 115 * GiB, 2, 0), 0, "DS41 host tier can be disabled for A/B");
+    expect(budget(125 * GiB, 115 * GiB, 2, 20 * GiB), 10 * GiB, "DS41 override caps the whole local world");
+    expect(tqllm::ds41_host_tier_bytes(24 * GiB, layer_bytes_sum, 8, 24), 6 * GiB,
+           "DS41 host tier never allocates more than its local packed experts");
+
     // B2 on .188 (11-20): the host tier's elastic chunks in a 64 GB scope. Every chunk attached is pinned host memory,
     // i.e. cgroup shmem; with shmem counted as free the fit kept attaching until the scope OOM-killed tqserve. Scaled: a
     // 10,000-byte limit, the base tier 6,000 bytes of shmem, 500 anon, four 1,000-byte chunks, 2,500 kept for decode.

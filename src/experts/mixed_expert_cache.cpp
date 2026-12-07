@@ -189,6 +189,7 @@ struct MixedExpertCache::State {
     // experts read from the GGUF on demand: the host RAM tier is the prepacked source (host_expert_tier.hpp). Its blocks
     // are reused once the miss stream has passed the epoch that last read them (tier_ev), or after a device sync (fence).
     HostExpertTier * tier = nullptr; cudaEvent_t tier_ev = nullptr; uint64_t tier_ev_mark = 0; bool tier_ev_pending = false;
+    bool tier_prefetch = true;
     std::function<void()> tier_fence = [] { checked(cudaDeviceSynchronize()); };
     // every cache call opens an epoch; one event at a time tracks how far the copy stream got
     void tier_epoch() {
@@ -323,6 +324,42 @@ struct MixedExpertCache::State {
             miss_pending = false;
         }
     }
+    bool tier_copies_back() const { return tier && (!tier_prefetch || !host_coherent()); }
+    void demote_bank(int layer, const Bank & bank) {
+        if (!tier_copies_back()) return;
+        // The bank is about to be freed. Drain compute and prior copies before reading it, and finish the
+        // demotions before its device storage is released.
+        checked(cudaDeviceSynchronize());
+        tier->complete(tier->mark() + 1);
+        std::vector<int> demoted;
+        demoted.reserve(bank.cap);
+        try {
+            for (int j = 0; j < bank.cap; ++j) {
+                const int id = bank.ids[j];
+                if (id < 0) continue;
+                char * home = tier->demote(layer, id, tier_fence);
+                if (!home) continue;
+                demoted.push_back(id);
+                for (int p = 0; p < 3; ++p) {
+                    const auto & mat = bank.matrices[p];
+                    const size_t data = bank.stride[p], aux = bank.aux_stride[p];
+                    checked(cudaMemcpyAsync(home, static_cast<const char *>(mat.p) + size_t(j) * data, data, cudaMemcpyDeviceToHost, stream));
+                    home += data;
+                    if (aux) {
+                        checked(cudaMemcpyAsync(home, static_cast<const char *>(mat.aux) + size_t(j) * aux, aux, cudaMemcpyDeviceToHost, stream));
+                        home += aux;
+                    }
+                }
+            }
+            checked(cudaStreamSynchronize(stream));
+        } catch (...) {
+            cudaStreamSynchronize(stream);
+            for (int id : demoted) tier->discard(layer, id);
+            tier->unpin_all();
+            throw;
+        }
+        tier->unpin_all();
+    }
     void free(std::vector<Allocation> & memory) {
         cudaDeviceSynchronize();  // a miss or prefetch copy may still write the bank, not only the compute stream
         for (const auto & a : memory) { cudaFree(a.p); live -= a.bytes; }
@@ -337,6 +374,7 @@ struct MixedExpertCache::State {
             for (auto it = banks.begin(); it != banks.end(); ++it)
                 if (it->first != protect && (victim == banks.end() || it->second->touched > victim->second->touched)) victim = it;
             if (victim == banks.end()) throw std::invalid_argument("mixed cache: bank plus loader staging exceeds budget");
+            if (tier && !tier_prefetch) demote_bank(victim->first, *victim->second);
             for (int id : victim->second->ids) if (id >= 0) ++counters.evictions;
             ++counters.bank_drops; ++counters.drops_budget; banks.erase(victim);
         }
@@ -358,6 +396,7 @@ struct MixedExpertCache::State {
                 std::fprintf(stderr, "CACHE oom: %.1f MB for layer %d failed with %.0f MB free, dropping layer %d's bank\n",
                              bytes / 1048576.0, protect, fr / 1048576.0, victim->first);
             }
+            if (tier && !tier_prefetch) demote_bank(victim->first, *victim->second);
             ++counters.bank_drops; ++counters.drops_oom; banks.erase(victim);
             e = cudaMalloc(&p, bytes + (size_t(64) << 10));
         }
@@ -575,13 +614,17 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     std::vector<int> missing;
     for(int id:needed)if(s.where[id]<0)missing.push_back(id);
     struct UnpinTier { HostExpertTier * t; ~UnpinTier() { if (t) t->unpin_all(); } } unpin_tier{s.tier};
-    if (s.tier) {  // every miss in the host tier (the ones it lacks read from the drive now), pinned until this call is done
-        s.tier_epoch();
-        if (!missing.empty()) s.tier->ensure(layer, missing, s.tier_fence);
-    }
-    const bool stream_payloads = s.async_batch_source && bank && !missing.empty();
+    const bool stream_payloads = !s.tier && s.async_batch_source && bank && !missing.empty();
     std::vector<std::shared_future<std::array<ExpertPayload,3>>> pending;
-    if (stream_payloads) {
+    if (s.tier) {
+        for (int id : missing) incoming.emplace_back(id, std::array<ExpertPayload, 3>{});
+        // A bank needs one raw descriptor to discover its row layout. Existing banks need only tier addresses.
+        if (!bank) {
+            auto & sample = incoming.front().second;
+            sample = s.source(layer, missing.front());
+            for (int p = 0; p < 3; ++p) s.validate(sample[p], p);
+        }
+    } else if (stream_payloads) {
         if (!s.staged_misses || s.prepacked) throw std::invalid_argument("mixed cache: async source requires row-layout staged misses");
         pending = s.async_batch_source(layer, missing);
         if (pending.size() != missing.size()) throw std::invalid_argument("mixed cache: async source count mismatch");
@@ -608,7 +651,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     }
     if (!bank) {
         const auto & first = incoming.front().payload;
-        for (const auto & item : incoming) {
+        if (!s.tier) for (const auto & item : incoming) {
             const auto & payload = item.payload;
             if (!payload[0].bytes.data) continue;
             for (int p = 0; p < 3; ++p) {
@@ -622,11 +665,20 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         }
         s.active = -1;
         auto created = s.create(layer, first, capacity); bank = created.get(); s.banks.emplace(layer, std::move(created)); ++s.counters.bank_builds;
-        if (s.prepacked && s.registered) s.grow_pf(kPfBatch * State::expert_bytes(*bank));
+        if (s.prepacked && s.registered && (!s.tier || s.tier_prefetch)) s.grow_pf(kPfBatch * State::expert_bytes(*bank));
+    }
+    if (s.tier) {
+        s.tier_epoch();
+        if (!missing.empty()) {
+            if (s.tier->block_bytes(layer) != State::expert_bytes(*bank))
+                throw std::invalid_argument("mixed cache: host tier differs from bank row layout");
+            s.tier->ensure(layer, missing, s.tier_fence);
+            for (auto & item : incoming) item.prepacked = s.prepacked(layer, item.id);
+        }
     }
     for (const auto & item : incoming) s.validate_prepacked(*bank, item.prepacked);
     s.active = -1;
-    bool all_loader = !stream_payloads && !s.staged_misses && !incoming.empty();
+    bool all_loader = !s.tier && !stream_payloads && !s.staged_misses && !incoming.empty();
     if (all_loader && s.prepacked) for (const auto & item : incoming) if (item.prepacked) { all_loader = false; break; }
     if ((s.staged_misses || all_loader) && !incoming.empty()) {
         if (s.staged_misses && !stream_payloads) for (const auto & item : incoming) for (int p=0;p<3;++p)
@@ -638,10 +690,10 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     }
     const bool split = split_bank_layout_misses() || (this->split() && all_loader);
     size_t need = 0;
-    for (size_t k = 0; k < incoming.size(); ++k) {
+    if (!s.tier) for (const auto & item : incoming) {
         const bool direct_reg = !stream_payloads && s.prepacked && s.registered && split && !host_coherent() &&
-                                incoming[k].prepacked != nullptr;
-        if (!direct_reg) for (int p = 0; p < 3; ++p) need += bank->stride[p] + bank->aux_stride[p];
+                                item.prepacked != nullptr;
+        if (!direct_reg) need += State::expert_bytes(*bank);
     }
     if (need > s.staging_bytes) {
         checked(cudaStreamSynchronize(s.stream)); if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
@@ -680,6 +732,9 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     size_t read_at = 0;
     std::vector<void *> batch_dst; std::vector<const void *> batch_src; std::vector<size_t> batch_bytes;
     std::vector<void *> back_dst; std::vector<const void *> back_src; std::vector<size_t> back_bytes;  // evicted experts back to the host tier
+    std::vector<int> demoted;
+    if (s.tier) demoted.reserve(incoming.size());
+    const bool tier_copy_back = s.tier_copies_back();
     // (id, target) of every miss queued into the batch below: bank->ids / s.where are committed immediately, as for every
     // other miss path (victim selection within this call relies on bank->ids[target] reading as occupied right away, and
     // MixedExpertCache::resident() scans bank->ids directly - deferring the commit until the copy succeeds let two misses
@@ -709,7 +764,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     std::vector<Repacked> repacked;
     size_t per_expert = 0;
     std::array<size_t, 3> proj_off{};
-    if (!incoming.empty()) for (int p = 0; p < 3; ++p) { proj_off[size_t(p)] = per_expert; per_expert += bank->stride[p] + bank->aux_stride[p]; }
+    if (all_loader) for (int p = 0; p < 3; ++p) { proj_off[size_t(p)] = per_expert; per_expert += bank->stride[p] + bank->aux_stride[p]; }
     if (all_loader) {
         host_idle = true;  // staging_ready for this swapped staging buffer was synchronized above
         repacked.resize(incoming.size());
@@ -795,8 +850,9 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         // a parked expert is in VRAM already: a hit with a device-to-device move, not a fetch
         const int pick_space = s.park && split && s.registered && !host_coherent() && State::expert_bytes(*bank) <= s.space_bytes
                              ? s.park->pickup({layer, id}) : -1;
-        if (s.tier && split && bank->ids[target] >= 0 && !host_coherent())
+        if (tier_copy_back && split && bank->ids[target] >= 0)
             if (char * home = s.tier->demote(layer, bank->ids[target], s.tier_fence)) {
+                demoted.push_back(bank->ids[target]);
                 size_t off = 0;
                 for (int p = 0; p < 3; ++p) {
                     const auto & d = bank->matrices[p];
@@ -815,7 +871,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         const char * packed_src = item.prepacked;  // resolved and validated once before sizing and upload
         // a host tier lends its blocks to the copy path only (the loader would upload an untiled layout into tiled banks)
         if (s.tier && !packed_src && pick_space < 0) throw std::runtime_error("mixed cache: no host tier block for a miss (tier too small)");
-        if ((packed_src || pick_space >= 0) && s.registered && split && !host_coherent()) {
+        if ((packed_src || pick_space >= 0) && s.registered && split && (tier_copy_back || !host_coherent())) {
             // F25: on a PCIe GPU split-mode misses go by the copy engine straight into the slot on the miss stream: zero-copy kernels
             // beside the compute stream faulted / hung the 3090's front end in long decodes, and in compute-stream order they cost ~10 %
             // decode. GB10 (C2C, coherent host memory) never faulted and reads host memory faster by kernel: it keeps zero-copy.
@@ -980,9 +1036,10 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     } catch (...) {
         for (auto [id, target] : batch_commit) { if (bank->ids[target] == id) bank->ids[target] = -1; if (s.where[id] == target) s.where[id] = -1; }
         // A later read or submission may fail after earlier records started DMA. Drain every submitted stream.
-        try { flush_batch(); } catch (...) {}
+        if (!s.tier) try { flush_batch(); } catch (...) {}
         if (dma_issued || used_staging_up || !direct.empty() || !picked.empty()) cudaStreamSynchronize(up);
         if (used_staging_stream || !scatter.empty() || (!split && !direct.empty())) cudaStreamSynchronize(s.stream);
+        for (int id : demoted) s.tier->discard(layer, id);
         throw;
     }
     if (s.park) {  // this layer runs now: its queued guesses are useless, its parked ones become dead letters
@@ -1011,6 +1068,7 @@ std::vector<int> MixedExpertCache::prepare_for_compute(int layer, const std::vec
 
 bool MixedExpertCache::prefetch_released(int layer, const std::vector<int> & ids, cudaStream_t copy) {
     auto & s = *state_;
+    if (s.tier && !s.tier_prefetch) return false;
     if (!s.prepacked || !s.registered || layer < 0 || layer >= s.layers || layer == s.active) return false;
     auto it = s.banks.find(layer);
     if (it == s.banks.end() || !it->second->used) return false;
@@ -1019,6 +1077,7 @@ bool MixedExpertCache::prefetch_released(int layer, const std::vector<int> & ids
 void MixedExpertCache::prefetch(int layer, const std::vector<int> & ids, cudaStream_t copy) { prefetch_impl(layer, ids, copy, false); }
 void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cudaStream_t copy, bool after_release) {
     auto & s = *state_;
+    if (s.tier && !s.tier_prefetch) return;
     if (!s.prepacked || !s.registered || layer < 0 || layer >= s.layers) return;
     auto it = s.banks.find(layer); if (it == s.banks.end()) return;  // bank shape comes from a real prepare first
     auto * bank = it->second.get();
@@ -1314,10 +1373,12 @@ void MixedExpertCache::wait_misses() { state_->wait_misses_impl(); }
 uint64_t MixedExpertCache::prefetched() const { return state_->prefetch_count; }
 uint64_t MixedExpertCache::prefetch_used() const { return state_->prefetch_used; }
 void MixedExpertCache::set_prepacked(Prepacked p, bool registered) { state_->prepacked = std::move(p); state_->registered = registered; }
-void MixedExpertCache::set_host_tier(HostExpertTier * tier) {
-    auto & s = *state_; s.tier = tier;
+void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch) {
+    auto & s = *state_;
     if (tier) { s.prepacked = [tier](int layer, int id) -> const char * { return tier->find(layer, id); }; s.registered = true; }
     else { s.prepacked = nullptr; s.registered = false; }
+    s.tier = tier;
+    s.tier_prefetch = prefetch;
 }
 HostExpertTier * MixedExpertCache::host_tier() const { return state_->tier; }
 void MixedExpertCache::tier_before(cudaStream_t other) {
@@ -1572,25 +1633,10 @@ size_t MixedExpertCache::bank_bytes(int layer) const {
 }
 void MixedExpertCache::release_bank(int layer) {
     auto & s = *state_; const auto it = s.banks.find(layer); if (it == s.banks.end()) return;
-    s.wait_misses_impl(); checked(cudaDeviceSynchronize()); s.drip_quiesce();  // no kernel or copy may still use the bank
-    if (s.tier && !host_coherent()) {  // its experts back to the host tier (a prompt borrowed the bank: decode needs them again)
-        auto & b = *it->second; std::vector<void *> dst; std::vector<const void *> src; std::vector<size_t> bytes;
-        for (int j = 0; j < b.cap; ++j) {
-            if (b.ids[size_t(j)] < 0) continue;
-            char * home = s.tier->demote(layer, b.ids[size_t(j)], s.tier_fence); if (!home) continue;
-            size_t off = 0;
-            for (int p = 0; p < 3; ++p) {
-                const auto & d = b.matrices[p];
-                dst.push_back(home + off); src.push_back(static_cast<const char *>(d.p) + size_t(j) * b.stride[p]); bytes.push_back(b.stride[p]); off += b.stride[p];
-                if (b.aux_stride[p]) { dst.push_back(home + off); src.push_back(static_cast<const char *>(d.aux) + size_t(j) * b.aux_stride[p]); bytes.push_back(b.aux_stride[p]); off += b.aux_stride[p]; }
-            }
-        }
-        // one copy each (a batched copy refuses the legacy default stream, which a cache built without a stream uses)
-        try { for (size_t q = 0; q < dst.size(); ++q) checked(cudaMemcpyAsync(dst[q], src[q], bytes[q], cudaMemcpyDeviceToHost, s.stream));
-              checked(cudaStreamSynchronize(s.stream)); }
-        catch (...) { s.tier->unpin_all(); throw; }
-        s.tier->unpin_all();
-    }
+    s.wait_misses_impl();
+    s.drip_quiesce();
+    if (s.tier_copies_back()) s.demote_bank(layer, *it->second);
+    else checked(cudaDeviceSynchronize());  // no kernel or copy may still use the bank
     for (int id : it->second->ids) if (id >= 0) ++s.counters.evictions;
     s.refill_queue.erase(layer);
     if (s.active == layer) s.active = -1;

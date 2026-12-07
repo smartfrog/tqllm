@@ -35,6 +35,12 @@ flags:
     kind: user
     default: "-"
     doc: "GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging"
+  - name: TQLLM_DS41_HOST_TIER_MIB
+    kind: user
+    default: "49152"
+    owner: "deepseek41"
+    expiry: "2027-03-01"
+    doc: "DeepSeek-V4.1: pinned expert tier cap in MiB per host, shared by local ranks and reduced to leave host RAM headroom. Set 0 to use the GGUF loader alone."
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

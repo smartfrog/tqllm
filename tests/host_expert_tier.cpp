@@ -143,6 +143,11 @@ static void demote_once() {
     require(tier.demote(0, 1, no_fence) == nullptr, "T6: a held expert is not demoted twice");
     char * d = tier.demote(0, 2, no_fence);
     require(d && tier.peek(0, 2) >= 0 && tier.stats().demotes == 1, "T6: an evicted expert gets a block");
+    tier.discard(0, 2);  // the copy failed: the next demand must use the loader
+    tier.unpin_all();
+    require(tier.find(0, 2) == nullptr && tier.peek(0, 1) >= 0, "T6: a failed demotion is not a tier hit");
+    tier.ensure(0, {2}, no_fence);
+    require(tier.find(0, 2) != nullptr && tier.stats().loads == 2, "T6: a discarded demotion is reloaded");
 }
 
 static void elastic_chunks() {

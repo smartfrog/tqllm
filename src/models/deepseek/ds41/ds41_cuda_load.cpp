@@ -2,16 +2,22 @@
 
 #include "dequant.hpp"
 #include "device_caps.hpp"
+#include "device_free.hpp"
+#include "ds41_expert_tier.hpp"
 #include "expert_bank_plan.hpp"
+#include "host_expert_tier.hpp"
 #include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
 #include "tp_comm.hpp"
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <numeric>
+#include <string_view>
 
 namespace tqllm {
 namespace {
@@ -29,14 +35,33 @@ size_t elements(const GgufTensor &t) {
 }
 
 size_t bank_slot_bytes(const GgufTensor &t) {
-    const size_t raw = t.bytes / t.ne[2];
-    // IQ1_S and IQ2_XXS expand by two bytes per block for aligned scales.
-    if (t.type == GGML_IQ1_S || t.type == GGML_IQ2_XXS)
-        return raw + 2 * (t.ne[0] / 256) * t.ne[1];
-    return 0;
+    if (t.type != GGML_IQ1_S && t.type != GGML_IQ2_XXS) return 0;
+    const auto *format = expert_weight_format(t.type);
+    if (!format) return 0;
+    const int cols = int(t.ne[0]);
+    return (format->row_bytes(cols) + format->aux_row_bytes(cols)) * t.ne[1];
+}
+
+size_t host_tier_cap() {
+    const char *value = std::getenv("TQLLM_DS41_HOST_TIER_MIB");
+    if (!value) return kDs41HostTierCap;
+    const std::string_view text(value);
+    size_t mib = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
+    if (error != std::errc{} || end != text.data() + text.size() || mib > (SIZE_MAX >> 20))
+        throw std::invalid_argument("TQLLM_DS41_HOST_TIER_MIB must be a nonnegative MiB count");
+    return mib << 20;
 }
 
 }  // namespace
+
+size_t ds41_host_tier_allowance(int local_ranks) {
+    const size_t cap = host_tier_cap();
+    if (!cap) return 0;
+    std::ifstream meminfo("/proc/meminfo");
+    const std::string text(std::istreambuf_iterator<char>(meminfo), {});
+    return ds41_host_tier_allowance(host_ram_bytes(), host_available_bytes(text), local_ranks, cap);
+}
 
 void ds41_check(cudaError_t status, const char *what) {
     if (status != cudaSuccess)
@@ -76,7 +101,8 @@ const void *Ds41Cuda::upload(const void *src, size_t bytes) {
 }
 
 Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRange range,
-                   std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse)
+                   std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse,
+                   std::optional<size_t> tier_allowance)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse), chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
       // The window for the first query must survive bulk writes for the rest of the chunk, plus slack for prefix reuse.
@@ -105,7 +131,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
         throw std::runtime_error("deepseek41: binding cuBLAS stream failed");
     load_weights(g);
     allocate_state();
-    setup_experts(g, expert_budget, keep_free);
+    setup_experts(g, expert_budget, keep_free, tier_allowance);
     plan_layer_major(keep_free);
     synchronize();
 }
@@ -206,7 +232,7 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
     }
 }
 
-void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free) {
+void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free, std::optional<size_t> tier_allowance) {
     std::vector<size_t> slot_bytes(local.size());
     std::map<std::string, const MappedGguf *> shard;
     std::vector<std::array<const MappedGguf *, 3>> layer_shards(local.size());
@@ -223,7 +249,8 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                                                  GGML_F32, int(values.size() / t.ne[0]), int(t.ne[0])};
                 continue;
             }
-            if (fp32 || !bank_slot_bytes(t) || !weight_format(t.type))
+            const size_t bytes = bank_slot_bytes(t);
+            if (fp32 || !bytes)
                 throw std::runtime_error("deepseek41: unsupported routed weight layout for " + prefix + kGlmExpertProjection[p]);
             const auto &path = t.file.empty() ? g.path : t.file;
             auto &mapping = shard[path];
@@ -232,7 +259,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                 mapping = maps.back().get();
             }
             layer_shards[l - lo][p] = mapping;
-            slot_bytes[l - lo] += bank_slot_bytes(t);
+            slot_bytes[l - lo] += bytes;
         }
     }
     const size_t slot_total = std::accumulate(slot_bytes.begin(), slot_bytes.end(), size_t(0));
@@ -257,21 +284,66 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                                          cfg.n_experts_used, cfg.n_experts);
     expert_bytes = plan.bytes + padding;
     const int max_slots = *std::max_element(plan.slots.begin(), plan.slots.end());
-    bank = std::make_unique<MixedExpertCache>(int(local.size()), cfg.n_experts, cfg.hidden, cfg.ff_exp, max_slots, budget,
-        [this, layer_shards = std::move(layer_shards)](int l, int expert) {
-            const std::string prefix = "blk." + std::to_string(l + lo) + ".";
-            return stacked_expert_payload(prefix, [&](const std::string &name) -> const MappedGguf & {
-                for (int p = 0; p < 3; ++p)
-                    if (name == prefix + kGlmExpertProjection[p]) return *layer_shards[l][p];
-                throw std::logic_error("deepseek41: unknown expert projection " + name);
-            }, expert);
-        }, s());
+    const MixedExpertCache::Source source = [this, layer_shards = std::move(layer_shards)](int l, int expert) {
+        const std::string prefix = "blk." + std::to_string(l + lo) + ".";
+        return stacked_expert_payload(prefix, [&](const std::string &name) -> const MappedGguf & {
+            for (int p = 0; p < 3; ++p)
+                if (name == prefix + kGlmExpertProjection[p]) return *layer_shards[l][p];
+            throw std::logic_error("deepseek41: unknown expert projection " + name);
+        }, expert);
+    };
+    bank = std::make_unique<MixedExpertCache>(int(local.size()), cfg.n_experts, cfg.hidden, cfg.ff_exp, max_slots, budget, source, s());
     auto caps = plan.slots;
     for (int &cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
     bank->set_miss_stream(miss_stream.get());
+    if (plan.bytes < slot_total * size_t(cfg.n_experts))
+        setup_expert_tier(slot_bytes, slot_total, source,
+                          tier_allowance ? *tier_allowance : ds41_host_tier_allowance(tp ? tp->local_ranks() : 1));
     std::fprintf(stderr, "deepseek41: layers %d..%d, expert banks up to %d/%d slots (%.2f GiB planned)\n",
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
+}
+
+void Ds41Cuda::setup_expert_tier(const std::vector<size_t> &slot_bytes, size_t slot_total,
+                                const MixedExpertCache::Source &source, size_t allowance) {
+    const size_t bytes = ds41_host_tier_bytes(allowance, slot_total, bank->slots(), cfg.n_experts);
+    if (!bytes) return;
+    int device = 0, integrated = 0;
+    ds41_check(cudaGetDevice(&device), "finding CUDA device for the host expert tier");
+    ds41_check(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device), "checking for shared device memory");
+    if (integrated) return;  // pinned RAM would compete with VRAM on a shared-memory device
+    void *pinned = nullptr;
+    if (cudaMallocHost(&pinned, bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    Ds41HostAllocation owned(pinned);
+    try {
+        auto tier = std::make_unique<HostExpertTier>(int(local.size()), cfg.n_experts, slot_bytes,
+            static_cast<char *>(pinned), bytes, [this, source](int layer, int expert, char *dst) {
+                const auto payload = source(layer, expert);
+                for (int p = 0; p < 3; ++p) {
+                    const int rows = p == 2 ? cfg.hidden : cfg.ff_exp, cols = p == 2 ? cfg.ff_exp : cfg.hidden;
+                    const auto *format = expert_weight_format(payload[p].type);
+                    const size_t data = format->row_bytes(cols) * rows;
+                    const size_t aux = format->aux_row_bytes(cols) * rows;
+                    Mat mat;
+                    if (!format->load_into(payload[p].bytes.data, payload[p].bytes.size, rows, cols,
+                                           dst, data, dst + data, aux, mat))
+                        throw std::logic_error("deepseek41: expert loader refused the host tier layout");
+                    dst += data + aux;
+                }
+            }, 4);
+        for (size_t layer = 0; layer < slot_bytes.size(); ++layer)
+            if (slot_bytes[layer] && tier->room(int(layer)) < bank->slots(int(layer))) return;
+        bank->set_host_tier(tier.get(), /*prefetch=*/false);
+        expert_tier = std::move(tier);
+        expert_tier_memory = std::move(owned);
+    } catch (const std::bad_alloc &) {
+        return;  // optional tier metadata allocation; the existing loader still serves misses
+    }
+    std::fprintf(stderr, "deepseek41: layers %d..%d, host expert tier %.2f GiB (%d blocks, %d size classes)\n",
+                 lo, hi - 1, double(bytes) / (size_t(1) << 30), expert_tier->blocks(), expert_tier->classes());
 }
 
 void Ds41Cuda::plan_layer_major(size_t keep_free) {
@@ -434,7 +506,8 @@ std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg,
 
 std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context, LayerRange range,
                                         std::shared_ptr<TpComm> comm, size_t budget, bool quant,
-                                        size_t keep_free, size_t *planned_experts, bool prompt_reuse) {
+                                        size_t keep_free, size_t *planned_experts, bool prompt_reuse,
+                                        std::optional<size_t> tier_allowance) {
     require_mma("DeepSeek-V4.1 (CUDA engine)");
     ds41_validate_schema(g, cfg);
     const double limit = g.num("deepseek41.context_length", 1048576);
@@ -445,7 +518,8 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
         throw std::invalid_argument("deepseek41: geometry is outside the CUDA kernel limits");
     if (quant && (cfg.head_dim % 32 || cfg.indexer_head_dim % 32 || (cfg.n_heads / cfg.o_groups * cfg.head_dim) % 32))
         throw std::invalid_argument("deepseek41: CUDA activation quantization requires 32-element alignment");
-    auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant, keep_free, prompt_reuse);
+    auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant,
+                                             keep_free, prompt_reuse, tier_allowance);
     if (planned_experts) *planned_experts = engine->expert_bytes;
     return engine;
 }

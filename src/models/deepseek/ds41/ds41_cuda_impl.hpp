@@ -133,7 +133,8 @@ struct Ds41PrefillWork {
 
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
-             size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse);
+             size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
+             std::optional<size_t> host_tier_allowance);
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
@@ -195,9 +196,11 @@ struct Ds41Cuda final : Engine {
     std::vector<Ds41Kv> compressed;
     std::vector<float *> pending_values, pending_gates;
     std::vector<Ds41Layer> local;
+    std::vector<std::unique_ptr<MappedGguf>> maps;
+    Ds41HostAllocation expert_tier_memory;
+    std::unique_ptr<HostExpertTier> expert_tier;
     std::unique_ptr<MixedExpertCache> bank;
     std::unique_ptr<Ds41PrefillWork> pf_work;
-    std::vector<std::unique_ptr<MappedGguf>> maps;
     Ds41RowReader embedding, engram;
     std::vector<int32_t> history;
     std::vector<float> host_rows;
@@ -228,7 +231,9 @@ struct Ds41Cuda final : Engine {
     template <class T = float> T *alloc_host(size_t count) { return static_cast<T *>(allocate_host(count * sizeof(T))); }
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
-    void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
+    void setup_experts(const GgufFile &g, size_t budget, size_t keep_free, std::optional<size_t> host_tier_allowance);
+    void setup_expert_tier(const std::vector<size_t> &slot_bytes, size_t slot_total,
+                           const MixedExpertCache::Source &source, size_t allowance);
     void plan_layer_major(size_t keep_free);
     Ds41PrefillWork &ensure_prefill_work();
     bool use_layer_major(size_t n) const { return n > size_t(chunk) && pf_window >= 2 * chunk; }

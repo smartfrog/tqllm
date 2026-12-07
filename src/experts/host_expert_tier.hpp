@@ -259,6 +259,12 @@ public:
         if (b < 0) return nullptr;
         { std::lock_guard<std::mutex> hold(stat_lock_); ++stats_.demotes; } return block(c, b);
     }
+    // Discard a failed demotion after draining any copies that may have touched its block.
+    void discard(int layer, int expert) {
+        auto & c = cls(layer);
+        const int b = c.index.peek(layer, expert);
+        if (b >= 0) c.index.drop(b);
+    }
     void release(int layer, int expert) { cls(layer).index.release(layer, expert); }
     void unpin_all() { for (auto & c : classes_) c->index.unpin_all(); }
     uint64_t mark() { uint64_t m = 0; for (auto & c : classes_) m = c->index.mark(); return m; }
