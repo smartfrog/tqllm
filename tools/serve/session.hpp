@@ -1732,7 +1732,9 @@ public:
     bool update_reference(const std::vector<uint32_t> & gen) {
         for (size_t k = std::min(seen_ + 1, gen.size()); k <= gen.size() && k > seen_; ++k) {
             DecodeResult r;
-            finish(tok_, plain_, std::vector<uint32_t>(gen.begin(), gen.begin() + std::ptrdiff_t(k)), r);
+            const std::vector<uint32_t> prefix(gen.begin(), gen.begin() + std::ptrdiff_t(k));
+            if (!thinking_ && open_id_ >= 0) thinking_ = opens_thinking(tok_, prefix);
+            finish(tok_, plain_, prefix, r);
             if (!emit(r.reasoning, sr_, true, false)) return false;
             if (req_.tools) { if (!emit_tool_text(r.text, sc_)) return false; }
             else if (!emit(r.text, sc_, false, false)) return false;
@@ -1806,7 +1808,7 @@ private:
         const size_t end = tool_delta_limit(t, scan);
         return end <= sent.size() ? true : emit(t.substr(0, end), sent, false, false);
     }
-    // tools mode holds trailing whitespace: finish() trims the prose before a tool call
+    // finish() trims thinking answers and prose before tool calls
     static size_t rstrip(std::string_view t, size_t end) { while (end > 0 && ws(t[end - 1])) --end; return end; }
     static bool ws(char c) {return c == ' ' || c == '\t' || c == '\r' || c == '\n';}
     static std::string_view view(const std::string & raw, size_t lead, size_t last) {
@@ -1850,8 +1852,8 @@ private:
         return raw.substr(0, end);
     }
     size_t tool_delta_limit(std::string_view t, ToolOpenerScan &scan) const {
-        // A possible stop suffix cannot disambiguate a tool marker: completing the stop would remove that suffix.
-        const size_t stable = char_boundary(t, t.size() - std::min(t.size(), hold_));
+        // Neither the possible stop suffix nor whitespace that would be trimmed may disambiguate a tool marker.
+        const size_t stable = rstrip(t, char_boundary(t, t.size() - std::min(t.size(), hold_)));
         return rstrip(t, tool_stream_limit(t.substr(0, stable), scan));
     }
     static size_t unstable_tail_view(std::string_view t) {
@@ -1872,8 +1874,8 @@ private:
         return end;
     }
     size_t answer_delta_end(std::string_view full, size_t end) const {
-        if (req_.tools) return rstrip(full, end);  // tool_delta_limit already withheld the stop suffix
-        return end > hold_ ? end - hold_ : 0;
+        const size_t stable = req_.tools ? end : end - std::min(end, hold_);
+        return req_.tools || thinking_ ? rstrip(full, stable) : stable;
     }
     bool emit_view(std::string_view full, std::string & sent, bool reasoning) {
         if (full.size() <= sent.size()) return true;

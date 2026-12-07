@@ -180,17 +180,27 @@ int main() {
             ++final_failures;
         }
     }
-    struct StopCase { const char * answer, * expected; bool thinking = false; };
+    struct StopCase {
+        const char * answer, * expected;
+        bool thinking = false;
+        bool tools = true;
+        const char * stop = "\n\n";
+    };
     for (const StopCase &c : {StopCase{"\n\n< calls> is literal.", ""},
                               StopCase{"\n\n< calls> is literal.", "", true},
                               StopCase{"  Ordinary prose.\n\nIgnore this.", "Ordinary prose."},
-                              StopCase{"  Ordinary prose.", "Ordinary prose."}}) {
+                              StopCase{"  Ordinary prose.", "Ordinary prose."},
+                              StopCase{"Checking.\n< calls>< inv XY", "Checking.", true, true, "XY"},
+                              StopCase{"OK XY", "OK", true, false, "XY"},
+                              StopCase{"OK there XY", "OK there", true, true, "XY"},
+                              StopCase{"OK XY", "OK ", false, false, "XY"}}) {
         auto gen = bytes(c.answer);
         if (c.thinking) gen.insert(gen.begin(), 257);
         tqserve::ChatRequest req;
-        req.chat = req.tools = true;
+        req.chat = true;
+        req.tools = c.tools;
         req.thinking = c.thinking;
-        req.stop = {"\n\n"};
+        req.stop = {c.stop};
         req.max_tokens = uint32_t(gen.size());
         std::string content, reference;
         tqserve::StreamWriter writer(tok, req, "m", [&](const std::string & s) { append_content(content, s, true); return true; });
