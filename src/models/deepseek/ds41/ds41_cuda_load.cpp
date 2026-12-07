@@ -298,24 +298,28 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free,
     bank->set_layer_slots(caps);
     bank->set_miss_stream(miss_stream.get());
     if (plan.bytes < slot_total * size_t(cfg.n_experts))
-        setup_expert_tier(slot_bytes, slot_total, source,
+        setup_expert_tier(slot_bytes, plan.slots, source,
                           tier_allowance ? *tier_allowance : ds41_host_tier_allowance(tp ? tp->local_ranks() : 1));
     std::fprintf(stderr, "deepseek41: layers %d..%d, expert banks up to %d/%d slots (%.2f GiB planned)\n",
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
 }
 
-void Ds41Cuda::setup_expert_tier(const std::vector<size_t> &slot_bytes, size_t slot_total,
+void Ds41Cuda::setup_expert_tier(const std::vector<size_t> &slot_bytes, const std::vector<int> &slots,
                                 const MixedExpertCache::Source &source, size_t allowance) {
-    const size_t bytes = ds41_host_tier_bytes(allowance, slot_total, bank->slots(), cfg.n_experts);
-    if (!bytes) return;
+    const auto disabled = [&](const char *reason) {
+        std::fprintf(stderr, "deepseek41: layers %d..%d, host expert tier disabled (%s; %.2f GiB rank allowance)\n",
+                     lo, hi - 1, reason, double(allowance) / (size_t(1) << 30));
+    };
+    const size_t bytes = ds41_host_tier_bytes(allowance, slot_bytes, slots, cfg.n_experts);
+    if (!bytes) return disabled(allowance ? "a size class cannot hold one bank wave" : "no host budget");
     int device = 0, integrated = 0;
     ds41_check(cudaGetDevice(&device), "finding CUDA device for the host expert tier");
     ds41_check(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device), "checking for shared device memory");
-    if (integrated) return;  // pinned RAM would compete with VRAM on a shared-memory device
+    if (integrated) return disabled("shared device memory");
     void *pinned = nullptr;
     if (cudaMallocHost(&pinned, bytes) != cudaSuccess) {
         (void)cudaGetLastError();
-        return;
+        return disabled("pinned allocation failed");
     }
     Ds41HostAllocation owned(pinned);
     try {
@@ -334,13 +338,11 @@ void Ds41Cuda::setup_expert_tier(const std::vector<size_t> &slot_bytes, size_t s
                     dst += data + aux;
                 }
             }, 4);
-        for (size_t layer = 0; layer < slot_bytes.size(); ++layer)
-            if (slot_bytes[layer] && tier->room(int(layer)) < bank->slots(int(layer))) return;
         bank->set_host_tier(tier.get(), /*prefetch=*/false);
         expert_tier = std::move(tier);
         expert_tier_memory = std::move(owned);
     } catch (const std::bad_alloc &) {
-        return;  // optional tier metadata allocation; the existing loader still serves misses
+        return disabled("tier metadata allocation failed");
     }
     std::fprintf(stderr, "deepseek41: layers %d..%d, host expert tier %.2f GiB (%d blocks, %d size classes)\n",
                  lo, hi - 1, double(bytes) / (size_t(1) << 30), expert_tier->blocks(), expert_tier->classes());

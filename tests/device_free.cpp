@@ -55,10 +55,10 @@ int main() {
     expect(tqllm::cgroup_available("68719476736\n", ""), 68719476736ull, "no stat: the limit");
 
     // DS41 splits the per-host budget before applying a layer range's packing and wave requirements.
-    constexpr size_t layer_bytes_sum = 256 * MiB;
+    const std::vector<size_t> layer_bytes{256 * MiB};
     const auto budget = [&](size_t ram, size_t available, int ranks, size_t cap = tqllm::kDs41HostTierCap) {
         const auto allowance = tqllm::ds41_host_tier_allowance(ram, available, ranks, cap);
-        return tqllm::ds41_host_tier_bytes(allowance, layer_bytes_sum, 32, 256);
+        return tqllm::ds41_host_tier_bytes(allowance, layer_bytes, {32}, 256);
     };
     expect(budget(125 * GiB, 115 * GiB, 2), 24 * GiB, "DS41 host tier splits the cap between local ranks");
     expect(budget(125 * GiB, 105 * GiB, 1), 42 * GiB + GiB / 2, "DS41 reserves half the host RAM");
@@ -66,8 +66,24 @@ int main() {
     expect(budget(125 * GiB, 72 * GiB, 2), 0, "DS41 uses the loader if a full bank wave cannot fit");
     expect(budget(125 * GiB, 115 * GiB, 2, 0), 0, "DS41 host tier can be disabled for A/B");
     expect(budget(125 * GiB, 115 * GiB, 2, 20 * GiB), 10 * GiB, "DS41 override caps the whole local world");
-    expect(tqllm::ds41_host_tier_bytes(24 * GiB, layer_bytes_sum, 8, 24), 6 * GiB,
+    expect(tqllm::ds41_host_tier_bytes(24 * GiB, layer_bytes, {8}, 24), 6 * GiB,
            "DS41 host tier never allocates more than its local packed experts");
+    // Twenty identical layers share one class, which holds 2457 blocks rather than 122.
+    expect(tqllm::ds41_host_tier_bytes(24 * GiB, std::vector<size_t>(20, 10 * MiB), std::vector<int>(20, 140), 384), 24 * GiB,
+           "DS41 sizes a wave against the entire class, not its average share per layer");
+    const std::vector<size_t> unequal{10 * MiB, 10 * MiB, 20 * MiB, 0};
+    expect(tqllm::ds41_host_tier_bytes(120 * MiB, unequal, {4, 6, 3, 0}, 16), 120 * MiB,
+           "DS41 sizes each class using its own layer count and widest bank");
+    expect(tqllm::ds41_host_tier_bytes(120 * MiB, unequal, {4, 6, 4, 0}, 16), 0,
+           "DS41 declines to pin if the smaller class cannot serve its wave");
+    const size_t blocks_per_plane = size_t(5120) * 2304 / 256;
+    const std::vector<size_t> first_rank(20, blocks_per_plane * 156);
+    std::vector<size_t> second_rank(20, blocks_per_plane * 204);
+    std::fill_n(second_rank.begin(), 14, blocks_per_plane * 172);
+    expect(tqllm::HostExpertTier::blocks_for(first_rank, 24 * GiB), 3584, "DS41 rank 0 block count");
+    expect(tqllm::HostExpertTier::blocks_for(second_rank, 24 * GiB), 3078, "DS41 rank 1 block count");
+    expect(tqllm::ds41_host_tier_bytes(24 * GiB, first_rank, std::vector<int>(20, 120), 384), 24 * GiB, "DS41 rank 0 enables the tier");
+    expect(tqllm::ds41_host_tier_bytes(24 * GiB, second_rank, std::vector<int>(20, 115), 384), 24 * GiB, "DS41 rank 1 enables the tier");
 
     // B2 on .188 (11-20): the host tier's elastic chunks in a 64 GB scope. Every chunk attached is pinned host memory,
     // i.e. cgroup shmem; with shmem counted as free the fit kept attaching until the scope OOM-killed tqserve. Scaled: a

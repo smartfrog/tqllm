@@ -232,7 +232,7 @@ struct Ds41Cuda final : Engine {
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free, std::optional<size_t> host_tier_allowance);
-    void setup_expert_tier(const std::vector<size_t> &slot_bytes, size_t slot_total,
+    void setup_expert_tier(const std::vector<size_t> &slot_bytes, const std::vector<int> &slots,
                            const MixedExpertCache::Source &source, size_t allowance);
     void plan_layer_major(size_t keep_free);
     Ds41PrefillWork &ensure_prefill_work();

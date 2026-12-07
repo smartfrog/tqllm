@@ -29,6 +29,13 @@
 
 namespace tqllm {
 
+// A class gets bytes in proportion to its layers' total packed bytes. Dividing by the
+// class's block size cancels it out, leaving this exact block count.
+inline int host_tier_class_blocks(size_t bytes, size_t class_layers, size_t layer_bytes_sum) {
+    return int(bytes / layer_bytes_sum * class_layers +
+               (bytes % layer_bytes_sum) * class_layers / layer_bytes_sum);
+}
+
 class HostTierIndex {
 public:
     struct Stats { uint64_t hits = 0, misses = 0, taken_free = 0, evictions = 0, fences = 0, released = 0, refused = 0, retired = 0; };
@@ -177,19 +184,19 @@ public:
         : layers_(layers), experts_(experts), load_(std::move(load)), readers_(std::max(1, readers)), class_of_(size_t(layers), -1),
           chunk_bytes_(chunk_bytes), chunk_mem_(size_t(std::max(0, chunks)), nullptr) {
         if (!load_ || int(layer_bytes.size()) != layers) throw std::invalid_argument("host tier: no loader or layer sizes");
-        std::vector<size_t> sizes; std::vector<double> share;
+        std::vector<size_t> sizes, counts;
+        size_t layer_bytes_sum = 0;
         for (int l = 0; l < layers; ++l) {
             if (!layer_bytes[size_t(l)]) continue;
             auto it = std::find(sizes.begin(), sizes.end(), layer_bytes[size_t(l)]);
-            if (it == sizes.end()) { sizes.push_back(layer_bytes[size_t(l)]); share.push_back(0); it = sizes.end() - 1; }
-            const size_t k = size_t(it - sizes.begin()); class_of_[size_t(l)] = int(k); share[k] += double(layer_bytes[size_t(l)]);
+            if (it == sizes.end()) { sizes.push_back(layer_bytes[size_t(l)]); counts.push_back(0); it = sizes.end() - 1; }
+            const size_t k = size_t(it - sizes.begin()); class_of_[size_t(l)] = int(k);
+            ++counts[k]; layer_bytes_sum += layer_bytes[size_t(l)];
         }
-        double total = 0; for (double x : share) total += x;
         char * at = memory; size_t chunk_at = 0;
         for (size_t k = 0; k < sizes.size(); ++k) {
-            const size_t room = total > 0 ? size_t(double(bytes) * share[k] / total) : 0;
-            const int blocks = int(room / sizes[k]);
-            const int per_chunk = total > 0 ? int(size_t(double(chunk_bytes) * share[k] / total) / sizes[k]) : 0;
+            const int blocks = host_tier_class_blocks(bytes, counts[k], layer_bytes_sum);
+            const int per_chunk = host_tier_class_blocks(chunk_bytes, counts[k], layer_bytes_sum);
             const int all = blocks + per_chunk * int(chunk_mem_.size());
             classes_.push_back(std::make_unique<Class>(Class{HostTierIndex(layers, experts, all), sizes[k], at, blocks, per_chunk, chunk_at}));
             at += size_t(blocks) * sizes[k]; chunk_at += size_t(per_chunk) * sizes[k];
@@ -217,13 +224,14 @@ public:
     }
     // how many blocks `bytes` gives these layer sizes (what the constructor will make)
     static int blocks_for(const std::vector<size_t> & layer_bytes, size_t bytes) {
-        std::vector<size_t> sizes; std::vector<double> share; double total = 0;
+        std::vector<size_t> sizes, counts;
+        size_t layer_bytes_sum = 0;
         for (size_t b : layer_bytes) if (b) {
             auto it = std::find(sizes.begin(), sizes.end(), b);
-            if (it == sizes.end()) { sizes.push_back(b); share.push_back(0); it = sizes.end() - 1; }
-            share[size_t(it - sizes.begin())] += double(b); total += double(b);
+            if (it == sizes.end()) { sizes.push_back(b); counts.push_back(0); it = sizes.end() - 1; }
+            ++counts[size_t(it - sizes.begin())]; layer_bytes_sum += b;
         }
-        int n = 0; for (size_t k = 0; k < sizes.size(); ++k) n += int(size_t(double(bytes) * share[k] / total) / sizes[k]);
+        int n = 0; for (size_t count : counts) n += host_tier_class_blocks(bytes, count, layer_bytes_sum);
         return n;
     }
     size_t block_bytes(int layer) const { return cls(layer).bytes; }

@@ -1,7 +1,11 @@
 #pragma once
 
+#include "host_expert_tier.hpp"
+
 #include <algorithm>
 #include <cstddef>
+#include <numeric>
+#include <vector>
 
 namespace tqllm {
 
@@ -16,12 +20,17 @@ inline size_t ds41_host_tier_allowance(size_t ram, size_t available, int local_r
     return std::min(cap, available - reserve) / size_t(std::max(1, local_ranks));
 }
 
-inline size_t ds41_host_tier_bytes(size_t per_rank, size_t layer_bytes_sum, int bank_slots, int experts) {
+inline size_t ds41_host_tier_bytes(size_t per_rank, const std::vector<size_t> &layer_bytes,
+                                  const std::vector<int> &bank_slots, int experts) {
+    const size_t layer_bytes_sum = std::accumulate(layer_bytes.begin(), layer_bytes.end(), size_t(0));
     if (!layer_bytes_sum) return 0;
-    // The tier distributes blocks within each size class in proportion to its layer count. Budget for at
-    // least one full wave of bank misses in every class, including when a prefill fills the widest bank.
-    if (per_rank / layer_bytes_sum < size_t(bank_slots)) return 0;
-    return std::min(per_rank, layer_bytes_sum * size_t(experts));
+    const size_t bytes = std::min(per_rank, layer_bytes_sum * size_t(experts));
+    for (size_t l = 0; l < layer_bytes.size(); ++l) {
+        if (!layer_bytes[l]) continue;
+        const auto count = std::count(layer_bytes.begin(), layer_bytes.end(), layer_bytes[l]);
+        if (host_tier_class_blocks(bytes, size_t(count), layer_bytes_sum) < bank_slots[l]) return 0;
+    }
+    return bytes;
 }
 
 }  // namespace tqllm
