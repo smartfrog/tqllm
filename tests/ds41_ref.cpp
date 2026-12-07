@@ -19,10 +19,9 @@
 #ifdef DS41_TEST_CUDA
 #include "cuda_runtime.h"
 #include "device_caps.hpp"
-#include "ds41_cuda_impl.hpp"
+#include "ds41_cuda.hpp"
 #include "ds41_split.hpp"
 #include "engine.hpp"
-#include "host_expert_tier.hpp"
 #include "prefill_observer.hpp"
 #include <atomic>
 #include <future>
@@ -32,7 +31,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -42,6 +40,10 @@
 #include <vector>
 
 using namespace tqllm;
+
+#ifdef DS41_TEST_CUDA
+void test_cuda_expert_tier(const std::string &fixture_path);
+#endif
 
 namespace {
 
@@ -883,7 +885,7 @@ template<bool iq = false, bool mixed_float0 = false, bool dense_bf16 = false, bo
 std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult_over_2p53) {
     constexpr int L = 6, V = 24, nh = 4, D = 32, rd = 8, qr = 16, og = 2, orank = 8, hc = 4;
     constexpr int idx_h = 2, idx_d = 32, E = 4, K = 2, ngram = 4, e_heads = 2, e_hd = 32, e_cols = 6;
-    constexpr int H = iq ? 256 : 32, F = H;
+    constexpr int H = iq ? 256 : 32, F = iq_size_classes ? 512 : H;
 
     GgufBuilder s1, s2;
     s1.kv_str("general.architecture", "deepseek41");
@@ -1035,37 +1037,38 @@ std::string write_2shard_ds41_fixture(const std::string & dir, uint64_t big_mult
         if constexpr (iq) {
             if constexpr (mixed_float0) {
                 if (i == 0) {
-                    auto make_mx_exps = [&](uint8_t base_e) {
+                    auto make_mx_exps = [&](int cols, int rows) {
                         std::vector<uint8_t> raw;
                         for (int e = 0; e < E; ++e)
-                            for (int r = 0; r < F; ++r)
-                                for (int blk_i = 0; blk_i < H / 32; ++blk_i) {
-                                    auto blk = make_mxfp4_block(uint8_t(base_e + ((e + blk_i) & 1)),
+                            for (int r = 0; r < rows; ++r)
+                                for (int blk_i = 0; blk_i < cols / 32; ++blk_i) {
+                                    auto blk = make_mxfp4_block(uint8_t(124 + ((e + blk_i) & 1)),
                                                                 uint8_t((e + r + blk_i) & 3), uint8_t(8 + ((e + r) & 3)));
                                     raw.insert(raw.end(), blk.begin(), blk.end());
                                 }
                         return raw;
                     };
-                    s2.add_raw(p + "ffn_gate_exps.weight", GGML_MXFP4, {H, F, E}, make_mx_exps(124));
-                    s2.add_raw(p + "ffn_up_exps.weight", GGML_MXFP4, {H, F, E}, make_mx_exps(124));
-                    s2.add_raw(p + "ffn_down_exps.weight", GGML_MXFP4, {F, H, E}, make_mx_exps(124));
+                    s2.add_raw(p + "ffn_gate_exps.weight", GGML_MXFP4, {H, F, E}, make_mx_exps(H, F));
+                    s2.add_raw(p + "ffn_up_exps.weight", GGML_MXFP4, {H, F, E}, make_mx_exps(H, F));
+                    s2.add_raw(p + "ffn_down_exps.weight", GGML_MXFP4, {F, H, E}, make_mx_exps(F, H));
                 }
             }
             if (!mixed_float0 || i != 0) {
-            const auto add_iq = [&](const char *name, bool iq1) {
+            const auto add_iq = [&](const char *name, bool iq1, int cols, int rows) {
                 const int bytes = iq1 ? 50 : 66;
-                std::vector<uint8_t> raw(size_t(F) * E * bytes);
-                for (int r = 0; r < F * E; ++r) {
+                const int blocks = rows * (cols / 256);
+                std::vector<uint8_t> raw(size_t(blocks) * E * bytes);
+                for (int r = 0; r < blocks * E; ++r) {
                     uint8_t *block = raw.data() + size_t(r) * bytes;
                     block[0] = 0;
-                    block[1] = uint8_t(0x20 + (r / F));
+                    block[1] = uint8_t(0x20 + (r / blocks));
                     for (int j = 2; j < bytes; ++j) block[j] = uint8_t(r * 13 + j * 7 + i * 19);
                 }
-                s2.add_raw(p + name, iq1 ? GGML_IQ1_S : GGML_IQ2_XXS, {uint64_t(H), uint64_t(F), E}, std::move(raw));
+                s2.add_raw(p + name, iq1 ? GGML_IQ1_S : GGML_IQ2_XXS, {uint64_t(cols), uint64_t(rows), E}, std::move(raw));
             };
-            add_iq("ffn_gate_exps.weight", !iq_size_classes || i < 4);
-            add_iq("ffn_up_exps.weight", !iq_size_classes || i < 4);
-            add_iq("ffn_down_exps.weight", iq_size_classes && i < 2);
+            add_iq("ffn_gate_exps.weight", !iq_size_classes || i < 4, H, F);
+            add_iq("ffn_up_exps.weight", !iq_size_classes || i < 4, H, F);
+            add_iq("ffn_down_exps.weight", iq_size_classes && i < 2, F, H);
             }
         } else if (i == 0) {
             // Layer 0 uses MXFP4 routed experts (17 B per 32 weights) on shard 2!
@@ -1147,79 +1150,6 @@ void test_cuda_parity(const GgufFile &g, const Ds41Config &cfg) {
         for (auto v = capture.end() - cfg.hidden; v != capture.end(); ++v) mean_square += double(*v) * *v;
         check(std::abs(mean_square / cfg.hidden - 1.0) < 1e-4, "capture ends with the normalized head input");
     }
-}
-
-void test_cuda_expert_tier(const std::string &dir, uint64_t multiplier) {
-    int device = 0, integrated = 0;
-    ds41_check(cudaGetDevice(&device), "finding fixture CUDA device");
-    ds41_check(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device), "checking fixture device memory");
-    if (integrated) return;  // DS41 reserves unified memory for device weights.
-
-    const auto g = gguf_open(write_2shard_ds41_fixture<true, true, false, true>(dir, multiplier));
-    const auto cfg = ds41_parse_config(g);
-    // Fixture layer 0 is float; the rest cover all three packed IQ size classes.
-    const std::array<int, 6> per_row{0, 3 * 52, 2 * 52 + 68, 2 * 52 + 68, 3 * 68, 3 * 68};
-    size_t expert_budget = 0;
-    for (int bytes : per_row) expert_budget += size_t(cfg.ff_exp) * bytes * cfg.n_experts_used;
-    const char *flag = "TQLLM_DS41_HOST_TIER_MIB";
-    const char *previous = std::getenv(flag);
-    const bool was_set = previous != nullptr;
-    const std::string saved = previous ? previous : "";
-    const LayerRange range{0, uint32_t(cfg.n_layer)};
-    check(setenv(flag, "0", 1) == 0, "disable the tier for the reference engine");
-    auto loader = make_ds41_engine(g, cfg, 192, range, {}, expert_budget, false);
-    check(setenv(flag, "1", 1) == 0, "give the test tier enough RAM for every fixture expert");
-    auto tiered = make_ds41_engine(g, cfg, 192, range, {}, expert_budget, false);
-    check((was_set ? setenv(flag, saved.c_str(), 1) : unsetenv(flag)) == 0, "restore host tier cap");
-
-    auto &ref = static_cast<Ds41Cuda &>(*loader);
-    auto &gpu = static_cast<Ds41Cuda &>(*tiered);
-    auto *tier = gpu.bank->host_tier();
-    check(tier && !ref.bank->host_tier(), "DS41 uses the configured tier and the disabled engine uses the loader");
-    if (!tier) return;
-    check(tier->classes() == 3, "DS41 tier has all three IQ block sizes");
-    for (int l = 1; l < cfg.n_layer; ++l)
-        check(tier->block_bytes(l) == size_t(cfg.ff_exp) * per_row[l], "DS41 tier uses packed gate/up/down bytes");
-
-    std::vector<uint32_t> prompt(136);
-    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 7 + i / 5 + 3) % cfg.vocab);
-    check(ds41_prefill_window(*tiered) >= 128 && ds41_prefill_window(*loader) >= 128, "DS41 tier test uses layer-major prefill");
-    loader->prefill_state(prompt, 0);
-    tiered->prefill_state(prompt, 0);
-    gpu.synchronize();
-    const auto fence = [] { ds41_check(cudaDeviceSynchronize(), "draining fixture copies"); };
-    const auto previous_demotes = tier->stats().demotes;
-    size_t evicted = 0;
-    for (int l = 1; l < cfg.n_layer; ++l) {
-        tier->ensure(l, {0, 1, 2, 3}, fence);
-        tier->unpin_all();
-        const auto resident = gpu.bank->resident_experts(l);
-        evicted += resident.size();
-        // Simulate host pressure dropping the redundant host copies. Releasing the bank now has to demote
-        // their exact device bytes; the next decode must fill its empty banks entirely from the host tier.
-        for (int id : resident) tier->discard(l, id);
-        gpu.bank->release_bank(l);
-        ref.bank->release_bank(l);
-        for (int id : resident) check(tier->peek(l, id) >= 0, "DS41 bank eviction preserved the expert");
-    }
-    check(evicted > 0 && tier->stats().demotes - previous_demotes == evicted, "DS41 eviction copied device bytes back");
-    const auto loads = tier->stats().loads;
-    const auto before = gpu.bank->stats();
-    uint32_t id = 6;
-    for (uint32_t pos = uint32_t(prompt.size()); pos < prompt.size() + 4; ++pos) {
-        const auto expected = loader->step(id, pos, true, nullptr);
-        const auto actual = tiered->step(id, pos, true, nullptr);
-        const auto want = gpu_logits(*loader), got = gpu_logits(*tiered);
-        check(expected == actual, "DS41 tier and loader return the same greedy ID");
-        check(std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }) &&
-                  std::memcmp(want.data(), got.data(), got.size() * sizeof(float)) == 0,
-              "DS41 tier and loader logits agree bitwise after prefill");
-        id = expected;
-    }
-    const auto after = gpu.bank->stats();
-    check(after.misses - before.misses >= size_t(cfg.n_layer - 1) * cfg.n_experts_used &&
-              after.miss_copies > before.miss_copies && tier->stats().loads == loads,
-          "DS41 decode bank misses use DMA from the tier without reloading");
 }
 
 std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier) {
@@ -1848,7 +1778,7 @@ int main() {
     ds41_validate_schema(g, cfg);
 #ifdef DS41_TEST_CUDA
     test_cuda_parity(g, cfg);
-    test_cuda_expert_tier(tmp_dir, big_mult);
+    test_cuda_expert_tier(write_2shard_ds41_fixture<true, true, false, true>(tmp_dir, big_mult));
     const std::string iq_path = test_cuda_expert_budgets(tmp_dir, big_mult);
     test_cuda_cancel_and_progress(iq_path);
     test_cuda_prefix_cache(iq_path);
