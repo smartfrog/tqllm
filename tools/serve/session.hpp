@@ -1723,8 +1723,10 @@ public:
             take(gen[k - 1]);
             if (thinking_ && !emit_view(view(rraw_, rlead_, rlast_), sr_, true)) return false;
             const std::string_view text = answer_view();
-            if (req_.tools) { if (!emit_view(text.substr(0, tool_delta_limit(text, tool_scan_)), sc_, false)) return false; }
-            else if (!emit_view(text, sc_, false)) return false;
+            if (req_.tools) {
+                const size_t last = text.empty() ? 0 : alast_ - alead_;
+                if (!emit_view(text.substr(0, tool_delta_limit(text, tool_scan_, last)), sc_, false)) return false;
+            } else if (!emit_view(text, sc_, false)) return false;
         }
         seen_ = std::max(seen_, gen.size());
         return true;
@@ -1805,7 +1807,7 @@ private:
         if (lead == std::string::npos) return true;
         const std::string t = raw.substr(lead);
         ToolOpenerScan scan;
-        const size_t end = tool_delta_limit(t, scan);
+        const size_t end = tool_delta_limit(t, scan, t.size());
         return end <= sent.size() ? true : emit(t.substr(0, end), sent, false, false);
     }
     // finish() trims thinking answers and prose before tool calls
@@ -1851,10 +1853,12 @@ private:
         if (req_.tools) return view(araw_, alead_, end);
         return raw.substr(0, end);
     }
-    size_t tool_delta_limit(std::string_view t, ToolOpenerScan &scan) const {
+    size_t tool_delta_limit(std::string_view t, ToolOpenerScan &scan, size_t last) const {
         // Neither the possible stop suffix nor whitespace that would be trimmed may disambiguate a tool marker.
-        const size_t stable = rstrip(t, char_boundary(t, t.size() - std::min(t.size(), hold_)));
-        return rstrip(t, tool_stream_limit(t.substr(0, stable), scan));
+        // The incremental caller already knows where trailing whitespace begins in the full answer.
+        const size_t stable = char_boundary(t, t.size() - std::min(t.size(), hold_));
+        const size_t trimmed = rstrip(t, std::min(stable, last));
+        return rstrip(t, tool_stream_limit(t.substr(0, trimmed), scan));
     }
     static size_t unstable_tail_view(std::string_view t) {
         if (t.size() >= 3 && t.compare(t.size() - 3, 3, "\xEF\xBF\xBD") == 0) return 3;

@@ -273,7 +273,20 @@ int main() {
     };
     const double new2k = per_token(2000, false), new20k = per_token(20000, false), ref2k = per_token(2000, true), ref8k = per_token(8000, true);
     std::printf("STREAM_COST us per token: incremental 2K %.2f, 20K %.2f | reference 2K %.2f, 8K %.2f\n", new2k, new20k, ref2k, ref8k);
-    const bool linear = new20k < 3.0 * new2k + 1.0;
+    auto tool_whitespace_cost = [&](size_t n) {
+        tqserve::ChatRequest req;
+        req.tools = true;
+        req.stop = {"XY"};
+        auto gen = bytes("Checking.\n<function=");
+        gen.insert(gen.end(), n, ' ');
+        tqserve::StreamWriter writer(tok, req, "m", [](const std::string &) { return true; });
+        const auto start = std::chrono::steady_clock::now();
+        writer.update(gen);
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / double(n);
+    };
+    const double spaces2k = tool_whitespace_cost(2000), spaces40k = tool_whitespace_cost(40000);
+    std::printf("STREAM_TOOL_WHITESPACE_COST us per token: 2K %.2f, 40K %.2f\n", spaces2k, spaces40k);
+    const bool linear = new20k < 3.0 * new2k + 1.0 && spaces40k < 3.0 * spaces2k + 1.0;
     // end of turn: the GGUF's eot id stops generation like EOS (finish() used to print past it)
     bool eog_ok = tok.is_eog(256) && tok.is_eog(258) && !tok.is_eog('a');
     {
