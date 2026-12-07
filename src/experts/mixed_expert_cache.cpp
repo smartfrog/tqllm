@@ -365,7 +365,8 @@ struct MixedExpertCache::State {
         for (const auto & a : memory) { cudaFree(a.p); live -= a.bytes; }
         memory.clear(); counters.device_bytes = live;
     }
-    const void * upload(const void * host, size_t bytes, std::vector<Allocation> & owned, int protect) {
+    const void * upload(const void * host, size_t bytes, std::vector<Allocation> & owned, int protect,
+                        size_t padding = kExpertBankTail) {
         if (!bytes || bytes > budget) throw std::invalid_argument("mixed cache: upload exceeds budget");
         // over budget or out of device memory, the victim is the most recently used other bank: layers run in a fixed
         // cycle, so the least recently used one is the next needed (every layer then evicted the next: all misses)
@@ -382,7 +383,7 @@ struct MixedExpertCache::State {
         // + a tail: the MMQ kernels read the last row up to a multiple of 512 columns (ggml pads quantized matrices so).
         // The device can be fuller than at start-up (a long context's attention state): a failed allocation evicts a bank
         // the same way and tries again, so the bank count follows the free memory instead of failing the request
-        cudaError_t e = cudaMalloc(&p, bytes + (size_t(64) << 10));
+        cudaError_t e = cudaMalloc(&p, bytes + padding);
         while (e == cudaErrorMemoryAllocation) {
             cudaGetLastError();
             auto victim = banks.end();
@@ -398,7 +399,7 @@ struct MixedExpertCache::State {
             }
             if (tier && !tier_prefetch) demote_bank(victim->first, *victim->second);
             ++counters.bank_drops; ++counters.drops_oom; banks.erase(victim);
-            e = cudaMalloc(&p, bytes + (size_t(64) << 10));
+            e = cudaMalloc(&p, bytes + padding);
         }
         if (e != cudaSuccess) {
             cudaGetLastError(); size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
@@ -442,10 +443,12 @@ struct MixedExpertCache::State {
         if (int(keep.size()) > cap) keep.resize(size_t(cap));
         std::vector<int> from; from.reserve(keep.size());
         for (int id : keep) { int j = 0; while (j < old.cap && old.ids[size_t(j)] != id) ++j; if (j == old.cap) return false; from.push_back(j); }
-        const size_t need = slot_bytes(layer) * size_t(cap) + 6 * (size_t(64) << 10);
+        const size_t bytes = slot_bytes(layer) * size_t(cap);
+        size_t need = 0;
+        for (size_t piece : saved_piece.at(layer)) need += expert_bank_piece_span(piece * size_t(cap));
         wait_misses_impl(); checked(cudaDeviceSynchronize());  // no kernel or copy may still use the old bank
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
-        if (live + need > budget || fr < need + keep_free) return false;
+        if (live + bytes > budget || fr < need + keep_free) return false;
         auto bank = create(layer, std::array<ExpertPayload, 3>{}, cap);
         const size_t held = size_t(std::count_if(old.ids.begin(), old.ids.end(), [](int id) { return id >= 0; }));
         if (cap >= old.cap && keep.size() == held) {
@@ -489,16 +492,18 @@ struct MixedExpertCache::State {
             const auto & sm = saved_mat.at(layer); const auto & sp = saved_piece.at(layer); const auto & st = saved_type.at(layer);
             // one allocation carved into the six pieces, each followed by the same 64 KB tail upload() leaves: every
             // cudaMalloc / cudaFree costs ~1 ms (implicit sync), six per bank made a 32K refill's bank rebuilds ~0.2 s
-            const auto span = [](size_t b) { return (b + (size_t(64) << 10) + 4095) / 4096 * 4096; };
-            size_t total = 0;
-            for (int p = 0; p < 3; ++p) total += span(sp[size_t(2 * p)] * size_t(capacity)) + (sp[size_t(2 * p + 1)] ? span(sp[size_t(2 * p + 1)] * size_t(capacity)) : 0);
-            char * base = static_cast<char *>(const_cast<void *>(upload(nullptr, total, bank->memory, layer)));
+            size_t bytes = 0, total = 0;
+            for (size_t piece : sp) {
+                bytes += piece * size_t(capacity);
+                total += expert_bank_piece_span(piece * size_t(capacity));
+            }
+            char * base = static_cast<char *>(const_cast<void *>(upload(nullptr, bytes, bank->memory, layer, total - bytes)));
             for (int p = 0; p < 3; ++p) {
                 bank->types[p] = st[size_t(p)]; bank->raw_stride[p] = sample[p].bytes.size;
                 bank->stride[p] = sp[size_t(2 * p)]; bank->aux_stride[p] = sp[size_t(2 * p + 1)];
                 Mat m = sm[size_t(p)]; m.rows = m.rows / saved * capacity;
-                m.p = base; base += span(bank->stride[p] * size_t(capacity));
-                m.aux = nullptr; if (bank->aux_stride[p]) { m.aux = base; base += span(bank->aux_stride[p] * size_t(capacity)); }
+                m.p = base; base += expert_bank_piece_span(bank->stride[p] * size_t(capacity));
+                m.aux = nullptr; if (bank->aux_stride[p]) { m.aux = base; base += expert_bank_piece_span(bank->aux_stride[p] * size_t(capacity)); }
                 bank->matrices[p] = m;
             }
             return bank;

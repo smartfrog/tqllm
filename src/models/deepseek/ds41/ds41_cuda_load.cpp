@@ -268,10 +268,10 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free,
     tqllm_cuda::mmq_warm();
     size_t free = 0, total = 0;
     ds41_check(cudaMemGetInfo(&free, &total), "sizing expert banks");
-    // The mixed-bank allocator pads each of up to six device pieces by 64 KiB.
+    // Both first builds and rebuilds charge packed bytes only; leave their physical tails outside the slot plan.
     constexpr size_t kMinExpertReserve = size_t(1536) << 20;
     constexpr size_t kPrefExpertReserve = size_t(1664) << 20;
-    const size_t padding = std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }) * (size_t(384) << 10);
+    const size_t padding = std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }) * kExpertBankMaxPadding;
     const size_t min_reserve = std::max(keep_free, kMinExpertReserve) + padding;
     const size_t pref_reserve = std::max(keep_free, kPrefExpertReserve) + padding;
     const size_t min_bank = slot_total * size_t(cfg.n_experts_used);

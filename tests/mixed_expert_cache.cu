@@ -83,6 +83,20 @@ static void run() {
         compare(l, {2, 0, 1, 2}, true);
         require(cache.stats().misses == before.misses && cache.stats().transfer_bytes == before.transfer_bytes && calls == fetches, "warm mixed cache fetched or copied experts");
     }
+    // Both first allocation and rebuilding must fit the exact packed budget, including when every other bank is live.
+    for (const int count : {1, layers}) {
+        size_t exact_bytes = 0;
+        for (int l = 0; l < count; ++l) exact_bytes += cache.bank_bytes(l);
+        MixedExpertCache exact(count, experts, hidden, ff, slots, exact_bytes, source, nullptr);
+        selected = &exact;
+        for (int l = 0; l < count; ++l) exact.prepare_for_compute(l, {0, 1, 2});
+        require(exact.stats().device_bytes == exact_bytes, "first builds used the exact packed budget");
+        exact.release_bank(0);
+        compare(0, {3, 4});
+        require(exact.stats().device_bytes == exact_bytes && exact.stats().drops_budget == 0 &&
+                exact.stats().bank_drops == 1, "same-capacity rebuild must fit with every other bank still live");
+        selected = &cache;
+    }
     const auto stable = cache.stats(); bool rejected = false; bad = true;
     try { cache.prepare(3, {3, 4}); } catch (const std::invalid_argument &) { rejected = true; }
     bad = false; require(rejected && cache.stats().misses == stable.misses, "bad mixed source mutated cache");
