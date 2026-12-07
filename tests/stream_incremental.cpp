@@ -273,20 +273,38 @@ int main() {
     };
     const double new2k = per_token(2000, false), new20k = per_token(20000, false), ref2k = per_token(2000, true), ref8k = per_token(8000, true);
     std::printf("STREAM_COST us per token: incremental 2K %.2f, 20K %.2f | reference 2K %.2f, 8K %.2f\n", new2k, new20k, ref2k, ref8k);
-    auto tool_whitespace_cost = [&](size_t n) {
+    auto tool_whitespace_cost = [&](size_t n, bool thinking) {
         tqserve::ChatRequest req;
-        req.tools = true;
+        req.chat = req.tools = true;
+        req.thinking = thinking;
         req.stop = {"XY"};
         auto gen = bytes("Checking.\n<function=");
+        if (thinking) gen.insert(gen.begin(), 257);
         gen.insert(gen.end(), n, ' ');
-        tqserve::StreamWriter writer(tok, req, "m", [](const std::string &) { return true; });
+        gen.push_back('x');
+        if (thinking) gen.insert(gen.end(), n, ' ');  // the stable boundary is before x while these bytes arrive
+        for (auto id : bytes("></function>")) gen.push_back(id);
+        req.max_tokens = uint32_t(gen.size());
+        std::string content;
+        tqserve::StreamWriter writer(tok, req, "m", [&](const std::string & s) { append_content(content, s, true); return true; });
         const auto start = std::chrono::steady_clock::now();
         writer.update(gen);
-        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / double(n);
+        const double cost = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / double(gen.size());
+        tqserve::DecodeResult fin;
+        tqserve::finish(tok, req, gen, fin);
+        writer.close(fin);
+        if (fin.text != "Checking." || content != fin.text) {
+            std::printf("Tool whitespace (thinking=%d): stream does not match finalized answer\n", int(thinking));
+            ++final_failures;
+        }
+        return cost;
     };
-    const double spaces2k = tool_whitespace_cost(2000), spaces40k = tool_whitespace_cost(40000);
-    std::printf("STREAM_TOOL_WHITESPACE_COST us per token: 2K %.2f, 40K %.2f\n", spaces2k, spaces40k);
-    const bool linear = new20k < 3.0 * new2k + 1.0 && spaces40k < 3.0 * spaces2k + 1.0;
+    bool linear = new20k < 3.0 * new2k + 1.0;
+    for (bool thinking : {false, true}) {
+        const double spaces2k = tool_whitespace_cost(2000, thinking), spaces40k = tool_whitespace_cost(40000, thinking);
+        std::printf("STREAM_TOOL_WHITESPACE_COST us per token (thinking=%d): 2K %.2f, 40K %.2f\n", int(thinking), spaces2k, spaces40k);
+        linear = linear && spaces40k < 3.0 * spaces2k + 1.0;
+    }
     // end of turn: the GGUF's eot id stops generation like EOS (finish() used to print past it)
     bool eog_ok = tok.is_eog(256) && tok.is_eog(258) && !tok.is_eog('a');
     {

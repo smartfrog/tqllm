@@ -1723,6 +1723,8 @@ public:
             take(gen[k - 1]);
             if (thinking_ && !emit_view(view(rraw_, rlead_, rlast_), sr_, true)) return false;
             const std::string_view text = answer_view();
+            if (text.size() == answer_size_) continue;  // a trimmed answer can stay unchanged as whitespace arrives
+            answer_size_ = text.size();
             if (req_.tools) {
                 const size_t last = text.empty() ? 0 : alast_ - alead_;
                 if (!emit_view(text.substr(0, tool_delta_limit(text, tool_scan_, last)), sc_, false)) return false;
@@ -1924,7 +1926,7 @@ private:
     std::string model_;
     Send send_;
     std::string created_, sr_, sc_;
-    size_t hold_ = 0, seen_ = 0;
+    size_t hold_ = 0, seen_ = 0, answer_size_ = 0;
     bool role_sent_ = false;
     // incremental update() state
     int64_t think_id_ = -1, end_id_ = -1;
