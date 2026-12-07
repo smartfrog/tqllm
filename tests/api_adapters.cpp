@@ -207,6 +207,12 @@ static void test_messages_tool_input() {
                      R"({"_raw": "{\"id\":01,\"mode\":\"read\"}"})");
     check_reinjected(R"({"type":"tool_use","id":"toolu_test","name":"lookup","input":{"id":e}})",
                      R"({"_raw": "{\"id\":e}"})");
+    check_reinjected(R"({"type":"tool_use","id":"toolu_test","name":"lookup","input":"x"})", R"("x")");
+    check_reinjected(R"({"type":"tool_use","id":"toolu_test","name":"lookup","input":[1e400]})",
+                     R"({"_raw": "[1e400]"})");
+    std::string error;
+    const auto rejected = tqserve::messages_to_chat(R"({"max_tokens":1e400,"messages":[{"role":"user","content":"Hi"}]})", error);
+    CHECK(rejected.empty() && !error.empty());
 }
 
 // Heartbeats are real events of the stream's API (Hermes on /v1/responses drops a stream with no event for 12 s; SSE

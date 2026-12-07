@@ -1444,6 +1444,8 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
         oss << "null";
     } else if (is_val<value_bool>(val)) {
         oss << (val->as_bool() ? "true" : "false");
+    } else if (val->is_numeric() && val->val_str.length()) {
+        oss << val->val_str.str(); // validated JSON number text, when provided by the caller
     } else if (is_val<value_int>(val)) {
         oss << val->as_int();
     } else if (is_val<value_float>(val)) {

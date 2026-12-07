@@ -13,11 +13,11 @@ namespace tqllm {
 // Just enough JSON for safetensors headers and index files: objects, arrays, strings, integers, literals.
 struct Json {
     enum Kind { Null, Bool, Number, String, Array, Object, Raw } kind = Null;  // Raw is writer-only, validated text.
-    std::string str;
+    std::string str;  // string or raw data, or an exact numeric literal retained for prompt rendering
     double num = 0;
     std::vector<Json> arr;
     std::vector<std::pair<std::string, Json>> obj;
-    size_t begin = 0, end = 0;  // [begin, end) in the parser's source, excluding surrounding whitespace
+    size_t src_begin = 0, src_end = 0;  // span in the parser's source, excluding surrounding whitespace
 
     const Json * get(const std::string & k) const {
         for (const auto & [key, v] : obj)
@@ -139,13 +139,13 @@ private:
         expect('"');
         return out;
     }
-    void read_number(Json & v) const { v.num = std::stod(s_.substr(v.begin, v.end - v.begin)); }
+    void read_number(Json & v) const { v.num = std::stod(s_.substr(v.src_begin, v.src_end - v.src_begin)); }
     Json value() {
         const char c = peek();
         const size_t begin = i_;
         Json v = value(c);
-        v.begin = begin;
-        v.end = i_;
+        v.src_begin = begin;
+        v.src_end = i_;
         if (numbers_ == Numbers::Decode && v.kind == Json::Number) read_number(v);
         return v;
     }

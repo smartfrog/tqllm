@@ -406,7 +406,7 @@ inline void preserve_message_tool_inputs(Json & request, std::string_view body, 
             if (!is_str(field(block, "type"), "tool_use")) continue;
             auto * input = block.get("input");
             if (!input) continue;
-            const auto text = body.substr(input->begin, input->end - input->begin);
+            const auto text = body.substr(input->src_begin, input->src_end - input->src_begin);
             if (input->kind == Json::Object) {
                 *input = tool_input(text);
                 continue;

@@ -74,6 +74,19 @@ inline bool valid_json_text(std::string_view text) {
     return true;
 }
 
+inline void keep_number_text(tqllm::Json & v, const std::string & source) {
+    if (v.kind == tqllm::Json::Number) v.str = source.substr(v.src_begin, v.src_end - v.src_begin);
+    for (auto & item : v.arr) keep_number_text(item, source);
+    for (auto & entry : v.obj) keep_number_text(entry.second, source);
+}
+
+inline tqllm::Json parse_prompt_arguments(const std::string & text) {
+    if (!valid_json_text(text)) return tqllm::parse_json(text);  // preserve legacy handling of malformed arguments
+    auto parsed = tqllm::Parser(text, tqllm::Parser::Numbers::Defer).parse();
+    keep_number_text(parsed, text);
+    return parsed;
+}
+
 inline void jstr(std::string & out, const std::string & value) {
     out.push_back('"');
     for (size_t i = 0; i < value.size();) {
@@ -110,6 +123,7 @@ inline void dump(std::string & out, const tqllm::Json & v) {
         case tqllm::Json::Null: out += "null"; break;
         case tqllm::Json::Bool: out += v.num != 0 ? "true" : "false"; break;
         case tqllm::Json::Number: {
+            if (!v.str.empty()) { out += v.str; break; }  // a validated literal from historical tool arguments
             char b[32];
             if (v.num == std::floor(v.num) && std::fabs(v.num) < 1e15) std::snprintf(b, sizeof(b), "%.0f", v.num);
             else std::snprintf(b, sizeof(b), "%.17g", v.num);

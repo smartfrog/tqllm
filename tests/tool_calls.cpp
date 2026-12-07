@@ -8,6 +8,25 @@
 int main() {
     int fails = 0;
     auto expect = [&](bool ok, const char * what) { if (!ok) { std::printf("FAIL %s\n", what); ++fails; } };
+    auto history = [](const std::string & args) {
+        std::string body = R"({"messages":[{"role":"user","content":"Look it up."},{"role":"assistant","content":"","tool_calls":[{"id":"call_0","function":{"name":"lookup","arguments":)";
+        tqserve::jstr(body, args);
+        body += R"(}}]},{"role":"tool","tool_call_id":"call_0","content":"ok"}]})";
+        return tqserve::parse_request(body, 64, "", true);
+    };
+    {
+        const auto req = history(R"({"id":1e400,"count":9007199254740993,"mode":"read","nested":[1e400,{"n":-0.01e+10,"s":"x"}]})");
+        const std::string expected = "<function=lookup>\n<parameter=id>\n1e400\n</parameter>\n"
+                                     "<parameter=count>\n9007199254740993\n</parameter>\n"
+                                     "<parameter=mode>\nread\n</parameter>\n"
+                                     "<parameter=nested>\n[1e400, {\"n\": -0.01e+10, \"s\": \"x\"}]\n</parameter>\n</function>";
+        expect(req.ok && req.prompt_text.find(expected) != std::string::npos, "history renders exact numeric literals and other parameters");
+    }
+    {
+        const auto req = history(R"({"mode":"read","id":e})");
+        expect(req.ok && req.prompt_text.find("<function=lookup>\n</function>\n</tool_call>") != std::string::npos,
+               "malformed historical arguments render an empty function block");
+    }
     {
         tqserve::DecodeResult r;
         r.text = "Checking both cities.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>\n"

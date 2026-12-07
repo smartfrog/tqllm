@@ -709,7 +709,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                             req.prompt_text += (name && name->kind == tqllm::Json::String ? name->str : "") + ">\n";
                             tqllm::Json parsed;
                             if (args && args->kind == tqllm::Json::String) {
-                                try { parsed = tqllm::parse_json(args->str); } catch (const std::exception &) {}
+                                try { parsed = parse_prompt_arguments(args->str); } catch (const std::exception &) {}
                             } else if (args) parsed = *args;
                             for (const auto & [k, v] : parsed.obj)
                                 req.prompt_text += "<parameter=" + k + ">\n" +
