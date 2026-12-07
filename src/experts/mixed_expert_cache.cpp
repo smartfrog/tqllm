@@ -352,6 +352,7 @@ struct MixedExpertCache::State {
                 }
             }
             checked(cudaStreamSynchronize(stream));
+            tier->complete(tier->mark() + 1);
         } catch (...) {
             cudaStreamSynchronize(stream);
             for (int id : demoted) tier->discard(layer, id);

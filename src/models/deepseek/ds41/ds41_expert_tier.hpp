@@ -3,13 +3,27 @@
 #include "host_expert_tier.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
+#include <limits>
 #include <numeric>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace tqllm {
 
 inline constexpr size_t kDs41HostTierCap = size_t(48) << 30;
+
+inline size_t ds41_host_tier_cap(const char *value) {
+    if (!value || !*value) return kDs41HostTierCap;
+    const std::string_view text(value);
+    size_t mib = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
+    if (error != std::errc{} || end != text.data() + text.size() || mib > (std::numeric_limits<size_t>::max() >> 20))
+        throw std::invalid_argument("TQLLM_DS41_HOST_TIER_MIB must be a nonnegative MiB count");
+    return mib << 20;
+}
 
 inline size_t ds41_host_tier_allowance(size_t ram, size_t available, int local_ranks, size_t cap) {
     // Keep room for GGUF pages, long prompts and other work. Divide the shared allowance before capping by

@@ -84,6 +84,14 @@ int main() {
     expect(tqllm::HostExpertTier::blocks_for(second_rank, 24 * GiB), 3078, "DS41 rank 1 block count");
     expect(tqllm::ds41_host_tier_bytes(24 * GiB, first_rank, std::vector<int>(20, 120), 384), 24 * GiB, "DS41 rank 0 enables the tier");
     expect(tqllm::ds41_host_tier_bytes(24 * GiB, second_rank, std::vector<int>(20, 115), 384), 24 * GiB, "DS41 rank 1 enables the tier");
+    expect(tqllm::ds41_host_tier_cap(nullptr), 48 * GiB, "DS41 defaults to 48 GiB per host");
+    expect(tqllm::ds41_host_tier_cap(""), 48 * GiB, "DS41 treats an empty override as unset");
+    expect(tqllm::ds41_host_tier_cap("0"), 0, "DS41 accepts zero to disable the tier");
+    expect(tqllm::ds41_host_tier_cap("1024"), GiB, "DS41 interprets the override in MiB");
+    bool invalid_cap = false;
+    try { (void)tqllm::ds41_host_tier_cap("-1"); }
+    catch (const std::invalid_argument &) { invalid_cap = true; }
+    expect(invalid_cap, true, "DS41 rejects a negative host tier cap");
 
     // B2 on .188 (11-20): the host tier's elastic chunks in a 64 GB scope. Every chunk attached is pinned host memory,
     // i.e. cgroup shmem; with shmem counted as free the fit kept attaching until the scope OOM-killed tqserve. Scaled: a

@@ -10,14 +10,12 @@
 #include "stacked_experts.hpp"
 #include "tp_comm.hpp"
 
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <map>
 #include <numeric>
-#include <string_view>
 
 namespace tqllm {
 namespace {
@@ -42,21 +40,10 @@ size_t bank_slot_bytes(const GgufTensor &t) {
     return (format->row_bytes(cols) + format->aux_row_bytes(cols)) * t.ne[1];
 }
 
-size_t host_tier_cap() {
-    const char *value = std::getenv("TQLLM_DS41_HOST_TIER_MIB");
-    if (!value) return kDs41HostTierCap;
-    const std::string_view text(value);
-    size_t mib = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
-    if (error != std::errc{} || end != text.data() + text.size() || mib > (SIZE_MAX >> 20))
-        throw std::invalid_argument("TQLLM_DS41_HOST_TIER_MIB must be a nonnegative MiB count");
-    return mib << 20;
-}
-
 }  // namespace
 
 size_t ds41_host_tier_allowance(int local_ranks) {
-    const size_t cap = host_tier_cap();
+    const size_t cap = ds41_host_tier_cap(std::getenv("TQLLM_DS41_HOST_TIER_MIB"));
     if (!cap) return 0;
     std::ifstream meminfo("/proc/meminfo");
     const std::string text(std::istreambuf_iterator<char>(meminfo), {});
@@ -102,7 +89,7 @@ const void *Ds41Cuda::upload(const void *src, size_t bytes) {
 
 Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRange range,
                    std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse,
-                   std::optional<size_t> tier_allowance)
+                   size_t tier_allowance)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse), chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
       // The window for the first query must survive bulk writes for the rest of the chunk, plus slack for prefix reuse.
@@ -232,7 +219,7 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
     }
 }
 
-void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free, std::optional<size_t> tier_allowance) {
+void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free, size_t tier_allowance) {
     std::vector<size_t> slot_bytes(local.size());
     std::map<std::string, const MappedGguf *> shard;
     std::vector<std::array<const MappedGguf *, 3>> layer_shards(local.size());
@@ -298,8 +285,9 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free,
     bank->set_layer_slots(caps);
     bank->set_miss_stream(miss_stream.get());
     if (plan.bytes < slot_total * size_t(cfg.n_experts))
-        setup_expert_tier(slot_bytes, plan.slots, source,
-                          tier_allowance ? *tier_allowance : ds41_host_tier_allowance(tp ? tp->local_ranks() : 1));
+        setup_expert_tier(slot_bytes, plan.slots, source, tier_allowance);
+    else
+        std::fprintf(stderr, "deepseek41: layers %d..%d, host expert tier disabled (all experts fit in VRAM)\n", lo, hi - 1);
     std::fprintf(stderr, "deepseek41: layers %d..%d, expert banks up to %d/%d slots (%.2f GiB planned)\n",
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
 }
@@ -520,8 +508,9 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
         throw std::invalid_argument("deepseek41: geometry is outside the CUDA kernel limits");
     if (quant && (cfg.head_dim % 32 || cfg.indexer_head_dim % 32 || (cfg.n_heads / cfg.o_groups * cfg.head_dim) % 32))
         throw std::invalid_argument("deepseek41: CUDA activation quantization requires 32-element alignment");
+    const size_t allowance = tier_allowance ? *tier_allowance : ds41_host_tier_allowance(comm ? comm->local_ranks() : 1);
     auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant,
-                                             keep_free, prompt_reuse, tier_allowance);
+                                             keep_free, prompt_reuse, allowance);
     if (planned_experts) *planned_experts = engine->expert_bytes;
     return engine;
 }
