@@ -1704,6 +1704,7 @@ public:
         : tok_(tok), req_(req), plain_(req), model_(std::move(model)), send_(std::move(send)),
           created_(std::to_string(std::time(nullptr))) {
         plain_.tools = false;
+        plain_.return_token_ids = true;  // the reference detects thinking after finish() filters ignored EOS tokens
         for (const auto & st : req.stop) hold_ = std::max(hold_, st.empty() ? size_t(0) : st.size() - 1);
         const auto te = tok_.encode(serve_options().think_close);  // finish() splits on this id only when it is one token
         think_id_ = te.size() == 1 ? int64_t(te[0]) : -1;
@@ -1732,9 +1733,8 @@ public:
     bool update_reference(const std::vector<uint32_t> & gen) {
         for (size_t k = std::min(seen_ + 1, gen.size()); k <= gen.size() && k > seen_; ++k) {
             DecodeResult r;
-            const std::vector<uint32_t> prefix(gen.begin(), gen.begin() + std::ptrdiff_t(k));
-            if (!thinking_ && open_id_ >= 0) thinking_ = opens_thinking(tok_, prefix);
-            finish(tok_, plain_, prefix, r);
+            finish(tok_, plain_, std::vector<uint32_t>(gen.begin(), gen.begin() + std::ptrdiff_t(k)), r);
+            if (!thinking_ && open_id_ >= 0) thinking_ = opens_thinking(tok_, r.token_ids);
             if (!emit(r.reasoning, sr_, true, false)) return false;
             if (req_.tools) { if (!emit_tool_text(r.text, sc_)) return false; }
             else if (!emit(r.text, sc_, false, false)) return false;

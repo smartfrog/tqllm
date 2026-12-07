@@ -60,6 +60,7 @@ std::string mock(const std::string & dir) {
     tokens.push_back("<|im_end|>"); types.push_back(3);   // 256: EOS
     tokens.push_back("</think>"); types.push_back(3);     // 257
     tokens.push_back("<|user|>"); types.push_back(3);     // 258: end of turn (GLM ends a turn with it, not with EOS)
+    tokens.push_back("<think>"); types.push_back(3);      // 259: reply opens a thinking message
     GgufWriter w;
     w.kv_str("general.architecture", "qwen35");
     w.kv_str("tokenizer.ggml.model", "gpt2");
@@ -185,6 +186,7 @@ int main() {
         bool thinking = false;
         bool tools = true;
         const char * stop = "\n\n";
+        bool opens_thinking = false;
     };
     for (const StopCase &c : {StopCase{"\n\n< calls> is literal.", ""},
                               StopCase{"\n\n< calls> is literal.", "", true},
@@ -193,13 +195,16 @@ int main() {
                               StopCase{"Checking.\n< calls>< inv XY", "Checking.", true, true, "XY"},
                               StopCase{"OK XY", "OK", true, false, "XY"},
                               StopCase{"OK there XY", "OK there", true, true, "XY"},
-                              StopCase{"OK XY", "OK ", false, false, "XY"}}) {
+                              StopCase{"OK XY", "OK ", false, false, "XY"},
+                              StopCase{"OK XY", "OK", false, false, "XY", true}}) {
         auto gen = bytes(c.answer);
         if (c.thinking) gen.insert(gen.begin(), 257);
+        if (c.opens_thinking) gen.insert(gen.begin(), {256, 256, 256, 259, 257});
         tqserve::ChatRequest req;
         req.chat = true;
         req.tools = c.tools;
         req.thinking = c.thinking;
+        req.ignore_eos = c.opens_thinking;
         req.stop = {c.stop};
         req.max_tokens = uint32_t(gen.size());
         std::string content, reference;
