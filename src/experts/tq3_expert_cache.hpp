@@ -95,7 +95,7 @@ public:
     // registered: the blocks live in page-locked (cudaHostRegister) memory and are DMA-ed directly, no staging copy.
     void set_prepacked(Prepacked, bool registered = false);
     // experts read from the GGUF on demand: misses come out of (and evicted experts go back to) a pinned host RAM tier
-    // Demand-only users can disable speculative device staging and always use DMA.
+    // Demand-only users disable speculative staging and use DMA. prepare() requires a bound miss stream in this mode.
     void set_host_tier(HostExpertTier * tier, bool prefetch = true);
     HostExpertTier * host_tier() const;
     // copies on another stream read tier blocks up to `done`: the tier reuses a block only after it (prefill staging)

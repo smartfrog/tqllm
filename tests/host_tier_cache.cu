@@ -48,7 +48,17 @@ static void run(int tier_blocks, int rounds, bool expect_reuse, bool prefetch = 
         MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(256) << 20,
                                [&](int l, int e) { ++samples; return payload(l, e); }, nullptr);
         cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
-        cache.set_host_tier(&tier, prefetch); cache.set_miss_stream(ms);
+        cache.set_host_tier(&tier, prefetch);
+        const auto require_unbound_rejected = [&] {
+            const auto before = cache.stats();
+            bool rejected = false;
+            try { cache.prepare(0, {0, 1}); }
+            catch (const std::logic_error &) { rejected = true; }
+            require(rejected && before.bank_builds == cache.stats().bank_builds && before.misses == cache.stats().misses,
+                    "an unbound demand-only tier is rejected before changing the cache");
+        };
+        if (!prefetch) require_unbound_rejected();
+        cache.set_miss_stream(ms);
         require(cache.split(), "the tier switches split mode on");
         std::vector<char> got(block);
         for (int r = 0; r < rounds; ++r) for (int l = 0; l < layers; ++l) {
@@ -76,7 +86,9 @@ static void run(int tier_blocks, int rounds, bool expect_reuse, bool prefetch = 
         require(size_t(samples) == cache.stats().bank_builds, "the raw source is used only to describe a new bank");
         if (!prefetch) require(cache.stats().zero_copy_items == 0 && cache.stats().miss_copies > 0,
                                "the demand-only tier transfers by DMA");
-        cache.set_miss_stream(nullptr); check(cudaStreamDestroy(ms));
+        cache.set_miss_stream(nullptr);
+        if (!prefetch) require_unbound_rejected();
+        check(cudaStreamDestroy(ms));
     }
     const auto & st = tier.stats(); const auto ix = tier.index_stats();
     std::printf("host_tier_cache: %d blocks: %d drive reads, %llu demoted, %llu tier hits, %llu fences, %llu evictions\n", tier_blocks, reads.load(),

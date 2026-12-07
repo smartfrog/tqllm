@@ -563,6 +563,8 @@ template <class B> static double slot_value(const B & bank, int j, uint64_t freq
 }
 std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids, int temporary_slots) {
     auto & s = *state_;
+    if (s.tier && !s.tier_prefetch && !s.miss_stream)
+        throw std::logic_error("mixed cache: demand-only host tier requires a bound miss stream");
     if (layer < 0 || layer >= s.layers || ids.empty()) throw std::invalid_argument("mixed cache: invalid layer or empty assignments");
     if (temporary_slots < 0 || temporary_slots > s.experts) throw std::invalid_argument("mixed cache: invalid temporary bank capacity");
     if (!s.layer_calls.empty()) ++s.layer_calls[size_t(layer)];
