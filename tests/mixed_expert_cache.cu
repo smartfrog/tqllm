@@ -150,16 +150,17 @@ static void run() {
                     "a packed bank with spare slots can load routed misses without streaming");
             selected = &cache;
         }
-        {
+        for (const int temporary_slots : {0, 2}) {
             MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
-            current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
+            if (!temporary_slots) current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
             current.prepare_for_compute(0, {0, 1, 2});
             check(cudaStreamSynchronize(nullptr));
-            const auto layout = current.bank_layout(0);
             char * actual = nullptr;
-            check(cudaMallocHost(reinterpret_cast<void **>(&actual), layout.piece[4]));
+            check(cudaMallocHost(reinterpret_cast<void **>(&actual), current.bank_layout(0).piece[4]));
+            if (temporary_slots) current.release_bank(0);
             current.set_miss_stream(misses);
-            const auto physical = current.prepare_for_compute(0, {3, 4});
+            const auto physical = current.prepare_for_compute(0, {3, 4}, temporary_slots);
+            const auto layout = current.bank_layout(0);
             check(cudaMemcpyAsync(actual, layout.dst[4] + physical[1] * layout.piece[4], layout.piece[4],
                                   cudaMemcpyDeviceToHost, nullptr));
             check(cudaStreamSynchronize(nullptr));
@@ -167,6 +168,11 @@ static void run() {
             const bool match = std::memcmp(actual, blocks[4] + down_offset, layout.piece[4]) == 0;
             check(cudaFreeHost(actual));
             require(current.stats().misses == 5 && match, "prepare_for_compute did not order a replacement upload before the read");
+            if (temporary_slots) {
+                require(current.slots(0) == temporary_slots, "prepare_for_compute did not use the temporary capacity");
+                current.release_bank(0);
+                require(current.slots(0) == slots, "temporary upload changed the planned capacity");
+            }
         }
         {
             MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
