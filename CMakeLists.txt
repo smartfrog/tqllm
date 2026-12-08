@@ -376,6 +376,9 @@ if(BUILD_TESTING)
   add_executable(test-ds41-ref tests/ds41_ref.cpp)
   target_link_libraries(test-ds41-ref PRIVATE tqllm-ds41-host tqllm)
   add_test(NAME ds41-ref COMMAND test-ds41-ref)
+  add_executable(test-ds41-route-trace tests/ds41_route_trace.cpp ${TQLLM_DS41_TRACE})
+  add_test(NAME ds41-route-replay COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ds41_route_replay.py
+    $<TARGET_FILE:test-ds41-route-trace>)
 endif()
 # chat templates and the serve session are host code: built in CPU-only builds too (tests run in the PR CI)
 add_library(tqjinja STATIC third_party/jinja/jinja/lexer.cpp third_party/jinja/jinja/parser.cpp third_party/jinja/jinja/runtime.cpp
