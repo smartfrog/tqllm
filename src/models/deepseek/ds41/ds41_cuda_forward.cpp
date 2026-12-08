@@ -312,9 +312,14 @@ void Ds41Cuda::seed_route_trace(uint32_t pos) noexcept {
     }
 }
 
-void Ds41Cuda::trace_decode_layer(int layer, int pos, const std::vector<int> &ids,
-                                 const std::vector<uint8_t> &missed, bool is_prefill) noexcept {
+std::vector<int> Ds41Cuda::prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill) {
+    if (!is_prefill && route_trace.seed_pending) seed_route_trace(pos);
+    const int l = layer - lo;
+    auto slots = bank->prepare(l, ids);
+    // prepare() has submitted the expert uploads. Record to memory while those copies can run.
+    if (!route_trace.on) return slots;
     try {
+        const auto &missed = bank->last_missed();
         uint32_t requests = 0, misses = 0;
         for (size_t i = 0; i < ids.size(); ++i) {
             const auto end = ids.begin() + i;
@@ -322,13 +327,13 @@ void Ds41Cuda::trace_decode_layer(int layer, int pos, const std::vector<int> &id
             ++requests;
             misses += missed[i];
         }
-        const int l = layer - lo;
         const size_t bytes = bank->bank_layout(l).block * misses;
         route_trace.routes(is_prefill, layer, pos, 1, bank->slots(l), requests, misses, bytes,
                            ids.data(), ids.size(), missed.data());
     } catch (const std::exception &e) {
         route_trace.disable(e.what());
     }
+    return slots;
 }
 
 void Ds41Cuda::trace_unbanked_layer(int layer, int pos, int n, const int *device_ids, bool is_prefill) noexcept {
@@ -388,7 +393,9 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             prof.chunk.waves += 1;
             prof.chunk.requested += unique.size();
         }
-        const auto slots = bank->prepare(local_layer, req_ids);
+        const auto slots = route_trace.on && (!is_prefill || route_trace.prefill)
+            ? prepare_traced_experts(layer, pos, req_ids, is_prefill)
+            : bank->prepare(local_layer, req_ids);
         const auto &missed = bank->last_missed();
         int *slot_buf = pinned_slots + size_t(local_layer) * K;
         int *asg_buf = pinned_asg + size_t(local_layer) * K;
@@ -442,8 +449,6 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             lap(Ds41Prof::expert);
         }
-        if (route_trace.on && (!is_prefill || route_trace.prefill))
-            trace_decode_layer(layer, pos, req_ids, missed, is_prefill);
         return;
     }
 
@@ -538,10 +543,10 @@ void Ds41Cuda::relay(const Ds41Cut &cut, bool send, int pos, int n) {
     relay_buffers(cut, send, pos, n, h, pre, topk_counts, topk_ids, candidates);
 }
 
-uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, float *capture, bool cancellable) {
+uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, float *capture, bool is_prefill) {
     const int H = cfg.hidden, hc = cfg.hc_mult;
     valid = false;
-    Ds41CancelGate gate{tp.get(), cancellable};
+    Ds41CancelGate gate{tp.get(), is_prefill};
     try {
         if (pos == 0) history.clear();
         if (lo == 0) {
@@ -611,7 +616,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             std::swap(h, h_next);
             lap(Ds41Prof::attn);
             prepare(w.ffn, n);
-            moe(w, l, pos, n, cancellable);
+            moe(w, l, pos, n, is_prefill);
             ds41_hc_post(y, h, post, comb, h_next, hc, H, n, s());
             std::swap(h, h_next);
             lap(Ds41Prof::expert);

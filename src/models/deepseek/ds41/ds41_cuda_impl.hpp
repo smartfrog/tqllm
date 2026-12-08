@@ -144,7 +144,10 @@ struct Ds41Cuda final : Engine {
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
     bool spec_advance() override;
     void spec_abort(int) override {
-        if (route_trace.on) route_trace.flush();
+        if (route_trace.on) {
+            route_trace.flush();
+            route_trace.seed_pending = route_trace.on;
+        }
         generated.clear();
         cached_tokens.clear();
         first_logits_ready = false;
@@ -262,15 +265,14 @@ struct Ds41Cuda final : Engine {
     void attention(const Ds41Layer &w, int layer, int pos, int n);
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill);
     void seed_route_trace(uint32_t pos) noexcept;
-    void trace_decode_layer(int layer, int pos, const std::vector<int> &ids,
-                            const std::vector<uint8_t> &missed, bool is_prefill) noexcept;
+    std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill);
     void trace_unbanked_layer(int layer, int pos, int n, const int *device_ids, bool is_prefill) noexcept;
     void trace_prefill_layer(int layer, int pos, int n, const std::vector<int> &ids,
                              const ExpertCacheStats &before) noexcept;
     void relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
                        float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand);
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
-    uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr, bool cancellable = false);
+    uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr, bool is_prefill = false);
     uint32_t prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample, uint32_t cached = 0);
     uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample);
     void finish_prefill_cancel(bool broadcast);

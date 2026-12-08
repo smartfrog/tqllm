@@ -46,7 +46,6 @@ void Ds41Cuda::validate(const uint32_t *ids, uint32_t pos, size_t n) const {
 
 uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) {
     validate(&id, pos, 1);
-    if (route_trace.seed_pending) seed_route_trace(pos);
     first_logits_ready = false;
     if (!prof.on) return forward(&id, int(pos), 1, sample, capture);
     prof.begin_chunk(cache_stats());
