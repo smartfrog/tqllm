@@ -113,6 +113,14 @@ int main() {
         check(r.error.find("rank 0") != std::string::npos && r.error.find("rank 1") != std::string::npos, "the error names both ranks");
         check(r.error.find("4096") != std::string::npos, "the error names the smallest context tried");
     }
+    {   // -fitl off: a step down from the asked context is refused, the asked context itself and a failure are not
+        using tqllm::SplitFitStep;
+        const std::string why = tqllm::split_fit_lossy_refusal(131072, {SplitFitStep::load, 65536});
+        check(why.find("131072") != std::string::npos && why.find("65536") != std::string::npos && why.find("-fitl") != std::string::npos,
+              "-fitl off: loading below the asked context is refused, naming both contexts");
+        check(tqllm::split_fit_lossy_refusal(131072, {SplitFitStep::keep, 131072}).empty(), "-fitl off: the asked context is kept");
+        check(tqllm::split_fit_lossy_refusal(131072, {SplitFitStep::fail, 4096}).empty(), "-fitl off: a failure keeps its own error");
+    }
     std::puts(failures ? "split fit: FAILED" : "split fit: OK");
     return failures ? 1 : 0;
 }

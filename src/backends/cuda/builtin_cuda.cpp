@@ -112,6 +112,8 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
         e.reset();
         cudaGetLastError();
         if (step.kind == SplitFitStep::fail) throw std::runtime_error(fit.failure(ctx));
+        if (!o.fit_lossy)  // every rank takes the same step, so every rank refuses
+            if (const std::string why = split_fit_lossy_refusal(c, step); !why.empty()) throw std::runtime_error(why);
         std::fprintf(stderr, "tqllm: fit: --split layer: every rank loads again at context %u\n", step.ctx);
         ctx = step.ctx;
     }

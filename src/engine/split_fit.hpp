@@ -34,6 +34,14 @@ struct SplitFitStep {
     uint32_t ctx = 0;      // load: the context to load at; keep: the context of the engine just loaded
 };
 
+// -fitl off: a step that would load below the asked context changes the run (a shorter context), so it is refused like
+// load_fitted's lossy changes. The error, or empty when the step may be taken.
+inline std::string split_fit_lossy_refusal(uint32_t asked, const SplitFitStep & step) {
+    if (step.kind != SplitFitStep::load || step.ctx >= asked) return {};
+    return "--split layer: does not fit as asked (context " + std::to_string(asked) + "): it would need context " +
+           std::to_string(step.ctx) + ". Ask for a smaller --context, or drop -fitl off";
+}
+
 class SplitFit {
 public:
     static constexpr uint32_t kAlign = 1024;
