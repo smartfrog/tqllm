@@ -128,6 +128,9 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     setup_experts(g, expert_budget, keep_free, tier_allowance);
     plan_layer_major(keep_free);
     synchronize();
+    route_trace.open(std::getenv("TQLLM_DS41_ROUTE_TRACE"),
+                     {cfg.n_layer, cfg.n_experts, cfg.n_experts_used, lo, hi, cfg.hidden, cfg.ff_exp},
+                     tp ? tp->rank() : -1);
 }
 
 Ds41Cuda::~Ds41Cuda() {

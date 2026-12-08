@@ -1630,6 +1630,22 @@ MixedExpertCache::BankState MixedExpertCache::bank_state(int layer) const {
     st.freq.assign(s.frequency.begin() + size_t(layer) * s.experts, s.frequency.begin() + size_t(layer + 1) * s.experts);
     return st;
 }
+MixedExpertCache::RouteState MixedExpertCache::route_state(int layer) const {
+    const auto &s = *state_;
+    const auto it = s.banks.find(layer);
+    const bool present = it != s.banks.end();
+    const int cap = present ? it->second->cap : s.cap_of(layer);
+    RouteState st{present ? it->second->ids : std::vector<int>(cap, -1),
+                  present ? it->second->ages : std::vector<uint64_t>(cap, 0),
+                  std::vector<ExpertRouteHistory>(s.experts),
+                  present ? State::expert_bytes(*it->second) : 0, !host_coherent(), s.clock};
+    for (int id = 0; id < s.experts; ++id) {
+        const size_t k = size_t(layer) * s.experts + id;
+        const uint32_t elapsed = s.layer_uses[layer] - s.heat_at[k];
+        st.history[id] = {elapsed >= 256 ? 0.f : s.heat[k], uint8_t(std::min(elapsed, 255u)), s.frequency[k]};
+    }
+    return st;
+}
 void MixedExpertCache::bank_import(int layer, const BankState & st) {
     auto & s = *state_; s.drip_quiesce(); auto & b = *s.banks.at(layer);
     if (int(st.ids.size()) != b.cap || int(st.ages.size()) != b.cap || int(st.freq.size()) != s.experts)

@@ -356,6 +356,8 @@ if(OpenMP_CXX_FOUND)
 endif()
 # DeepSeek-V4.1 host config, schema check, Engram reader and CPU reference (no CUDA).
 add_library(tqllm-ds41-host OBJECT src/models/deepseek/ds41/ds41_cpu_ref.cpp)
+set(TQLLM_DS41_TRACE src/models/deepseek/ds41/ds41_route_trace.cpp)
+set_source_files_properties(${TQLLM_DS41_TRACE} PROPERTIES COMPILE_DEFINITIONS TQLLM_COMMIT="${TQLLM_COMMIT}")
 set(TQLLM_DS41_SCHEMA src/models/deepseek/ds41/ds41_config.cpp src/models/deepseek/ds41/ds41_engram.cpp)
 if(TQLLM_CUDA)
   target_sources(tqllm PRIVATE ${TQLLM_DS41_SCHEMA})
@@ -418,7 +420,7 @@ if(TQLLM_CUDA)
   # GLM-5.3-Flash (src/models/glm/glm5next): Model dispatch opens it by its GGUF arch, so the engine is in the library; it reads
   # weights through MappedGguf, which moves here from the per-tool source lists (tqserve, tqfn-stage).
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
-  target_sources(tqllm PRIVATE src/models/deepseek/ds41/ds41_cuda.cpp src/models/deepseek/ds41/ds41_cuda_load.cpp
+  target_sources(tqllm PRIVATE ${TQLLM_DS41_TRACE} src/models/deepseek/ds41/ds41_cuda.cpp src/models/deepseek/ds41/ds41_cuda_load.cpp
     src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_kernels.cu
     src/models/deepseek/ds41/ds41_attn.cu src/models/deepseek/ds41/ds41_attn_mqa.cu)
   if(BUILD_TESTING)

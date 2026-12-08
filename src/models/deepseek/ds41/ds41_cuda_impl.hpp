@@ -3,6 +3,7 @@
 #include "ds41_cuda.hpp"
 #include "ds41_engram.hpp"
 #include "ds41_prof.hpp"
+#include "ds41_route_trace.hpp"
 #include "ds41_split.hpp"
 #include "engine.hpp"
 #include "kv_store.hpp"
@@ -143,6 +144,7 @@ struct Ds41Cuda final : Engine {
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
     bool spec_advance() override;
     void spec_abort(int) override {
+        if (route_trace.on) route_trace.flush();
         generated.clear();
         cached_tokens.clear();
         first_logits_ready = false;
@@ -207,6 +209,7 @@ struct Ds41Cuda final : Engine {
     std::vector<int> host_experts;
     std::vector<int> host_slots;
     Ds41Prof prof;
+    Ds41RouteTrace route_trace;
 
     Ds41Matrix head;
     const float *final_norm = nullptr, *window_freq = nullptr, *compressed_freq = nullptr;
@@ -257,7 +260,13 @@ struct Ds41Cuda final : Engine {
     void attention_at(const Ds41Layer &w, int layer, int pos, int n,
                       int *tk_ids, int *tk_counts, uint8_t *cand);
     void attention(const Ds41Layer &w, int layer, int pos, int n);
-    void moe(const Ds41Layer &w, int layer, int n);
+    void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill);
+    void seed_route_trace(uint32_t pos) noexcept;
+    void trace_decode_layer(int layer, int pos, const std::vector<int> &ids,
+                            const std::vector<uint8_t> &missed, bool is_prefill) noexcept;
+    void trace_unbanked_layer(int layer, int pos, int n, const int *device_ids, bool is_prefill) noexcept;
+    void trace_prefill_layer(int layer, int pos, int n, const std::vector<int> &ids,
+                             const ExpertCacheStats &before) noexcept;
     void relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
                        float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand);
     void relay(const Ds41Cut &cut, bool send, int pos, int n);

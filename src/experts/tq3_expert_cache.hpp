@@ -1,4 +1,6 @@
 #pragma once
+
+#include "expert_route_history.hpp"
 #include "weight_format.hpp"
 #include "gguf_mapped.hpp"
 #include <algorithm>
@@ -158,6 +160,15 @@ public:
         bool streamable() const { return src0 || host_tier; }
     };
     struct BankState { std::vector<int> ids; std::vector<uint64_t> ages; std::vector<uint64_t> freq; };
+    struct RouteState {
+        std::vector<int> slots;
+        std::vector<uint64_t> ages;
+        std::vector<ExpertRouteHistory> history;
+        size_t expert_bytes;
+        bool by_heat;
+        uint64_t clock;
+    };
+    RouteState route_state(int layer) const;  // host metadata only; does not wait or mutate the bank
     int slots() const;           // the largest layer's slots
     int slots(int layer) const;
     void set_layer_slots(const std::vector<int> & per_layer);  // before the first prepare; same total bytes is the caller's choice

@@ -47,6 +47,12 @@ flags:
     owner: "deepseek41"
     expiry: "2027-03-01"
     doc: "DeepSeek-V4.1: set to 1 to overlap raw GGUF expert repacking and DMA for non-tier bank misses in lots of eight experts."
+  - name: TQLLM_DS41_ROUTE_TRACE
+    kind: user
+    default: "-"
+    owner: "deepseek41"
+    expiry: "2027-03-01"
+    doc: "DeepSeek-V4.1: write a binary expert-routing trace to a new file at this path (layer split appends .rank<N>). Unset or empty disables it; use all:/path to include prefill. Replay with tools/perf/ds41_route_replay.py."
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

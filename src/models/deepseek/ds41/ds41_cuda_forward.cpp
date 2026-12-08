@@ -298,7 +298,63 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n) {
     attention_at(w, layer, pos, n, topk_ids, topk_counts, candidates);
 }
 
-void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
+void Ds41Cuda::seed_route_trace(uint32_t pos) noexcept {
+    route_trace.seed_pending = false;
+    try {
+        for (int l = lo; bank && l < hi && route_trace.on; ++l) {
+            if (local[l - lo].float_experts[0].p) continue;
+            const auto st = bank->route_state(l - lo);
+            route_trace.seed(l, pos, int(st.slots.size()), st.expert_bytes, st.by_heat, st.clock,
+                             st.slots.data(), st.ages.data(), st.history.data(), cfg.n_experts);
+        }
+    } catch (const std::exception &e) {
+        route_trace.disable(e.what());
+    }
+}
+
+void Ds41Cuda::trace_decode_layer(int layer, int pos, const std::vector<int> &ids,
+                                 const std::vector<uint8_t> &missed, bool is_prefill) noexcept {
+    try {
+        uint32_t requests = 0, misses = 0;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto end = ids.begin() + i;
+            if (std::find(ids.begin(), end, ids[i]) != end) continue;
+            ++requests;
+            misses += missed[i];
+        }
+        const int l = layer - lo;
+        const size_t bytes = bank->bank_layout(l).block * misses;
+        route_trace.routes(is_prefill, layer, pos, 1, bank->slots(l), requests, misses, bytes,
+                           ids.data(), ids.size(), missed.data());
+    } catch (const std::exception &e) {
+        route_trace.disable(e.what());
+    }
+}
+
+void Ds41Cuda::trace_unbanked_layer(int layer, int pos, int n, const int *device_ids, bool is_prefill) noexcept {
+    try {
+        host_experts.resize(size_t(n) * cfg.n_experts_used);
+        if (cudaMemcpyAsync(host_experts.data(), device_ids, host_experts.size() * sizeof(int),
+                            cudaMemcpyDeviceToHost, s()) != cudaSuccess ||
+            cudaStreamSynchronize(s()) != cudaSuccess)
+            return route_trace.disable("reading unbanked router IDs failed");
+        const auto count = uint32_t(host_experts.size());
+        route_trace.routes(is_prefill, layer, pos, n, 0, count, 0, 0, host_experts.data(), count);
+    } catch (const std::exception &e) {
+        route_trace.disable(e.what());
+    }
+}
+
+void Ds41Cuda::trace_prefill_layer(int layer, int pos, int n, const std::vector<int> &ids,
+                                  const ExpertCacheStats &before) noexcept {
+    const auto after = cache_stats();
+    const uint64_t misses = after.misses - before.misses;
+    route_trace.routes(true, layer, pos, n, bank->slots(layer - lo),
+                       uint32_t(after.hits - before.hits + misses), uint32_t(misses),
+                       after.transfer_bytes - before.transfer_bytes, ids.data(), size_t(n) * cfg.n_experts_used);
+}
+
+void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill) {
     const int H = cfg.hidden, F = cfg.ff_exp, K = cfg.n_experts_used;
     const float limit = cfg.swiglu_clamp_exp[layer];
     const float *shared_output = nullptr;
@@ -386,6 +442,8 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             lap(Ds41Prof::expert);
         }
+        if (route_trace.on && (!is_prefill || route_trace.prefill))
+            trace_decode_layer(layer, pos, req_ids, missed, is_prefill);
         return;
     }
 
@@ -403,6 +461,8 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
         ds41_swiglu_clamp_f32_to_f32(gate_f, up_f, act_f, n * K * F, limit, s());
         moe_common::expert_matvec_f32(static_cast<const float *>(m[2].p), act_f, down_f, H, F, expert_ids, n, K, true, s());
         moe_common::moe_sum(down_f, route_weights, shared_output, y, K, H, s(), n);
+        if (route_trace.on && (!is_prefill || route_trace.prefill))
+            trace_unbanked_layer(layer, pos, n, expert_ids, is_prefill);
         return;
     }
     common::f32_to_half(x, expert_input, n * H, s());
@@ -421,6 +481,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
         for (const auto &wave : waves) prof.chunk.requested += wave.ids.size();
     }
     host_slots.resize(host_experts.size());
+    const auto before = route_trace.prefill ? cache_stats() : ExpertCacheStats{};
     for (const auto &wave : waves) {
         const int first = wave.first, count = wave.tokens;
         const auto begin = host_experts.begin() + first * K;
@@ -441,6 +502,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int n) {
                             y + size_t(first) * H, K, H, s(), count);
         lap(Ds41Prof::expert);
     }
+    if (route_trace.prefill) trace_prefill_layer(layer, pos, n, host_experts, before);
 }
 
 void Ds41Cuda::relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
@@ -549,7 +611,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             std::swap(h, h_next);
             lap(Ds41Prof::attn);
             prepare(w.ffn, n);
-            moe(w, l, n);
+            moe(w, l, pos, n, cancellable);
             ds41_hc_post(y, h, post, comb, h_next, hc, H, n, s());
             std::swap(h, h_next);
             lap(Ds41Prof::expert);
@@ -814,7 +876,8 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                         moe_common::expert_matvec_f32(static_cast<const float *>(m[1].p), x, up_f, F, H, expert_ids, nd, K, false, s());
                         ds41_swiglu_clamp_f32_to_f32(gate_f, up_f, act_f, nd * K * F, limit, s());
                         moe_common::expert_matvec_f32(static_cast<const float *>(m[2].p), act_f, down_f, H, F, expert_ids, nd, K, true, s());
-                        moe_common::moe_sum(down_f, route_weights, shared_output, pf.y + size_t(d) * H, K, H, s(), nd);
+                         moe_common::moe_sum(down_f, route_weights, shared_output, pf.y + size_t(d) * H, K, H, s(), nd);
+                        if (route_trace.prefill) trace_unbanked_layer(l, wpos + d, nd, expert_ids, true);
                     }
                     lap(Ds41Prof::expert);
                 } else {
@@ -902,6 +965,7 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                     for (const auto &lot : lots) prof.chunk.requested += lot.size();
                 }
 
+                const auto before = route_trace.prefill ? cache_stats() : ExpertCacheStats{};
                 for (size_t li = 0; li < lots.size(); ++li) {
                     gate.check();
                     const auto &lot = lots[li];
@@ -981,6 +1045,7 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
                     ds41_scatter_rows_bf16(pf.batch_down_b, pf.d_asg_of, pf.down_b, a_batch, H, s());
                     lap(Ds41Prof::expert);
                 }
+                if (route_trace.prefill) trace_prefill_layer(l, wpos, n, h_all_ids, before);
                 // Deterministic reduction in fixed k = 0..K-1 order (bit-identical across bank sizes/residency).
                 moe_common::moe_sum(pf.down_b, pf.weights, cfg.n_expert_shared ? pf.y : nullptr, pf.y, K, H, s(), n);
                 }

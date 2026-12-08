@@ -46,6 +46,7 @@ void Ds41Cuda::validate(const uint32_t *ids, uint32_t pos, size_t n) const {
 
 uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) {
     validate(&id, pos, 1);
+    if (route_trace.seed_pending) seed_route_trace(pos);
     first_logits_ready = false;
     if (!prof.on) return forward(&id, int(pos), 1, sample, capture);
     prof.begin_chunk(cache_stats());
@@ -70,6 +71,10 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
         }
     }
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
+    if (route_trace.on) {
+        route_trace.flush();
+        route_trace.seed_pending = route_trace.on;
+    }
     return true;
 }
 
@@ -105,6 +110,7 @@ uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids) const {
 void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) {
     if (ids.empty()) throw std::invalid_argument("deepseek41: empty prompt");
     validate(ids.data(), 0, ids.size());
+    route_trace.seed_pending = route_trace.on;
     const uint32_t resume = compute_resume(ids);
     if (resume) {
         // Rewind logical cursor and Engram n-gram history to exact state right before `resume`.
@@ -161,6 +167,7 @@ std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
         stats[3] = elapsed_us(prefill_done, Clock::now());
         stats[4] = prefill_us;
     }
+    if (route_trace.on) route_trace.flush();
     return std::move(generated);
 }
 
