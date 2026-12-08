@@ -157,6 +157,7 @@ struct MixedExpertCache::State {
     cudaEvent_t staging_ready = nullptr, staging_alt_ready = nullptr, staging_join = nullptr;
     bool staged_misses = false;
     bool pipeline_loader_misses = false, repack_pool_unavailable = false;
+    bool loader_drip = false;  // set_loader_drip: drip_refill also serves a GGUF loader source (DS41)
     std::unique_ptr<CpuPool> repack_pool;  // persistent workers for loader repacks (no per-wave thread spawn)
     CpuPool * start_repack_pool() {
         if (!repack_pool && !repack_pool_unavailable) {
@@ -1240,7 +1241,7 @@ void MixedExpertCache::queue_refill(int layer, const std::vector<int> & ids) {
     if (layer < 0 || layer >= s.layers) return;
     std::vector<int> v;
     for (int id : ids) if (id >= 0 && id < s.experts) v.push_back(id);
-    if (!s.drip_slots) {
+    if (!s.drip_slots && !(s.loader_drip && !s.prepacked)) {  // a loader drip keeps the caller's order (DS41: prompt tail first)
         const uint64_t * f = s.frequency.data() + size_t(layer) * s.experts;
         std::stable_sort(v.begin(), v.end(), [f](int a, int b) { return f[a] > f[b]; });
     }
@@ -1250,7 +1251,8 @@ bool MixedExpertCache::refill_queued() const { return !state_->refill_queue.empt
 int MixedExpertCache::drip_refill(size_t budget) {
     auto & s = *state_;
     if (s.refill_queue.empty()) return 0;
-    if (!s.prepacked || !s.registered || s.tier) { s.refill_queue.clear(); return 0; }  // pageable or tiered source: misses only
+    if (!s.prepacked && !s.tier && s.loader_drip) return drip_from_loader(budget);
+    if (!s.prepacked || !s.registered || s.tier) { s.refill_queue.clear(); return 0; }  // pageable pack or tiered source: misses only
     if (s.drip_flying) {
         const cudaError_t q = cudaEventQuery(s.drip_done);
         if (q == cudaErrorNotReady) return 0;
@@ -1355,6 +1357,64 @@ int MixedExpertCache::drip_refill(size_t budget) {
     if (issued) { checked(cudaEventRecord(s.drip_done, s.drip)); s.drip_flying = true; recorded = true; }
     return issued;
 }
+// GGUF loader source (DS41, set_loader_drip): no pinned pack to copy from, so the queued experts take the miss path (CPU
+// repack, copies on the miss stream) into empty slots only, at least one per call. They are guesses, not uses: prepare's
+// use stamp and miss accounting are undone (age 0, frequency and heat as before, the bank's LRU stamp, counted as
+// prefetches), so a routed expert is never evicted for one. Like the pack's drip, the bank stays pending on its copies
+// until its next prepare, so full_bank() never exposes slots still being written.
+int MixedExpertCache::drip_from_loader(size_t budget) {
+    auto & s = *state_;
+    size_t used = 0; int issued = 0;
+    for (auto it = s.refill_queue.begin(); it != s.refill_queue.end() && (used < budget || !issued);) {
+        const int layer = it->first; auto & q = it->second;
+        const auto b = s.banks.find(layer);
+        if (b == s.banks.end()) { it = s.refill_queue.erase(it); continue; }
+        State::Bank & bank = *b->second;
+        const size_t per = State::expert_bytes(bank);
+        const int empty = int(std::count(bank.ids.begin(), bank.ids.end(), -1));
+        std::vector<int> batch;
+        while (!q.empty() && int(batch.size()) < empty && ((!issued && batch.empty()) || used + per * (batch.size() + 1) <= budget)) {
+            const int id = q.front(); q.pop_front();
+            if (std::find(bank.ids.begin(), bank.ids.end(), id) == bank.ids.end() &&
+                std::find(batch.begin(), batch.end(), id) == batch.end()) batch.push_back(id);
+        }
+        if (!batch.empty()) {
+            std::vector<uint64_t> freq; std::vector<float> heat; std::vector<uint32_t> heat_at;
+            for (int id : batch) {
+                const size_t k = size_t(layer) * s.experts + size_t(id);
+                freq.push_back(s.frequency[k]); heat.push_back(s.heat[k]); heat_at.push_back(s.heat_at[k]);
+            }
+            const uint32_t uses = s.layer_uses[size_t(layer)];
+            const uint32_t calls = s.layer_calls.empty() ? 0 : s.layer_calls[size_t(layer)];
+            const uint64_t touched = bank.touched;
+            const int active = s.active;
+            const auto missed = s.missed;
+            const auto counters = s.counters;
+            const auto slot = prepare(layer, batch);
+            for (size_t i = 0; i < batch.size(); ++i) {
+                const size_t k = size_t(layer) * s.experts + size_t(batch[i]);
+                s.frequency[k] = freq[i]; s.heat[k] = heat[i]; s.heat_at[k] = heat_at[i];
+                bank.ages[size_t(slot[i])] = 0;
+                bank.inflight[size_t(slot[i])] = 1;
+            }
+            s.layer_uses[size_t(layer)] = uses;
+            if (!s.layer_calls.empty()) s.layer_calls[size_t(layer)] = calls;
+            bank.touched = touched; s.active = active; s.missed = missed;
+            const uint64_t bytes = s.counters.transfer_bytes - counters.transfer_bytes;
+            s.counters.misses = counters.misses; s.counters.hits = counters.hits;
+            s.counters.refetch = counters.refetch; s.counters.refetch_bytes = counters.refetch_bytes;
+            s.counters.refetch_soon = counters.refetch_soon;
+            s.counters.pf_copy_bytes += bytes; s.prefetch_count += batch.size();
+            cudaStream_t copies = s.miss_stream ? s.miss_stream : s.stream;
+            if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
+            checked(cudaEventRecord(bank.ready, copies)); bank.pending = true;
+            used += per * batch.size(); issued += int(batch.size());
+        }
+        if (q.empty() || std::count(bank.ids.begin(), bank.ids.end(), -1) == 0) it = s.refill_queue.erase(it); else ++it;
+    }
+    return issued;
+}
+void MixedExpertCache::set_loader_drip(bool on) { state_->loader_drip = on; }
 cudaStream_t MixedExpertCache::set_miss_stream(cudaStream_t m) {
     auto & s = *state_;
     if (!m) { if (s.own_miss) checked(cudaStreamSynchronize(s.own_miss)); s.miss_stream = nullptr; s.bound = nullptr; return nullptr; }

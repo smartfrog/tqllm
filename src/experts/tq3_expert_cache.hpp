@@ -78,6 +78,7 @@ class MixedExpertCache {
     struct State;
     std::unique_ptr<State> state_;
     void prefetch_impl(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream, bool after_release);
+    int drip_from_loader(size_t budget);
 public:
     using Source = std::function<std::array<ExpertPayload, 3>(int layer, int expert)>;
     MixedExpertCache(int layers, int experts, int hidden, int ff, int slots, size_t budget_bytes, Source, cudaStream_t);
@@ -121,10 +122,13 @@ public:
     // first) and drip_refill loads them into the bank's empty slots, never over a held expert, from the registered
     // prepacked pack on its own low-priority stream: at most `budget` bytes per call, one expert per layer in turn, and
     // nothing while the previous call's copies still fly. A bank's next prepare waits for its copies. Returns the experts
-    // issued. release_bank / clear drop a layer's queue.
+    // issued. release_bank / clear drop a layer's queue. Without a pack, drip_refill drops the queue unless
+    // set_loader_drip(true) (DS41): then the queue keeps the caller's order and loads through the miss path, as guesses a
+    // routed expert outlives.
     void queue_refill(int layer, const std::vector<int> & expert_ids);
     int drip_refill(size_t budget);
     bool refill_queued() const;
+    void set_loader_drip(bool on);
     // sm_70 one card: a prepare waits for the drip batch in flight only when it reads an expert the batch writes (and
     // never evicts one), instead of every prepare of a bank the batch touches waiting on the bank's ready event
     void set_drip_slot_waits(bool on);

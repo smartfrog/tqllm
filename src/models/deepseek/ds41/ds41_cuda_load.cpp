@@ -1,11 +1,10 @@
 #include "ds41_cuda_impl.hpp"
 
+#include "debug.hpp"
 #include "dequant.hpp"
 #include "device_caps.hpp"
-#include "device_free.hpp"
-#include "ds41_expert_tier.hpp"
+#include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
-#include "host_expert_tier.hpp"
 #include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
 #include "tp_comm.hpp"
@@ -33,29 +32,19 @@ size_t elements(const GgufTensor &t) {
     return std::accumulate(t.ne.begin(), t.ne.end(), size_t(1), std::multiplies<>());
 }
 
+// Bytes of one expert in a bank; 0 for a type the routed path does not serve. Only the types with a tested decode
+// matvec and prefill MMQ are banked: another format may load and then fail on its first request.
 size_t bank_slot_bytes(const GgufTensor &t) {
     if (t.type != GGML_IQ1_S && t.type != GGML_IQ2_XXS) return 0;
     const auto *format = expert_weight_format(t.type);
     if (!format) return 0;
     const int cols = int(t.ne[0]);
-    return (format->row_bytes(cols) + format->aux_row_bytes(cols)) * t.ne[1];
+    const size_t row = format->row_bytes(cols);
+    if (!row) return 0;
+    return (row + format->aux_row_bytes(cols)) * t.ne[1];
 }
 
 }  // namespace
-
-size_t ds41_host_tier_allowance(int local_ranks) {
-    const size_t cap = ds41_host_tier_cap(std::getenv("TQLLM_DS41_HOST_TIER_MIB"));
-    if (!cap) {
-        std::fprintf(stderr, "deepseek41: host expert tier disabled (TQLLM_DS41_HOST_TIER_MIB unset or 0; the tier is opt-in)\n");
-        return 0;
-    }
-    std::ifstream meminfo("/proc/meminfo");
-    const std::string text(std::istreambuf_iterator<char>(meminfo), {});
-    const size_t allowance = ds41_host_tier_allowance(host_ram_bytes(), host_available_bytes(text), local_ranks, cap);
-    if (!allowance)
-        std::fprintf(stderr, "deepseek41: host expert tier disabled (not enough host RAM for the requested cap)\n");
-    return allowance;
-}
 
 void ds41_check(cudaError_t status, const char *what) {
     if (status != cudaSuccess)
@@ -95,8 +84,7 @@ const void *Ds41Cuda::upload(const void *src, size_t bytes) {
 }
 
 Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRange range,
-                   std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse,
-                   size_t tier_allowance)
+                   std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse), chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
       // The window for the first query must survive bulk writes for the rest of the chunk, plus slack for prefix reuse.
@@ -125,10 +113,11 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
         throw std::runtime_error("deepseek41: binding cuBLAS stream failed");
     load_weights(g);
     allocate_state();
-    setup_experts(g, expert_budget, keep_free, tier_allowance);
+    decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
+    setup_experts(g, expert_budget, keep_free);
     plan_layer_major(keep_free);
     synchronize();
-    route_trace.open(std::getenv("TQLLM_DS41_ROUTE_TRACE"),
+    route_trace.open(debug_cstr("ds41_route_trace"),
                      {cfg.n_layer, cfg.n_experts, cfg.n_experts_used, lo, hi, cfg.hidden, cfg.ff_exp},
                      tp ? tp->rank() : -1);
 }
@@ -229,7 +218,7 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
     }
 }
 
-void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free, size_t tier_allowance) {
+void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free) {
     std::vector<size_t> slot_bytes(local.size());
     std::map<std::string, const MappedGguf *> shard;
     std::vector<std::array<const MappedGguf *, 3>> layer_shards(local.size());
@@ -248,7 +237,9 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free,
             }
             const size_t bytes = bank_slot_bytes(t);
             if (fp32 || !bytes)
-                throw std::runtime_error("deepseek41: unsupported routed weight layout for " + prefix + kGlmExpertProjection[p]);
+                throw std::runtime_error("deepseek41: unsupported routed weight layout for " + prefix +
+                                         kGlmExpertProjection[p] + " (GGML type " + std::to_string(t.type) +
+                                         "; routed experts support IQ1_S and IQ2_XXS, or F32 / MXFP4 for all three projections of a layer)");
             const auto &path = t.file.empty() ? g.path : t.file;
             auto &mapping = shard[path];
             if (!mapping) {
@@ -263,23 +254,33 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free,
     if (!slot_total) return;
     // Warm MMQ runtime state before measuring free VRAM so its module allocations do not eat into keep_free.
     tqllm_cuda::mmq_warm();
-    size_t free = 0, total = 0;
-    ds41_check(cudaMemGetInfo(&free, &total), "sizing expert banks");
+    const size_t free = device_free_bytes();
     // Both first builds and rebuilds charge packed bytes only; leave their physical tails outside the slot plan.
-    constexpr size_t kMinExpertReserve = size_t(1536) << 20;
-    constexpr size_t kPrefExpertReserve = size_t(1664) << 20;
     const size_t padding = std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }) * kExpertBankMaxPadding;
-    const size_t min_reserve = std::max(keep_free, kMinExpertReserve) + padding;
-    const size_t pref_reserve = std::max(keep_free, kPrefExpertReserve) + padding;
     const size_t min_bank = slot_total * size_t(cfg.n_experts_used);
-    const size_t reserve = (!budget && free > pref_reserve + min_bank) ? pref_reserve : min_reserve;
-    const size_t available = free > reserve ? free - reserve : 0;
-    if (!budget) budget = available;
-    if (budget > available || budget < min_bank)
+    const auto decision = ds41_choose_expert_budget(free, keep_free, padding, min_bank, budget);
+    if (!decision.fits)
         throw std::runtime_error("deepseek41: out of memory for expert banks (reduce --context or change --split-at)");
-    const auto plan = expert_layer_slots(budget, slot_bytes, std::vector<double>(local.size()),
-                                         cfg.n_experts_used, cfg.n_experts);
+    budget = decision.budget;
+
+    // Optional per-layer slot weights fitted from a route trace ("<model>.slots" beside the GGUF).
+    std::vector<double> spread(local.size(), 0.0);
+    std::vector<double> weights;
+    try {
+        weights = ds41_slot_weights(layer_slots_text(nullptr, g.path), cfg.n_layer);
+    } catch (const std::invalid_argument &e) {
+        throw std::invalid_argument(std::string(e.what()) + " in " + g.path + ".slots");
+    }
+    if (!weights.empty()) {
+        for (int l = lo; l < hi; ++l)
+            if (slot_bytes[size_t(l - lo)] > 0) spread[size_t(l - lo)] = weights[size_t(l)];
+    }
+    const auto plan = expert_layer_slots(budget, slot_bytes, spread, cfg.n_experts_used, cfg.n_experts);
     expert_bytes = plan.bytes + padding;
+    layer_slot_bytes = std::move(slot_bytes);
+    peer_drip_bytes = size_t(kDs41PeerDripExperts) * *std::max_element(layer_slot_bytes.begin(), layer_slot_bytes.end());
+    layer_planned_slots = plan.slots;
+    res_slot_cache.resize(local.size());
     const int max_slots = *std::max_element(plan.slots.begin(), plan.slots.end());
     const MixedExpertCache::Source source = [this, layer_shards = std::move(layer_shards)](int l, int expert) {
         const std::string prefix = "blk." + std::to_string(l + lo) + ".";
@@ -294,108 +295,51 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free,
     for (int &cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
     bank->set_miss_stream(miss_stream.get());
-    if (const char *pipeline = std::getenv("TQLLM_DS41_LOADER_MISS_PIPELINE"); pipeline && std::strcmp(pipeline, "1") == 0)
-        bank->set_loader_miss_pipeline(true);
-    if (plan.bytes < slot_total * size_t(cfg.n_experts))
-        setup_expert_tier(slot_bytes, plan.slots, source, tier_allowance);
-    else
-        std::fprintf(stderr, "deepseek41: layers %d..%d, host expert tier disabled (all experts fit in VRAM)\n", lo, hi - 1);
+    // Overlap CPU GGUF expert repacking with the PCIe copies of earlier misses on the miss stream.
+    bank->set_loader_miss_pipeline(true);
+    // lent banks come back with their hottest experts; the rest drip in while the ranks wait on each other or idle
+    bank->set_loader_drip(true);
     std::fprintf(stderr, "deepseek41: layers %d..%d, expert banks up to %d/%d slots (%.2f GiB planned)\n",
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
 }
 
-void Ds41Cuda::setup_expert_tier(const std::vector<size_t> &slot_bytes, const std::vector<int> &slots,
-                                const MixedExpertCache::Source &source, size_t allowance) {
-    const auto disabled = [&](const char *reason) {
-        std::fprintf(stderr, "deepseek41: layers %d..%d, host expert tier disabled (%s; %.2f GiB rank allowance)\n",
-                     lo, hi - 1, reason, double(allowance) / (size_t(1) << 30));
+Ds41WorkShape Ds41Cuda::work_shape() const {
+    return {
+        cfg.hidden, cfg.hc_mult, cfg.ff_exp, cfg.n_experts_used, cfg.n_experts,
+        cfg.head_dim, cfg.n_heads, cfg.q_lora_rank, cfg.o_groups, cfg.o_lora_rank,
+        cfg.indexer_heads, cfg.indexer_top_k, block_stride,
+        bank ? bank->slots() : 0, chunk,
     };
-    const size_t bytes = ds41_host_tier_bytes(allowance, slot_bytes, slots, cfg.n_experts);
-    if (!bytes) {
-        if (!allowance) return;  // ds41_host_tier_allowance() already reported why the tier is off
-        return disabled("a size class cannot hold one bank wave");
-    }
-    int device = 0, integrated = 0;
-    ds41_check(cudaGetDevice(&device), "finding CUDA device for the host expert tier");
-    ds41_check(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device), "checking for shared device memory");
-    if (integrated) return disabled("shared device memory");
-    void *pinned = nullptr;
-    if (cudaMallocHost(&pinned, bytes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return disabled("pinned allocation failed");
-    }
-    Ds41HostAllocation owned(pinned);
-    try {
-        auto tier = std::make_unique<HostExpertTier>(int(local.size()), cfg.n_experts, slot_bytes,
-            static_cast<char *>(pinned), bytes, [this, source](int layer, int expert, char *dst) {
-                const auto payload = source(layer, expert);
-                for (int p = 0; p < 3; ++p) {
-                    const int rows = p == 2 ? cfg.hidden : cfg.ff_exp, cols = p == 2 ? cfg.ff_exp : cfg.hidden;
-                    const auto *format = expert_weight_format(payload[p].type);
-                    const size_t data = format->row_bytes(cols) * rows;
-                    const size_t aux = format->aux_row_bytes(cols) * rows;
-                    Mat mat;
-                    if (!format->load_into(payload[p].bytes.data, payload[p].bytes.size, rows, cols,
-                                           dst, data, dst + data, aux, mat))
-                        throw std::logic_error("deepseek41: expert loader refused the host tier layout");
-                    dst += data + aux;
-                }
-            }, 4);
-        bank->set_host_tier(tier.get(), /*prefetch=*/false);
-        expert_tier = std::move(tier);
-        expert_tier_memory = std::move(owned);
-    } catch (const std::bad_alloc &) {
-        return disabled("tier metadata allocation failed");
-    }
-    std::fprintf(stderr, "deepseek41: layers %d..%d, host expert tier %.2f GiB (%d blocks, %d size classes)\n",
-                 lo, hi - 1, double(bytes) / (size_t(1) << 30), expert_tier->blocks(), expert_tier->classes());
+}
+
+size_t Ds41Cuda::work_bytes_for(int w) const {
+    const size_t batch_cap = std::min<size_t>(size_t(kDs41BatchAssign), size_t(w) * size_t(cfg.n_experts_used));
+    const size_t mq_x_b = (cfg.hidden % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), cfg.hidden) : 0;
+    const size_t mq_a_b = (cfg.ff_exp % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), cfg.ff_exp) : 0;
+    return ds41_prefill_work_bytes(work_shape(), w, mq_x_b, mq_a_b);
 }
 
 void Ds41Cuda::plan_layer_major(size_t keep_free) {
     if (!bank) return;
-    constexpr size_t kMinPlanMargin = size_t(384) << 20;
-    constexpr size_t kAllocSlack = size_t(32) << 20;  // cudaMalloc granularity across ~35 persistent buffers
-    size_t free = 0, total = 0;
-    ds41_check(cudaMemGetInfo(&free, &total), "sizing layer-major prefill");
-    // Expert banks are allocated lazily on first use, so subtract their full planned footprint.
+    const size_t free = device_free_bytes();
+    // Expert banks are allocated lazily on first use, so subtract their full planned footprint,
+    // then add the bytes we can temporarily borrow via BankLedger during layer-major prefill.
     const size_t post_bank = free > expert_bytes ? free - expert_bytes : 0;
-    const size_t margin = std::max(keep_free, kMinPlanMargin);
-    if (post_bank <= margin) {
-        if (!tp) std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill disabled (%.2f GiB post-bank <= %.2f GiB margin)\n",
-                              lo, hi - 1, double(post_bank) / (size_t(1) << 30), double(margin) / (size_t(1) << 30));
-        return;
+    const size_t margin = std::max(keep_free, kDs41PrefillMargin);
+    const size_t free_headroom = post_bank > margin ? post_bank - margin : 0;
+
+    std::vector<size_t> planned_bank_bytes(local.size(), 0);
+    size_t max_temp_bank = 0;
+    for (size_t l = 0; l < local.size(); ++l) {
+        if (!layer_slot_bytes[l] || !layer_planned_slots[l]) continue;
+        planned_bank_bytes[l] = layer_slot_bytes[l] * size_t(layer_planned_slots[l]);
+        const int temp_slots = std::min(layer_planned_slots[l], temp_bank_slots());
+        max_temp_bank = std::max(max_temp_bank, layer_slot_bytes[l] * size_t(temp_slots) + kExpertBankMaxPadding);
     }
-    const size_t avail = post_bank - margin;
-    const size_t H = size_t(cfg.hidden), hc = size_t(cfg.hc_mult), F = size_t(cfg.ff_exp), K = size_t(cfg.n_experts_used);
-    const size_t D = size_t(cfg.head_dim), heads = size_t(cfg.n_heads), E = size_t(cfg.n_experts);
-    const size_t max_slots = size_t(bank->slots());
-    const size_t per_tok =
-        (hc * H + H) * sizeof(float) + H * sizeof(__half) +
-        K * H * sizeof(__nv_bfloat16) +
-        (hc + hc + hc * hc + hc * (2 + hc)) * sizeof(float) +
-        (size_t(cfg.q_lora_rank) + D + E + size_t(cfg.indexer_heads)) * sizeof(float) +
-        K * (sizeof(int) + sizeof(float)) +
-        size_t(cfg.indexer_top_k + 1) * sizeof(int) + size_t(block_stride);
-    const int max_win = int((std::min<size_t>(capacity, size_t(kDs41PrefillMax)) / size_t(chunk)) * size_t(chunk));
-    auto work_bytes = [&](int w) -> size_t {
-        const size_t batch_cap = std::min<size_t>(size_t(kDs41BatchAssign), size_t(w) * K);
-        const size_t attn_s = std::min<size_t>(size_t(w), size_t(kDs41AttnChunk));
-        const size_t mq_x_b = (H % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), int(H)) : 0;
-        const size_t mq_a_b = (F % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), int(F)) : 0;
-        const size_t attn_bytes =
-            attn_s * (size_t(2) * heads * D + size_t(cfg.o_groups) * size_t(cfg.o_lora_rank) +
-                      (heads * D / size_t(cfg.o_groups)) + size_t(cfg.o_lora_rank)) * sizeof(float);
-        const size_t batch_bytes =
-            batch_cap * (H * 4 + F * 6 + 2 * sizeof(int)) + mq_x_b + mq_a_b +
-            (max_slots + batch_cap) * sizeof(int2) + max_slots * sizeof(int) +
-            max_slots * std::min<size_t>(size_t(w), batch_cap) * sizeof(int);
-        return size_t(w) * per_tok + batch_bytes + attn_bytes + kAllocSlack;
-    };
-    int mine = 0;
-    for (int w = max_win; w >= 2 * chunk; w -= chunk) {
-        if (work_bytes(w) <= avail) { mine = w; break; }
-    }
-    pf_window = mine;
+    const size_t borrowable = ds41_borrowable_bank_bytes(planned_bank_bytes, max_temp_bank);
+    const size_t avail = free_headroom + borrowable;
+    const int max_win = int(std::min<size_t>(capacity, size_t(kDs41PrefillMax)));
+    pf_window = ds41_choose_prefill_window(avail, max_win, chunk, [this](int w) { return work_bytes_for(w); });
     if (!tp) {
         if (pf_window >= 2 * chunk)
             std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill window %d tokens (MMQ grouped experts)\n",
@@ -511,8 +455,7 @@ std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg,
 
 std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context, LayerRange range,
                                         std::shared_ptr<TpComm> comm, size_t budget, bool quant,
-                                        size_t keep_free, size_t *planned_experts, bool prompt_reuse,
-                                        std::optional<size_t> tier_allowance) {
+                                        size_t keep_free, size_t *planned_experts, bool prompt_reuse) {
     require_mma("DeepSeek-V4.1 (CUDA engine)");
     ds41_validate_schema(g, cfg);
     const double limit = g.num("deepseek41.context_length", 1048576);
@@ -523,9 +466,8 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
         throw std::invalid_argument("deepseek41: geometry is outside the CUDA kernel limits");
     if (quant && (cfg.head_dim % 32 || cfg.indexer_head_dim % 32 || (cfg.n_heads / cfg.o_groups * cfg.head_dim) % 32))
         throw std::invalid_argument("deepseek41: CUDA activation quantization requires 32-element alignment");
-    const size_t allowance = tier_allowance ? *tier_allowance : ds41_host_tier_allowance(comm ? comm->local_ranks() : 1);
     auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant,
-                                             keep_free, prompt_reuse, allowance);
+                                             keep_free, prompt_reuse);
     if (planned_experts) *planned_experts = engine->expert_bytes;
     return engine;
 }
@@ -546,6 +488,21 @@ void ds41_set_prefill_window(Engine &engine, int window) {
     if (ds->pf_window >= 2 * ds->chunk)
         std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill window %d tokens (MMQ grouped experts)\n",
                      ds->lo, ds->hi - 1, ds->pf_window);
+}
+
+void ds41_force_prefill_borrow(Engine &engine, bool on, int temp_slots) {
+    auto *ds = dynamic_cast<Ds41Cuda *>(&engine);
+    if (!ds) throw std::logic_error("deepseek41: ds41_force_prefill_borrow called on non-ds41 engine");
+    ds->force_borrow = on;
+    ds->force_temp_slots = std::max(0, temp_slots);
+}
+
+int ds41_bank_capacity(const Engine &engine, int layer) {
+    const auto *ds = dynamic_cast<const Ds41Cuda *>(&engine);
+    if (!ds) throw std::logic_error("deepseek41: ds41_bank_capacity called on non-ds41 engine");
+    const int l = layer - ds->lo;
+    if (!ds->bank || l < 0 || layer >= ds->hi || !ds->bank->bank_ready(l)) return 0;
+    return ds->bank->slots(l);
 }
 
 }  // namespace tqllm

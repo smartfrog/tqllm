@@ -42,7 +42,7 @@
 using namespace tqllm;
 
 #ifdef DS41_TEST_CUDA
-void test_cuda_expert_tier(const std::string &fixture_path);
+int ds41_cuda_serve_tests(const std::string &iq_path);  // ds41_cuda_serve.cpp
 #endif
 
 namespace {
@@ -1743,7 +1743,7 @@ void test_cuda_split_mixed_engine(const std::string &path, const std::string &di
             Model model(id == 0 ? other : path, "", 96, 1, options);
         } catch (const std::runtime_error &e) {
             const std::string error = e.what();
-            return error.find(" runs build ") != std::string::npos && error.find("/ds41-v2") != std::string::npos;
+            return error.find(" runs build ") != std::string::npos && error.find("/ds41-v3") != std::string::npos;
         }
         return false;
     };
@@ -1778,9 +1778,9 @@ int main() {
     ds41_validate_schema(g, cfg);
 #ifdef DS41_TEST_CUDA
     test_cuda_parity(g, cfg);
-    test_cuda_expert_tier(write_2shard_ds41_fixture<true, true, false, true>(tmp_dir, big_mult));
     const std::string iq_path = test_cuda_expert_budgets(tmp_dir, big_mult);
     test_cuda_cancel_and_progress(iq_path);
+    g_failures += ds41_cuda_serve_tests(iq_path);
     test_cuda_prefix_cache(iq_path);
     test_cuda_prefix_ring_wrap(iq_path);
     test_cuda_prefix_options(iq_path);

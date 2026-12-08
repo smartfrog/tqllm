@@ -1,0 +1,208 @@
+// Pure CPU tests for DeepSeek-V4.1 VRAM budget, bank borrowing, and hot-preserving prefill lot planning.
+#include "ds41_plan.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+int failures = 0;
+
+void check(bool ok, const char *what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+void test_budget_and_window() {
+    using namespace tqllm;
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr size_t GiB = size_t(1) << 30;
+
+    // 24 GB GPU after dense weights + KV: ~19 GiB free, 768 MiB keep_free, 9 MiB padding, 1 GiB min_bank.
+    const auto d = ds41_choose_expert_budget(19 * GiB, 768 * MiB, 9 * MiB, 1 * GiB, 0);
+    check(d.fits, "24 GB rank fits expert budget");
+    check(d.reserve == 768 * MiB + 9 * MiB, "decode reserve uses keep_free + padding (no permanent prefill holdback)");
+    check(d.budget == 19 * GiB - (768 * MiB + 9 * MiB), "extra VRAM goes into decode expert slots");
+
+    // Small keep_free floors at kDs41MinDecodeReserve (384 MiB).
+    const auto d_low = ds41_choose_expert_budget(4 * GiB, 64 * MiB, 4 * MiB, 512 * MiB, 0);
+    check(d_low.fits && d_low.reserve == kDs41MinDecodeReserve + 4 * MiB, "decode reserve floors at 384 MiB + padding");
+
+    // Insufficient VRAM fails cleanly.
+    const auto d_oom = ds41_choose_expert_budget(1 * GiB, 768 * MiB, 4 * MiB, 512 * MiB, 0);
+    check(!d_oom.fits, "budget below min_bank reports !fits");
+
+    // Borrowable bytes across 20 layers of 850 MiB each (temp bank ~240 MiB): lends up to 10 layers.
+    const std::vector<size_t> bank_b(20, 850 * MiB);
+    const size_t borrowable = ds41_borrowable_bank_bytes(bank_b, 240 * MiB);
+    check(borrowable == 10 * 850 * MiB - 240 * MiB, "borrowable bytes allow up to half of banks minus temp bank");
+
+    // Prefill window reaches full 4096 when borrowable headroom covers it.
+    Ds41WorkShape shape;
+    shape.hidden = 5120;
+    shape.hc_mult = 4;
+    shape.ff_exp = 2304;
+    shape.top_k = 6;
+    shape.n_experts = 384;
+    shape.head_dim = 512;
+    shape.n_heads = 32;
+    shape.q_lora_rank = 1536;
+    shape.o_groups = 4;
+    shape.o_lora_rank = 512;
+    shape.indexer_heads = 64;
+    shape.indexer_top_k = 2048;
+    shape.block_stride = 256;
+    shape.max_slots = 128;
+    const int win = ds41_choose_prefill_window(borrowable, 4096, 64, [&](int w) {
+        return ds41_prefill_work_bytes(shape, w, 64 * MiB, 32 * MiB);
+    });
+    check(win == 4096, "prefill window reaches 4096 with bank borrowing");
+
+    // Tight headroom picks a smaller multiple of chunk, or 0 below 2*chunk.
+    const int tiny = ds41_choose_prefill_window(1 * MiB, 4096, 64, [&](int w) {
+        return ds41_prefill_work_bytes(shape, w, 64 * MiB, 32 * MiB);
+    });
+    check(tiny == 0, "tiny headroom disables layer-major prefill");
+}
+
+void test_unbuilt_borrow_selection() {
+    using namespace tqllm;
+    const std::vector<size_t> planned{100, 100, 100, 100, 100};
+    const std::vector<uint8_t> built{1, 1, 0, 0, 0};
+    const auto picked = ds41_select_unbuilt_borrow(planned, built, 180);
+    check(picked.size() == 2 && picked[0] == 4 && picked[1] == 3,
+          "cold-start borrow selects unbuilt layers from highest layer downward");
+}
+
+void test_hot_preserving_prefill_lots() {
+    using namespace tqllm;
+    // 20 experts, bank has 8 slots. Experts 0..7 are currently resident.
+    // Prompt tail (asg >= 100) hits experts 0..3 (resident) and 16..19 (missed) heavily.
+    // Cold misses are 8..15 (only hit early in prompt).
+    const int E = 20, slots_bank = 8, batch_cap = 1024;
+    std::vector<std::vector<int>> buckets(static_cast<size_t>(E));
+    for (int e = 0; e < 4; ++e) buckets[size_t(e)] = {10, 110, 120, 130};   // hot resident
+    for (int e = 4; e < 8; ++e) buckets[size_t(e)] = {12};                  // cold resident
+    for (int e = 8; e < 16; ++e) buckets[size_t(e)] = {20, 21};             // cold misses
+    for (int e = 16; e < 20; ++e) buckets[size_t(e)] = {105, 115, 125};     // hot misses (prompt tail)
+
+    std::vector<uint8_t> res(size_t(E), 0);
+    for (int e = 0; e < 8; ++e) res[size_t(e)] = 1;
+
+    const auto plan = ds41_plan_prefill_lots(buckets, 100, res, slots_bank, batch_cap, /*borrowed=*/false);
+    check(!plan.lots.empty(), "non-borrowed plan emits lots");
+    check(plan.tail_hot.size() == 8, "tail_hot tracks top slots_bank experts");
+    // Every active expert appears exactly once across all lots.
+    std::set<int> seen;
+    for (const auto &lot : plan.lots) {
+        check(int(lot.size()) <= slots_bank, "lot never exceeds bank slots");
+        for (int e : lot) check(seen.insert(e).second, "each active expert scheduled exactly once");
+    }
+    check(int(seen.size()) == E, "all active experts scheduled");
+    // First lot is resident experts (zero misses); last lot contains the hot prompt-tail misses (16..19).
+    for (int e : plan.lots.front()) check(res[size_t(e)] == 1, "first lot runs resident experts");
+    const auto &last = plan.lots.back();
+    for (int e = 16; e < 20; ++e)
+        check(std::find(last.begin(), last.end(), e) != last.end(), "hot prompt-tail misses land in final lot");
+    // Cold-miss lots are capped below slots_bank so hot resident experts (0..3) are never evicted.
+    for (size_t i = 1; i + 1 < plan.lots.size(); ++i)
+        check(int(plan.lots[i].size()) <= slots_bank - 4, "cold-miss lots leave room for hot resident set");
+
+    // Borrowed layer respects temp_slots cap and records tail_hot.
+    const auto bplan = ds41_plan_prefill_lots(buckets, 100, res, slots_bank, batch_cap, /*borrowed=*/true, /*temp_slots=*/4);
+    check(!bplan.lots.empty(), "borrowed plan emits lots");
+    for (const auto &lot : bplan.lots) check(int(lot.size()) <= 4, "borrowed lot respects temp_slots");
+    check(bplan.tail_hot.size() == 8, "borrowed plan records tail_hot for refill");
+}
+
+void test_merge_refill() {
+    using namespace tqllm;
+    const auto merged = ds41_merge_refill_experts({10, 11, 12}, {11, 5, 6, 10, 7}, 5);
+    const std::vector<int> want{10, 11, 12, 5, 6};
+    check(merged == want, "refill merge prioritizes tail_hot then prev_hot without duplicates");
+}
+
+// The borrow that owns the hot lists is moved after the ledger is built (spec_prefill_begin assigns it into the
+// session): the ledger callbacks must still see the lists the prefill writes later (ASan: no use after scope).
+void test_ledger_survives_moved_borrow() {
+    using namespace tqllm;
+    struct Borrow {
+        std::unique_ptr<BankLedger> ledger;
+        std::shared_ptr<Ds41BorrowHot> hot = std::make_shared<Ds41BorrowHot>();
+    };
+    std::vector<int> banks{0, 1, 2};
+    std::map<int, std::vector<int>> reloaded;
+    auto make = [&] {
+        Borrow b;
+        Ds41BankHooks h;
+        h.lru_layers = [&] { return banks; };
+        h.bank_bytes = [](int) { return size_t(100); };
+        h.free_bytes = [&] { return size_t(1000) - banks.size() * 100; };
+        h.hot_residents = [](int l) { return std::vector<int>{l * 10, l * 10 + 1}; };
+        h.release_bank = [&](int l) { banks.erase(std::find(banks.begin(), banks.end(), l)); };
+        h.refill_cap = [](int) { return 3; };
+        h.reload = [&](int l, const std::vector<int> &experts) {
+            reloaded[l] = experts;
+            return true;
+        };
+        b.ledger = std::make_unique<BankLedger>(ds41_ledger_ops(b.hot, std::move(h)));
+        return b;
+    };
+    Borrow session;
+    session = make();  // move assignment: the temporary dies here
+    const auto lent = session.ledger->borrow(150, BorrowMode::Auto, 0, 0);
+    check(lent.size() == 2 && lent[0] == 0 && lent[1] == 1, "ledger lends the two least recently used banks");
+    session.hot->tail[1] = {7, 11};  // written by the prefill after the move
+    session.ledger->buffers_released();
+    session.ledger->refill();
+    check(reloaded[0] == std::vector<int>({0, 1}), "refill reloads the saved residents of a lent bank");
+    check(reloaded[1] == std::vector<int>({7, 11, 10}), "refill puts the prompt-tail experts first, then saved ones");
+}
+
+void test_slot_weights() {
+    using namespace tqllm;
+    check(ds41_slot_weights("1,3,2", 3) == std::vector<double>({1, 3, 2}), "slot weights keep their ratios (no scaling)");
+    check(ds41_slot_weights("1,3", 3).empty(), "a weight line for another layer count is ignored");
+    check(ds41_slot_weights("", 3).empty(), "no file: no weights");
+    check(ds41_slot_weights("1,0,2", 3) == std::vector<double>({1, 1, 2}), "a zero weight counts as one");
+    for (const char *bad : {"1,3,", "1,x,2", "1,inf,2", "1,nan,2", "1,-2,2"}) {
+        bool named = false;
+        try {
+            (void)ds41_slot_weights(bad, 3);
+        } catch (const std::invalid_argument &e) {
+            named = std::string(e.what()).find("slot weight") != std::string::npos;
+        }
+        check(named, "a malformed or non-finite slot weight is refused with a clear error");
+    }
+}
+
+void test_tail_hot_across_windows() {
+    using namespace tqllm;
+    const std::vector<int> first{1, 2, 3, 4};
+    check(ds41_update_tail_hot(first, {9, 8}, kDs41PlanTailTokens, 4) == std::vector<int>({9, 8}),
+          "a full-tail window replaces the earlier ranking");
+    check(ds41_update_tail_hot(first, {9, 2}, 1, 4) == std::vector<int>({9, 2, 1, 3}),
+          "a short last window keeps the earlier prompt tail behind its own experts");
+    check(ds41_update_tail_hot({}, {5}, 1, 4) == std::vector<int>({5}), "first window starts the ranking");
+}
+}  // namespace
+
+int main() {
+    test_budget_and_window();
+    test_unbuilt_borrow_selection();
+    test_hot_preserving_prefill_lots();
+    test_merge_refill();
+    test_ledger_survives_moved_borrow();
+    test_tail_hot_across_windows();
+    test_slot_weights();
+    if (failures) return 1;
+    std::puts("ds41_plan: ok");
+    return 0;
+}

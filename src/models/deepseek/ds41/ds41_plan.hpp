@@ -1,0 +1,327 @@
+#pragma once
+
+// Pure CPU planning and placement rules for DeepSeek-V4.1 CUDA (no CUDA headers):
+// - Expert bank VRAM budget and layer-major prefill window sizing.
+// - Bank-borrow deficit calculation for on-demand prefill workspace allocation.
+// - Post-prefill hot-expert-preserving lot packing (exact: output is invariant to lot order).
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "expert_bank_plan.hpp"
+
+namespace tqllm {
+
+inline constexpr int kDs41PlanChunk = 64;
+inline constexpr int kDs41PlanAttnChunk = 256;
+inline constexpr int kDs41PlanPrefillMax = 4096;
+inline constexpr int kDs41PlanBatchAssign = 4096;
+inline constexpr int kDs41PlanTailTokens = 256;
+inline constexpr int kDs41TempBankSlots = 48;
+inline constexpr int kDs41RefillSeedSlots = 16;
+inline constexpr int kDs41PeerDripExperts = 8;
+inline constexpr int kDs41IdleDrainMs = 250;  // drain_idle's refill budget between requests
+inline constexpr size_t kDs41MinDecodeReserve = size_t(384) << 20;
+inline constexpr size_t kDs41PrefillMargin = size_t(384) << 20;
+inline constexpr size_t kDs41BorrowSpare = size_t(256) << 20;
+inline constexpr size_t kDs41AllocSlack = size_t(32) << 20;
+
+struct Ds41WorkShape {
+    int hidden = 0;
+    int hc_mult = 0;
+    int ff_exp = 0;
+    int top_k = 0;
+    int n_experts = 0;
+    int head_dim = 0;
+    int n_heads = 0;
+    int q_lora_rank = 0;
+    int o_groups = 1;
+    int o_lora_rank = 0;
+    int indexer_heads = 0;
+    int indexer_top_k = 0;
+    int block_stride = 0;
+    int max_slots = 0;
+    int chunk = kDs41PlanChunk;
+};
+
+// Device bytes needed by Ds41PrefillWork for a layer-major window of `w` tokens.
+inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x_bytes, size_t mq_a_bytes) {
+    if (w <= 0) return 0;
+    const size_t H = size_t(s.hidden), hc = size_t(s.hc_mult), F = size_t(s.ff_exp), K = size_t(s.top_k);
+    const size_t D = size_t(s.head_dim), heads = size_t(s.n_heads), E = size_t(s.n_experts);
+    const size_t max_slots = size_t(std::max(0, s.max_slots));
+    const size_t per_tok =
+        (hc * H + H) * sizeof(float) + H * 2 +  // __half
+        K * H * 2 +                              // __nv_bfloat16
+        (hc + hc + hc * hc + hc * (2 + hc)) * sizeof(float) +
+        (size_t(s.q_lora_rank) + D + E + size_t(s.indexer_heads)) * sizeof(float) +
+        K * (sizeof(int) + sizeof(float)) +
+        size_t(s.indexer_top_k + 1) * sizeof(int) + size_t(s.block_stride);
+    const size_t batch_cap = std::min<size_t>(size_t(kDs41PlanBatchAssign), size_t(w) * K);
+    const size_t attn_s = std::min<size_t>(size_t(w), size_t(kDs41PlanAttnChunk));
+    const size_t attn_bytes =
+        attn_s * (size_t(2) * heads * D + size_t(s.o_groups) * size_t(s.o_lora_rank) +
+                  (heads * D / size_t(std::max(1, s.o_groups))) + size_t(s.o_lora_rank)) * sizeof(float);
+    const size_t batch_bytes =
+        batch_cap * (H * 4 + F * 6 + 2 * sizeof(int)) + mq_x_bytes + mq_a_bytes +
+        (max_slots + batch_cap) * 8 + max_slots * sizeof(int) +  // int2 = 8 bytes
+        max_slots * std::min<size_t>(size_t(w), batch_cap) * sizeof(int);
+    return size_t(w) * per_tok + batch_bytes + attn_bytes + kDs41AllocSlack;
+}
+
+struct Ds41BudgetDecision {
+    size_t budget = 0;
+    size_t reserve = 0;
+    bool fits = false;
+};
+
+// Choose expert bank byte budget from currently free VRAM.
+// When bank borrowing is enabled for layer-major prefill, only the decode reserve (keep_free / 384 MiB + padding)
+// is kept outside the banks, maximizing resident decode expert slots; prefill borrows banks temporarily when needed.
+inline Ds41BudgetDecision ds41_choose_expert_budget(size_t free_bytes, size_t keep_free, size_t padding,
+                                                    size_t min_bank, size_t explicit_budget) {
+    const size_t reserve = std::max(keep_free, kDs41MinDecodeReserve) + padding;
+    const size_t available = free_bytes > reserve ? free_bytes - reserve : 0;
+    const size_t budget = explicit_budget ? explicit_budget : available;
+    const bool fits = budget <= available && budget >= min_bank;
+    return {budget, reserve, fits};
+}
+
+// Maximum device bytes we can reclaim during prefill by lending up to half of the banked layers
+// (keeping at least one layer unborrowed and leaving room for one temporary bank of `temp_slots`).
+inline size_t ds41_borrowable_bank_bytes(const std::vector<size_t> &bank_bytes, size_t max_temp_bank_bytes) {
+    std::vector<size_t> active;
+    active.reserve(bank_bytes.size());
+    for (size_t b : bank_bytes)
+        if (b > 0) active.push_back(b);
+    if (active.size() < 2) return 0;
+    std::sort(active.begin(), active.end(), std::greater<size_t>());
+    const size_t max_lend = std::max<size_t>(1, active.size() / 2);
+    size_t sum = 0;
+    for (size_t i = 0; i < max_lend; ++i) sum += active[i];
+    return sum > max_temp_bank_bytes ? sum - max_temp_bank_bytes : 0;
+}
+
+// Pick the largest layer-major prefill window in [2 * chunk, max_win] fitting within `avail_bytes`.
+inline int ds41_choose_prefill_window(size_t avail_bytes, int max_win, int chunk,
+                                      const std::function<size_t(int)> &work_bytes) {
+    if (chunk <= 0 || max_win < 2 * chunk) return 0;
+    const int top = (max_win / chunk) * chunk;
+    for (int w = top; w >= 2 * chunk; w -= chunk) {
+        if (work_bytes(w) <= avail_bytes) return w;
+    }
+    return 0;
+}
+
+// Choose unbuilt layers to keep bankless during a cold-start prefill so lazy full-bank allocations
+// do not exhaust VRAM while pf_work is alive. Picks from the highest layer downward.
+inline std::vector<int> ds41_select_unbuilt_borrow(const std::vector<size_t> &planned_bytes,
+                                                   const std::vector<uint8_t> &built,
+                                                   size_t need_release) {
+    std::vector<int> picked;
+    if (!need_release) return picked;
+    size_t got = 0;
+    for (int l = int(planned_bytes.size()) - 1; l >= 0 && got < need_release; --l) {
+        if (built[size_t(l)] || !planned_bytes[size_t(l)]) continue;
+        picked.push_back(l);
+        got += planned_bytes[size_t(l)];
+    }
+    return picked;
+}
+
+struct Ds41PrefillLots {
+    std::vector<std::vector<int>> lots;
+    std::vector<int> tail_hot;  // top routed experts ordered hottest-first (prompt tail, then total count)
+};
+
+// Plan per-layer prefill expert lots:
+// - Computes post-prefill priority (prompt-tail assignments first, then total assignments).
+// - On a non-borrowed bank: runs already-resident experts first (0 misses), streams cold misses in capped lots
+//   that preserve the hot resident set from eviction, and runs hot misses LAST so the bank exits prefill holding
+//   the hottest prompt-tail experts for decode.
+// - On a borrowed bank: packs all active experts into lots of at most `temp_slots` (for a temporary bank).
+inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>> &buckets,
+                                              int tail_start_asg,
+                                              const std::vector<uint8_t> &is_resident,
+                                              int slots_bank,
+                                              int batch_cap,
+                                              bool borrowed,
+                                              int temp_slots = kDs41TempBankSlots) {
+    Ds41PrefillLots out;
+    const int E = int(buckets.size());
+    std::vector<int> active;
+    active.reserve(size_t(E));
+    std::vector<int> tail_cnt(size_t(E), 0);
+    for (int e = 0; e < E; ++e) {
+        if (buckets[size_t(e)].empty()) continue;
+        active.push_back(e);
+        int tc = 0;
+        for (int a : buckets[size_t(e)])
+            if (a >= tail_start_asg) ++tc;
+        tail_cnt[size_t(e)] = tc;
+    }
+    if (active.empty()) return out;
+
+    auto hotter = [&](int a, int b) {
+        if (tail_cnt[size_t(a)] != tail_cnt[size_t(b)]) return tail_cnt[size_t(a)] > tail_cnt[size_t(b)];
+        if (buckets[size_t(a)].size() != buckets[size_t(b)].size()) return buckets[size_t(a)].size() > buckets[size_t(b)].size();
+        return a < b;
+    };
+
+    std::vector<int> ranked = active;
+    std::sort(ranked.begin(), ranked.end(), hotter);
+    const size_t keep_n = std::min(ranked.size(), size_t(std::max(1, slots_bank)));
+    out.tail_hot.assign(ranked.begin(), ranked.begin() + long(keep_n));
+
+    auto pack = [&](const std::vector<int> &src, int lot_limit) {
+        const int lim = std::max(1, lot_limit);
+        std::vector<int> cur;
+        int cur_asg = 0;
+        for (int e : src) {
+            const int cnt = int(buckets[size_t(e)].size());
+            if (!cur.empty() && (int(cur.size()) >= lim || cur_asg + cnt > batch_cap)) {
+                out.lots.push_back(std::move(cur));
+                cur.clear();
+                cur_asg = 0;
+            }
+            cur.push_back(e);
+            cur_asg += cnt;
+        }
+        if (!cur.empty()) out.lots.push_back(std::move(cur));
+    };
+
+    if (borrowed) {
+        // Run colder experts first and hottest last in temporary-bank-sized lots.
+        std::vector<int> order(ranked.rbegin(), ranked.rend());
+        pack(order, std::min(slots_bank, std::max(1, temp_slots)));
+        return out;
+    }
+
+    std::vector<uint8_t> target(size_t(E), 0);
+    for (int e : out.tail_hot) target[size_t(e)] = 1;
+
+    std::vector<int> res_ids, cold_misses, hot_misses;
+    int hot_res = 0;
+    for (int e : active) {
+        if (size_t(e) < is_resident.size() && is_resident[size_t(e)]) {
+            res_ids.push_back(e);
+            if (target[size_t(e)]) ++hot_res;
+        } else if (target[size_t(e)]) {
+            hot_misses.push_back(e);
+        } else {
+            cold_misses.push_back(e);
+        }
+    }
+
+    // Cold misses ascending by total count; hot misses ascending by post-prefill priority so hottest land last.
+    auto colder = [&](int a, int b) {
+        if (tail_cnt[size_t(a)] != tail_cnt[size_t(b)]) return tail_cnt[size_t(a)] < tail_cnt[size_t(b)];
+        if (buckets[size_t(a)].size() != buckets[size_t(b)].size()) return buckets[size_t(a)].size() < buckets[size_t(b)].size();
+        return a < b;
+    };
+    std::sort(cold_misses.begin(), cold_misses.end(), colder);
+    std::sort(hot_misses.begin(), hot_misses.end(), colder);
+
+    // Keep cold lots small enough that MixedExpertCache never has to evict the hot resident set.
+    const int protected_res = std::min(hot_res, (slots_bank * 3) / 4);
+    const int cold_lot_cap = std::max(1, std::min(slots_bank, std::max(slots_bank - protected_res, slots_bank / 4)));
+
+    pack(res_ids, slots_bank);
+    pack(cold_misses, cold_lot_cap);
+    pack(hot_misses, slots_bank);
+    return out;
+}
+
+// Merge prompt-tail hot experts (highest priority) with earlier decode-warmed experts up to `cap` unique IDs.
+inline std::vector<int> ds41_merge_refill_experts(const std::vector<int> &tail_hot,
+                                                  const std::vector<int> &prev_hot,
+                                                  int cap) {
+    std::vector<int> merged;
+    if (cap <= 0) return merged;
+    merged.reserve(size_t(cap));
+    auto add = [&](int e) {
+        if (int(merged.size()) >= cap) return;
+        if (std::find(merged.begin(), merged.end(), e) == merged.end()) merged.push_back(e);
+    };
+    for (int e : tail_hot) add(e);
+    for (int e : prev_hot) add(e);
+    return merged;
+}
+
+// Per-layer bank weights from a "<model>.slots" line (comma-separated counts fitted on a route trace): the raw counts,
+// at least 1 each, so their ratios split the expert budget. Empty: no line, or one for another layer count.
+inline std::vector<double> ds41_slot_weights(const std::string &text, int layers) {
+    std::vector<double> w;
+    if (text.empty()) return w;
+    for (size_t at = 0; at <= text.size();) {
+        const size_t e = std::min(text.find(',', at), text.size());
+        const std::string item = text.substr(at, e - at);
+        char *end = nullptr;
+        const double v = std::strtod(item.c_str(), &end);
+        if (item.empty() || *end || !std::isfinite(v) || v < 0)
+            throw std::invalid_argument("deepseek41: slot weight " + std::to_string(w.size()) + " is not a count: '" + item + "'");
+        w.push_back(std::max(1.0, v));
+        at = e + 1;
+    }
+    if (int(w.size()) != layers) w.clear();
+    return w;
+}
+
+// Prompt-tail ranking of a borrowed layer after one more window: a window shorter than the tail keeps the earlier
+// window's experts behind its own, so a short last window does not drop the rest of the prompt tail.
+inline std::vector<int> ds41_update_tail_hot(const std::vector<int> &prev, const std::vector<int> &window_hot,
+                                             int window_tokens, int cap) {
+    if (window_tokens >= kDs41PlanTailTokens) return window_hot;
+    return ds41_merge_refill_experts(window_hot, prev, cap);
+}
+
+// Hot experts one prefill borrow remembers per layer. Owned jointly by the borrow and the ledger callbacks, so moving
+// the borrow (into the prefill session) never leaves the callbacks pointing at a dead object.
+struct Ds41BorrowHot {
+    std::map<int, std::vector<int>> saved;  // decode-warmed residents of a bank the ledger released
+    std::map<int, std::vector<int>> tail;   // prompt-tail hot experts of a borrowed layer
+};
+
+// Engine side of the ledger callbacks; keeps CUDA out of this header.
+struct Ds41BankHooks {
+    std::function<std::vector<int>()> lru_layers;
+    std::function<size_t(int)> bank_bytes;
+    std::function<size_t()> free_bytes;
+    std::function<std::vector<int>(int)> hot_residents;
+    std::function<void(int)> release_bank;
+    std::function<int(int)> refill_cap;
+    std::function<bool(int, const std::vector<int> &)> reload;  // rebuild the layer with these experts, hottest first
+};
+
+// Ledger callbacks: a release remembers the bank's hot residents; a refill reloads prompt-tail experts first, then them.
+inline BankLedger::Ops ds41_ledger_ops(std::shared_ptr<Ds41BorrowHot> hot, Ds41BankHooks h) {
+    BankLedger::Ops ops;
+    ops.lru_layers = h.lru_layers;
+    ops.bank_bytes = h.bank_bytes;
+    ops.free_bytes = h.free_bytes;
+    ops.release = [hot, h](int l) {
+        hot->saved[l] = h.hot_residents(l);
+        h.release_bank(l);
+    };
+    ops.refill = [hot, h](int l) {
+        const std::vector<int> none;
+        const auto t = hot->tail.find(l);
+        const auto s = hot->saved.find(l);
+        const auto merged = ds41_merge_refill_experts(t != hot->tail.end() ? t->second : none,
+                                                      s != hot->saved.end() ? s->second : none, h.refill_cap(l));
+        return !merged.empty() && h.reload(l, merged);
+    };
+    return ops;
+}
+
+}  // namespace tqllm

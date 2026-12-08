@@ -75,6 +75,7 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     }
     void set_full_logits(bool b) override { o << "full_logits " << b << '\n'; }
     bool kv_idle_step() override { o << "idle\n"; return false; }
+    void drain_idle() override { o << "drain_idle\n"; }
     void synchronize() override {}
     uint32_t layers() const override { return 64; }
     uint32_t hidden() const override { return 8; }
@@ -129,6 +130,7 @@ int main() {
     check(threw, "rank 0 propagates PrefillCancelled from prefill_state");
     r0.set_full_logits(true);
     r0.kv_idle_step();
+    r0.drain_idle();
     r0.spec_abort(1);
     check(r0.spec_finish(nullptr) == std::vector<uint32_t>{7}, "spec_finish result");
     check(r0.slots() == 4 && r0.layers() == 64, "queries are local");

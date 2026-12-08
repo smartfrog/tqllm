@@ -2,24 +2,32 @@
 
 #include "ds41_cuda.hpp"
 #include "ds41_engram.hpp"
+#include "ds41_plan.hpp"
 #include "ds41_prof.hpp"
 #include "ds41_route_trace.hpp"
 #include "ds41_split.hpp"
 #include "engine.hpp"
+#include "expert_bank_plan.hpp"
 #include "kv_store.hpp"
+#include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
 
 #include <cublas_v2.h>
 #include <chrono>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <map>
 #include <type_traits>
+#include <utility>
 
 namespace tqllm {
 
-inline constexpr int kDs41Chunk = 64;
+inline constexpr int kDs41Chunk = kDs41PlanChunk;
 inline constexpr int kDs41IndexGroup = 16;
-inline constexpr int kDs41AttnChunk = 256;
-inline constexpr int kDs41PrefillMax = 4096;
-inline constexpr int kDs41BatchAssign = 4096;
+inline constexpr int kDs41AttnChunk = kDs41PlanAttnChunk;
+inline constexpr int kDs41PrefillMax = kDs41PlanPrefillMax;
+inline constexpr int kDs41BatchAssign = kDs41PlanBatchAssign;
 inline constexpr int kDs41PrefixSlack = 1024;
 inline constexpr int kDs41AttnSplits = 16;
 
@@ -105,6 +113,8 @@ struct Ds41PrefillWork {
         if (need <= groups_cap) return;
         ds41_check(cudaStreamSynchronize(stream), "growing layer-major expert groups");
         groups_alloc.reset();
+        d_groups = nullptr;  // a failed allocation below leaves no stale buffer behind
+        groups_cap = 0;
         void *p = nullptr;
         ds41_check(cudaMalloc(&p, need * sizeof(int)), "allocating layer-major expert groups");
         groups_alloc.reset(p);
@@ -132,33 +142,58 @@ struct Ds41PrefillWork {
     }
 };
 
+struct Ds41PrefillBorrow {
+    std::unique_ptr<BankLedger> ledger;
+    std::vector<uint8_t> is_borrowed;
+    std::vector<int> unbuilt_borrowed;
+    std::shared_ptr<Ds41BorrowHot> hot = std::make_shared<Ds41BorrowHot>();  // shared with the ledger callbacks
+    bool release_work_after = false;
+};
+
+struct Ds41ResSlotCache {
+    uint64_t sig = 0;
+    Ds41Allocation dev;
+    int count = 0;
+};
+
+struct Ds41PrefillSession {
+    bool active = false;
+    std::vector<uint32_t> prompt;
+    uint32_t resume = 0;
+    size_t fresh = 0;
+    size_t offset = 0;
+    bool layer_major = false;
+    int win_cap = 0;
+    int widx = 0;
+    std::chrono::steady_clock::time_point start;
+    Ds41PrefillBorrow borrow;
+};
+
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
-             size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
-             size_t host_tier_allowance);
+             size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse);
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
     bool prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) override;
     bool incremental() const override { return true; }
+    bool has_chunked_prefill() const override { return !tp; }
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
+    void spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
+    bool spec_prefill_step() override;
     bool spec_advance() override;
-    void spec_abort(int) override {
-        if (route_trace.on) {
-            route_trace.flush();
-            route_trace.seed_pending = route_trace.on;
-        }
-        generated.clear();
-        cached_tokens.clear();
-        first_logits_ready = false;
-        valid = false;
-    }
+    void spec_abort(int) override;
     std::vector<uint32_t> spec_finish(uint64_t *stats) override;
     std::vector<uint32_t> generate_spec(const std::vector<uint32_t> &ids, uint32_t limit, int drafts, uint64_t *stats) override;
     const std::vector<uint32_t> &spec_tokens(int) const override { return generated; }
     uint32_t prefix_reuse(int, const std::vector<uint32_t> &prompt) const override { return compute_resume(prompt); }
     bool first_logits(std::vector<float> &out) const override;
+    void drain_idle() override;
+    void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override;
+    void set_penalties(float repeat, float frequency) override;
+    void set_full_logits(bool flag) override { full_logits_ = flag; }
     void set_ignore_eos(bool flag) override { ignore_eos = flag; }
+    void set_first_token_hook(std::function<void()> hook) override { first_token_hook = std::move(hook); }
     const float *logits() const override { return scores; }
     void synchronize() override;
     uint32_t layers() const override { return cfg.n_layer; }
@@ -177,14 +212,29 @@ struct Ds41Cuda final : Engine {
     const Ds41Cut incoming, outgoing;
     const int index_group;
     int pf_window = 0;
+    size_t decode_keep_free = kDs41MinDecodeReserve;  // free bytes the decode keeps (the fit target, at least the floor)
+    size_t peer_drip_bytes = 0;  // bank refill per decode step while the other rank runs (kDs41PeerDripExperts experts)
+    bool force_borrow = false;  // tests (ds41_force_prefill_borrow)
+    std::function<void()> first_token_hook;  // set_first_token_hook: streams the first token before the bank refill
+    std::exception_ptr deferred_hook_error;  // generate_spec: raised once every rank has run the whole generation
+    int force_temp_slots = 0;   // tests: temporary bank size (0 = kDs41TempBankSlots)
+    int temp_bank_slots() const {
+        return std::max(cfg.n_experts_used, force_temp_slots > 0 ? force_temp_slots : kDs41TempBankSlots);
+    }
     uint32_t eos_id = 0, position = 0, pending_token = 0, generation_limit = 0;
     uint32_t swa_retained_from = 0;
-    bool valid = true, ignore_eos = false, first_logits_ready = false;
+    bool valid = true, ignore_eos = false, first_logits_ready = false, full_logits_ = false;
+    SamplingParams samp{};
     std::vector<uint32_t> generated;
     std::vector<uint32_t> cached_tokens;
+    std::vector<float> host_logits;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
     size_t expert_bytes = 0;
+    std::vector<size_t> layer_slot_bytes;
+    std::vector<int> layer_planned_slots;
+    std::vector<Ds41ResSlotCache> res_slot_cache;
+    Ds41PrefillSession pf_session;
 
     struct StreamFree { void operator()(cudaStream_t s) const { cudaStreamDestroy(s); } };
     struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
@@ -202,8 +252,6 @@ struct Ds41Cuda final : Engine {
     std::vector<float *> pending_values, pending_gates;
     std::vector<Ds41Layer> local;
     std::vector<std::unique_ptr<MappedGguf>> maps;
-    Ds41HostAllocation expert_tier_memory;
-    std::unique_ptr<HostExpertTier> expert_tier;
     std::unique_ptr<MixedExpertCache> bank;
     std::unique_ptr<Ds41PrefillWork> pf_work;
     Ds41RowReader embedding, engram;
@@ -237,11 +285,17 @@ struct Ds41Cuda final : Engine {
     template <class T = float> T *alloc_host(size_t count) { return static_cast<T *>(allocate_host(count * sizeof(T))); }
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
-    void setup_experts(const GgufFile &g, size_t budget, size_t keep_free, size_t host_tier_allowance);
-    void setup_expert_tier(const std::vector<size_t> &slot_bytes, const std::vector<int> &slots,
-                           const MixedExpertCache::Source &source, size_t allowance);
+    void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
+    Ds41WorkShape work_shape() const;
+    size_t work_bytes_for(int w) const;
     void plan_layer_major(size_t keep_free);
-    Ds41PrefillWork &ensure_prefill_work();
+    Ds41PrefillWork &ensure_prefill_work(int win_cap);
+    Ds41PrefillBorrow acquire_prefill_work(int win_cap);
+    void release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refill);
+    void seed_refill(int l, const std::vector<int> &experts);  // load the hottest now, queue the rest (drip_refill)
+    void fail_prefill_setup(Ds41PrefillBorrow &borrow);
+    int drip_refill_quietly(size_t budget);
+    bool prefill_step(bool defer_hook_error);  // spec_prefill_step; generate_spec defers a first-token hook error
     bool use_layer_major(size_t n) const { return n > size_t(chunk) && pf_window >= 2 * chunk; }
     void allocate_state();
     bool dequant_once(const Mat &w);
@@ -272,9 +326,16 @@ struct Ds41Cuda final : Engine {
     void relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
                        float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand);
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
-    uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr, bool is_prefill = false);
+    // client: the request's sampling (spec_* path); otherwise the greedy argmax of step() / Model::generate
+    uint32_t pick_next_token(uint32_t token_pos, bool need_logits_on_rank0, bool client);
+    uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr,
+                     bool is_prefill = false, bool need_logits_on_rank0 = true, bool client = false);
+    uint32_t prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,
+                                        uint32_t cached, uint32_t full_total, Ds41PrefillWork &pf,
+                                        Ds41PrefillBorrow &borrow);
     uint32_t prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample, uint32_t cached = 0);
-    uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample);
+    uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample, bool need_logits_on_rank0 = true,
+                           bool client = false);
     void finish_prefill_cancel(bool broadcast);
     uint32_t compute_resume(const std::vector<uint32_t> &ids) const;
     void record_cached(const uint32_t *ids, uint32_t pos, int n);

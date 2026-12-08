@@ -27,10 +27,32 @@ void Ds41Cuda::lap(Ds41Prof::Phase phase) {
     prof.lap(phase);
 }
 
-uint32_t Ds41Cuda::prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample) {
-    if (!prof.on) return forward(ids, pos, n, sample, nullptr, true);
+void Ds41Cuda::set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) {
+    samp.temperature = temperature > 0.f ? temperature : 0.f;
+    samp.top_p = (top_p > 0.f && top_p <= 1.f) ? top_p : 1.f;
+    samp.top_k = top_k > 0 ? top_k : 0;
+    samp.seed = seed;
+    samp.presence = presence > 0.f ? presence : 0.f;
+}
+
+void Ds41Cuda::set_penalties(float repeat, float frequency) {
+    samp.repeat = repeat > 0.f ? repeat : 1.f;
+    samp.frequency = frequency > 0.f ? frequency : 0.f;
+}
+
+// Between requests: refill the lent banks for at most kDs41IdleDrainMs (the server holds the generation lock meanwhile,
+// so a request arriving now waits at most that long); what is left drips in during the next decode.
+void Ds41Cuda::drain_idle() {
+    const auto start = Clock::now();
+    while (drip_refill_quietly(peer_drip_bytes) > 0 &&
+           elapsed_us(start, Clock::now()) < uint64_t(kDs41IdleDrainMs) * 1000) {}
+}
+
+uint32_t Ds41Cuda::prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample, bool need_logits_on_rank0,
+                                 bool client) {
+    if (!prof.on) return forward(ids, pos, n, sample, nullptr, true, need_logits_on_rank0, client);
     prof.begin_chunk(cache_stats());
-    const uint32_t next = forward(ids, pos, n, sample, nullptr, true);
+    const uint32_t next = forward(ids, pos, n, sample, nullptr, true, need_logits_on_rank0, client);
     prof.end_chunk(tp ? tp->rank() : 0, index, pos, n, cache_stats());
     return next;
 }
@@ -47,9 +69,9 @@ void Ds41Cuda::validate(const uint32_t *ids, uint32_t pos, size_t n) const {
 uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) {
     validate(&id, pos, 1);
     first_logits_ready = false;
-    if (!prof.on) return forward(&id, int(pos), 1, sample, capture);
+    if (!prof.on) return forward(&id, int(pos), 1, sample, capture, false, true);
     prof.begin_chunk(cache_stats());
-    const uint32_t next = forward(&id, int(pos), 1, sample, capture);
+    const uint32_t next = forward(&id, int(pos), 1, sample, capture, false, true);
     prof.end_chunk(tp ? tp->rank() : 0, -1, int(pos), 1, cache_stats());
     return next;
 }
@@ -63,7 +85,7 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     } else {
         for (size_t i = 0; i < ids.size(); i += chunk) {
             const int n = int(std::min<size_t>(chunk, ids.size() - i));
-            prefill_chunk(ids.data() + i, int(i / chunk), int(pos + i), n, false);
+            prefill_chunk(ids.data() + i, int(i / chunk), int(pos + i), n, false, false);
             if ((!tp || tp->rank() == 0) && prefill_observer) {
                 try { prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0); } catch (...) {}
             }
@@ -106,9 +128,28 @@ uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids) const {
     return resume;
 }
 
-void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) {
+void Ds41Cuda::spec_abort(int) {
+    if (pf_session.active) {
+        release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
+        pf_session = Ds41PrefillSession{};
+    }
+    if (route_trace.on) {
+        route_trace.flush();
+        route_trace.seed_pending = route_trace.on;
+    }
+    generated.clear();
+    cached_tokens.clear();
+    first_logits_ready = false;
+    valid = false;
+}
+
+void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) {
     if (ids.empty()) throw std::invalid_argument("deepseek41: empty prompt");
     validate(ids.data(), 0, ids.size());
+    if (pf_session.active) {
+        release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
+        pf_session = Ds41PrefillSession{};
+    }
     route_trace.seed_pending = route_trace.on;
     const uint32_t resume = compute_resume(ids);
     if (resume) {
@@ -124,7 +165,6 @@ void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int)
         }
     }
     const size_t fresh = ids.size() - resume;
-    const auto start = Clock::now();
     generated.clear();
     first_logits_ready = false;
     generation_limit = uint32_t(std::min<size_t>(limit, capacity - ids.size() + 1));
@@ -132,28 +172,101 @@ void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int)
     if (resume && (!tp || tp->rank() == 0) && prefill_observer) {
         try { prefill_observer(resume, uint32_t(ids.size()), resume); } catch (...) {}
     }
-    if (use_layer_major(fresh)) {
-        pending_token = prefill_layer_major(ids.data() + resume, int(resume), int(fresh), true, resume);
-    } else {
-        for (size_t i = 0; i < fresh; i += chunk) {
-            const int n = int(std::min<size_t>(chunk, fresh - i));
-            pending_token = prefill_chunk(ids.data() + resume + i, int(i / chunk), int(resume + i), n, i + n == fresh);
+
+    // from here a failure can hit one rank only (host or device memory): the split link goes down (fail_prefill_setup)
+    try {
+        pf_session = Ds41PrefillSession{};
+        pf_session.active = true;
+        pf_session.prompt = ids;
+        pf_session.resume = resume;
+        pf_session.fresh = fresh;
+        pf_session.offset = 0;
+        pf_session.layer_major = use_layer_major(fresh);
+        pf_session.win_cap = pf_session.layer_major ? int(std::min<size_t>(fresh, size_t(pf_window))) : chunk;
+        pf_session.widx = 0;
+        pf_session.start = Clock::now();
+        if (pf_session.layer_major) {
+            pf_session.borrow = acquire_prefill_work(pf_session.win_cap);
+            (void)ensure_prefill_work(pf_session.win_cap);
+        }
+    } catch (...) {
+        fail_prefill_setup(pf_session.borrow);
+        pf_session = Ds41PrefillSession{};
+        throw;
+    }
+}
+
+bool Ds41Cuda::spec_prefill_step() { return prefill_step(/*defer_hook_error=*/false); }
+
+bool Ds41Cuda::prefill_step(bool defer_hook_error) {
+    if (!pf_session.active) return false;
+    const size_t total = pf_session.fresh;
+    const uint32_t resume = pf_session.resume;
+    const uint32_t full_total = uint32_t(pf_session.prompt.size());
+    const int n = int(std::min<size_t>(size_t(pf_session.win_cap), total - pf_session.offset));
+    const int wpos = int(resume + pf_session.offset);
+    const bool is_last = pf_session.offset + size_t(n) == total;
+    const uint32_t *slice = pf_session.prompt.data() + resume + pf_session.offset;
+
+    try {
+        if (pf_session.layer_major) {
+            Ds41PrefillWork &pf = ensure_prefill_work(pf_session.win_cap);
+            const uint32_t tok = prefill_layer_major_window(
+                slice, wpos, n, pf_session.widx, is_last, resume, full_total, pf, pf_session.borrow);
+            if (is_last) pending_token = tok;
+        } else {
+            pending_token = prefill_chunk(slice, pf_session.widx, wpos, n, is_last, is_last, /*client=*/true);
             if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(resume + uint32_t(i + n), uint32_t(ids.size()), resume); } catch (...) {}
+                try { prefill_observer(resume + uint32_t(pf_session.offset + size_t(n)), full_total, resume); } catch (...) {}
             }
         }
+    } catch (...) {
+        release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
+        pf_session = Ds41PrefillSession{};
+        throw;
     }
-    prefill_done = Clock::now();
-    prefill_us = elapsed_us(start, prefill_done);
-    if (prof.on) prof.end_request(tp ? tp->rank() : 0);
+
+    pf_session.offset += size_t(n);
+    ++pf_session.widx;
+    if (!is_last) return true;
+
     first_logits_ready = scores != nullptr;
     if (generation_limit && (ignore_eos || pending_token != eos())) generated.push_back(pending_token);
+    Ds41PrefillSession done = std::move(pf_session);
+    pf_session = Ds41PrefillSession{};
+    // the first token goes out before the bank refill: the time to first token is the prefill's
+    std::exception_ptr hook_error;
+    if (first_token_hook) {
+        try { first_token_hook(); } catch (...) { hook_error = std::current_exception(); }
+    }
+    if (done.layer_major) release_prefill_borrow(done.borrow, /*allow_refill=*/true);
+    prefill_done = Clock::now();
+    prefill_us = elapsed_us(done.start, prefill_done);
+    if (prof.on) prof.end_request(tp ? tp->rank() : 0);
+    if (hook_error && defer_hook_error) deferred_hook_error = hook_error;
+    else if (hook_error) std::rethrow_exception(hook_error);
+    return false;
+}
+
+void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int drafts) {
+    spec_prefill_begin(ids, limit, drafts);
+    while (spec_prefill_step()) {}
 }
 
 bool Ds41Cuda::spec_advance() {
     if (generated.empty() || generated.size() >= generation_limit || position >= capacity) return false;
     if (!ignore_eos && pending_token == eos()) return false;
-    pending_token = step(pending_token, position, true, nullptr);
+    validate(&pending_token, position, 1);
+    first_logits_ready = false;
+    if (!prof.on) {
+        pending_token = forward(&pending_token, int(position), 1, true, nullptr, false, /*need_logits_on_rank0=*/false,
+                                /*client=*/true);
+    } else {
+        prof.begin_chunk(cache_stats());
+        pending_token = forward(&pending_token, int(position), 1, true, nullptr, false, /*need_logits_on_rank0=*/false,
+                                /*client=*/true);
+        prof.end_chunk(tp ? tp->rank() : 0, -1, int(position) - 1, 1, cache_stats());
+    }
     if (!ignore_eos && pending_token == eos()) return false;
     generated.push_back(pending_token);
     return true;
@@ -170,10 +283,16 @@ std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
     return std::move(generated);
 }
 
+// One lockstep call runs the whole generation on every rank: a first-token hook error (rank 0 only) is raised after
+// it, so rank 0 does not stop while the others go on decoding and wait for its activations.
 std::vector<uint32_t> Ds41Cuda::generate_spec(const std::vector<uint32_t> &ids, uint32_t limit, int drafts, uint64_t *stats) {
-    spec_begin(ids, limit, drafts);
+    deferred_hook_error = nullptr;
+    spec_prefill_begin(ids, limit, drafts);
+    while (prefill_step(/*defer_hook_error=*/true)) {}
     while (spec_advance()) {}
-    return spec_finish(stats);
+    auto out = spec_finish(stats);
+    if (auto e = std::exchange(deferred_hook_error, nullptr)) std::rethrow_exception(e);
+    return out;
 }
 
 bool Ds41Cuda::first_logits(std::vector<float> &out) const {

@@ -22,9 +22,16 @@ By default the ranks choose the layer split from available VRAM. To put the firs
 and the remaining 18 on rank 1, add `--split-at 22` to both commands. The engine sizes expert banks from
 free VRAM and reads missing expert slices from the GGUF shards. Engram is read row by row.
 
-The current engine uses one slot and greedy text generation (`temperature: 0`). DSpark, EXL3 and
-vision are outside this milestone. Chunked and incremental inference can round differently. The CUDA
-engine has not passed the release coherence gate.
+The engine serves one slot (`--np 1`). It honours the client's `temperature`, `top_p`, `top_k`, `seed` and the
+repeat / frequency / presence penalties; with `temperature: 0` it is greedy and ignores the penalties. Routed experts
+are IQ1_S or IQ2_XXS (F32 or MXFP4 for a whole layer); another type is refused at load. They run int8-activation
+GEMMs, so `--exact on` logs that this engine has no exact path. DSpark, EXL3 and vision are outside this milestone.
+Chunked and incremental inference can round differently. The CUDA engine has not passed the release coherence gate.
+
+When a long prompt needs more memory than is free, the prefill lends expert banks: lent layers compute on a small
+temporary bank, and after the prefill each bank is reloaded with the prompt's last experts first, the rest arriving
+while the ranks wait on each other or between requests. `TQLLM_DEBUG=ds41_route_trace:PATH` writes the routed experts
+and bank events of each request.
 
 ## CPU reference
 

@@ -20,7 +20,7 @@ namespace lockstep {
 enum class Op : uint32_t {
     stop = 1, step, verify, commit, generate_spec, ignore_eos, continuation, penalties, sampling, select_slot, spec_begin,
     spec_advance, spec_abort, spec_step, spec_finish, drafter_features, prefill_state, full_logits, kv_idle_step,
-    prompt_images,
+    prompt_images, drain_idle,
 };
 
 // Each rank needs the image's position, grid and cache key. The call carries no embedding pointer; Qwen4 transfers
@@ -166,6 +166,7 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     }
     case Op::full_logits: e.set_full_logits(r.get<uint8_t>() != 0); break;
     case Op::kv_idle_step: e.kv_idle_step(); break;
+    case Op::drain_idle: e.drain_idle(); break;
     case Op::prompt_images: {
         const auto v = r.vec<ImageSpan>();
         std::vector<Engine::PromptImage> ims;
@@ -317,6 +318,7 @@ public:
     size_t host_placed_bytes(bool head) const override { return e_->host_placed_bytes(head); }
     bool kv_idle_pending() const override { return e_->kv_idle_pending(); }
     bool kv_idle_step() override { call(lockstep::Writer(lockstep::Op::kv_idle_step)); return e_->kv_idle_step(); }
+    void drain_idle() override { call(lockstep::Writer(lockstep::Op::drain_idle)); e_->drain_idle(); }
 
 private:
     void call(const lockstep::Writer & w) {

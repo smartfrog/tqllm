@@ -52,6 +52,7 @@ void mmq_build_resident_pass(const int * routed, int total_assigns, const int * 
 void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles, int tiles_bound, cudaStream_t);
 size_t mmq_warm();  // load the MMQ kernels now; returns the device bytes it cost
 bool mmq_supports(int fmt, int k);
+inline bool mmq_needs_ds4(int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; }  // Q4_K, Q5_K, IQ1_S: scale + sum layout
 bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tiled, int rows, int k, const int * counts,
                      const int * counts_host, const int * groups, int cap, int slots, int div, const void * yq, int ny,
                      __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t,
