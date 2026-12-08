@@ -2,6 +2,7 @@
 #include "tq3_expert_cache.hpp"
 #include "device_cap.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -22,20 +23,49 @@ template<class T> struct Device {
     void put(const std::vector<T> & x) { check(cudaMemcpy(p, x.data(), x.size() * sizeof(T), cudaMemcpyHostToDevice)); }
     std::vector<T> get(size_t n) { std::vector<T> x(n); check(cudaMemcpy(x.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return x; }
 };
-static void run_loader_pipeline() {
-    constexpr int hidden = 512, ff = 256, slots = 18, experts = 2 * slots;
-    const std::array<uint32_t, 3> types{19, 19, 16};  // DS41 GGUF IQ1_S and IQ2_XXS, both with aux
-    std::array<std::array<std::vector<char>, 3>, experts> raw;
-    std::mt19937 rng(541);
-    for (auto & expert : raw) for (int p = 0; p < 3; ++p) {
-        uint64_t block, bytes;
-        require(gguf_block_layout(types[p], block, bytes), "missing pipeline test layout");
-        expert[p].resize(hidden * ff / block * bytes);
-        for (auto & byte : expert[p]) byte = char(rng() & 255);
+struct FaultingExpertLoader final : WeightFormat {
+    std::unique_ptr<WeightFormat> base;
+    const char * fail_on = nullptr;
+    mutable std::atomic<bool> injected{false};
+    explicit FaultingExpertLoader(std::unique_ptr<WeightFormat> f) : base(std::move(f)) {}
+    const char * name() const override { return base->name(); }
+    Basis basis() const override { return base->basis(); }
+    bool has_load_into() const override { return base->has_load_into(); }
+    Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
+        return base->load(raw, rows, cols, up, s);
     }
-    auto source = [&](int, int id) {
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols, void * data, size_t data_bytes,
+                   void * aux, size_t aux_bytes, Mat & out) const override {
+        if (raw == fail_on) {
+            injected = true;
+            throw std::runtime_error("injected lot repack failure");
+        }
+        return base->load_into(raw, raw_bytes, rows, cols, data, data_bytes, aux, aux_bytes, out);
+    }
+    void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
+        base->matvec(m, x, y, n, s);
+    }
+    void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override { base->dequant_h(m, out, s); }
+};
+
+static void run_loader_pipeline() {
+    constexpr int hidden = 512, ff = 256, slots = 18, experts = 2 * slots, layers = 2;
+    const std::array<std::array<uint32_t, 3>, layers> types{{{19, 19, 16}, {16, 16, 16}}};
+    std::array<std::array<std::vector<char>, 3>, layers * experts> raw;
+    std::mt19937 rng(541);
+    for (int l = 0; l < layers; ++l) for (int e = 0; e < experts; ++e) for (int p = 0; p < 3; ++p) {
+        uint64_t block, bytes;
+        require(gguf_block_layout(types[l][p], block, bytes), "missing pipeline test layout");
+        auto & data = raw[l * experts + e][p];
+        data.resize(hidden * ff / block * bytes);
+        for (auto & byte : data) byte = char(rng() & 255);
+    }
+    auto source = [&](int l, int id) {
         std::array<ExpertPayload, 3> payload;
-        for (int p = 0; p < 3; ++p) payload[p] = {types[p], {raw[id][p].data(), raw[id][p].size()}};
+        for (int p = 0; p < 3; ++p) {
+            const auto & data = raw[l * experts + id][p];
+            payload[p] = {types[l][p], {data.data(), data.size()}};
+        }
         return payload;
     };
     std::vector<int> first, second;
@@ -46,9 +76,17 @@ static void run_loader_pipeline() {
     check(cudaStreamCreateWithFlags(&misses, cudaStreamNonBlocking));
     std::array<std::vector<int>, 2> reference_slots;
     std::vector<char> reference_bytes;
+    std::vector<char> reference_larger;
+    // Keep the real repack implementation and reject one chosen raw slice when armed.
+    FaultingExpertLoader * fault = nullptr;
+    patch_weight_format(16, [&](std::unique_ptr<WeightFormat> base) {
+        auto wrapper = std::make_unique<FaultingExpertLoader>(std::move(base));
+        fault = wrapper.get();
+        return wrapper;
+    });
     for (bool pipeline : {false, true}) {
-        MixedExpertCache cache(1, experts, hidden, ff, slots, size_t(16) << 20, source, compute);
-        cache.set_miss_stream(misses);
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(32) << 20, source, compute);
+        const auto upload_stream = cache.set_miss_stream(misses);
         cache.set_loader_miss_pipeline(pipeline);
         const auto initial_slots = cache.prepare(0, first);
         cache.wait_misses();
@@ -57,18 +95,18 @@ static void run_loader_pipeline() {
         for (size_t piece : layout.piece) bank_bytes += piece * slots;
         char * readback = nullptr;
         check(cudaMallocHost(reinterpret_cast<void **>(&readback), 2 * bank_bytes));
-        auto read_bank = [&](char * out) {
-            for (int p = 0; p < 6; ++p) if (const size_t bytes = layout.piece[p] * slots) {
-                check(cudaMemcpyAsync(out, layout.dst[p], bytes, cudaMemcpyDeviceToHost, compute));
+        auto read_bank = [&](const MixedExpertCache::BankLayout & bank, char * out) {
+            for (int p = 0; p < 6; ++p) if (const size_t bytes = bank.piece[p] * slots) {
+                check(cudaMemcpyAsync(out, bank.dst[p], bytes, cudaMemcpyDeviceToHost, compute));
                 out += bytes;
             }
         };
         // Keep the old bank busy so the first replacement lot is still queued when repack reaches the third lot.
         check(cudaLaunchHostFunc(compute, [](void *) { std::this_thread::sleep_for(std::chrono::milliseconds(75)); }, nullptr));
-        read_bank(readback);
+        read_bank(layout, readback);
         const auto replacement_slots = cache.prepare(0, second);
         cache.wait_misses();
-        read_bank(readback + bank_bytes);
+        read_bank(layout, readback + bank_bytes);
         check(cudaStreamSynchronize(compute));  // only the compute stream, via wait_misses()
         const std::vector<char> bytes(readback, readback + 2 * bank_bytes);
         check(cudaFreeHost(readback));
@@ -80,10 +118,102 @@ static void run_loader_pipeline() {
                     "pipelined loader changed bank slot assignment");
             require(bytes == reference_bytes, "pipelined loader changed bytes or overwrote a bank before release");
         }
+        cache.prepare_for_compute(1, first);  // wider slot: both halves must grow
+        const auto larger = cache.bank_layout(1);
+        size_t larger_bytes = 0;
+        for (size_t piece : larger.piece) larger_bytes += piece * slots;
+        require(larger_bytes > bank_bytes, "pipeline fixture did not grow the two staging halves");
+        check(cudaMallocHost(reinterpret_cast<void **>(&readback), larger_bytes));
+        read_bank(larger, readback);
+        check(cudaStreamSynchronize(compute));
+        if (pipeline) {
+            require(std::equal(reference_larger.begin(), reference_larger.end(), readback), "larger staged bank differs");
+        } else {
+            reference_larger.assign(readback, readback + larger_bytes);
+        }
+        check(cudaFreeHost(readback));
+
+        require(cache.stats().loader_miss_lots == (pipeline ? 9 : 0), "opt-in did not submit three lots per fill");
+        if (!pipeline) continue;
+
+        // Make layer 0 active so its release is queued behind the callback below.
+        cache.prepare_for_compute(0, second);
+        fault->fail_on = raw[8][2].data();  // sorted miss #9 (second lot)
+        check(cudaLaunchHostFunc(compute, [](void * opaque) {
+            const auto & injected = static_cast<FaultingExpertLoader *>(opaque)->injected;
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!injected && std::chrono::steady_clock::now() < limit)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(75));
+        }, fault));
+        bool threw = false;
+        try { cache.prepare(0, first); }
+        catch (const std::runtime_error & e) { threw = std::string(e.what()) == "injected lot repack failure"; }
+        fault->fail_on = nullptr;
+        require(threw && fault->injected && cache.stats().loader_miss_lots == 10, "did not fail after submitting one lot");
+        require(cudaStreamQuery(upload_stream) == cudaSuccess, "failed prepare returned before draining the submitted copies");
+        for (int id : first) require(!cache.resident(0, id), "failed lot left a new expert resident");
+        const auto after_failure = cache.bank_state(0);
+        require(std::count(after_failure.ids.begin(), after_failure.ids.end(), -1) == 8,
+                "failed prepare did not roll back precisely the submitted slots");
+        for (int id : after_failure.ids)
+            require(id == -1 || (id >= slots && cache.resident(0, id)), "failed prepare damaged unaffected residency");
+        const auto retried = cache.prepare_for_compute(0, first);
+        require(cache.stats().loader_miss_lots == 10, "retry did not use the serial loader");
+        check(cudaMallocHost(reinterpret_cast<void **>(&readback), bank_bytes));
+        read_bank(layout, readback);
+        check(cudaStreamSynchronize(compute));
+        size_t offset = 0;
+        for (size_t piece : layout.piece) if (piece) {
+            for (int i = 0; i < slots; ++i)
+                require(std::memcmp(readback + offset + retried[i] * piece,
+                                    reference_bytes.data() + offset + reference_slots[0][i] * piece, piece) == 0,
+                        "serial retry returned different expert bytes");
+            offset += piece * slots;
+        }
+        check(cudaFreeHost(readback));
+
+        // Two lots need no staging reuse once DMA is queued. Hold the miss stream so even a fast
+        // GPU cannot complete the final copy before the compute fence is tested.
+        cache.set_loader_miss_pipeline(true);
+        std::atomic<bool> allow_upload{false};
+        cudaEvent_t compute_done;
+        check(cudaEventCreateWithFlags(&compute_done, cudaEventDisableTiming));
+        check(cudaLaunchHostFunc(upload_stream, [](void * opaque) {
+            const auto & allowed = *static_cast<std::atomic<bool> *>(opaque);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!allowed && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }, &allow_upload));
+        cudaError_t before_upload;
+        try {
+            cache.prepare_for_compute(0, {second.begin(), second.begin() + 16});
+            check(cudaEventRecord(compute_done, compute));
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            do {
+                before_upload = cudaEventQuery(compute_done);
+                if (before_upload != cudaErrorNotReady) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < limit);
+        } catch (...) {
+            allow_upload = true;
+            cudaStreamSynchronize(upload_stream);
+            cudaEventDestroy(compute_done);
+            throw;
+        }
+        allow_upload = true;
+        check(cudaEventSynchronize(compute_done));
+        check(cudaStreamSynchronize(upload_stream));
+        check(cudaEventDestroy(compute_done));
+        require(before_upload == cudaErrorNotReady, "compute passed wait_misses() while uploads were blocked");
+        require(cache.stats().loader_miss_lots == 12, "final wait did not cover two pipelined lots");
     }
+    patch_weight_format(16, [](std::unique_ptr<WeightFormat> f) {
+        return std::move(static_cast<FaultingExpertLoader *>(f.get())->base);
+    });
     check(cudaStreamDestroy(misses));
     check(cudaStreamDestroy(compute));
-    std::puts("loader pipeline: three lots, release/wait ordering and bitwise bank parity PASS");
+    std::puts("loader pipeline: bitwise bank parity, staging growth, compute wait and failed-lot rollback/retry PASS");
 }
 static void run() {
     // the full-device cases fill a 1 GB device (device_cap.h): on the real one the desktop sharing the card frees memory

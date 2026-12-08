@@ -37,6 +37,7 @@ struct ExpertCacheStats {
     // demand batch was ever issued behind
     uint64_t pf_queued = 0, pf_started = 0, pf_expired = 0, pf_promoted = 0, pf_shared = 0, pickups = 0, late_pickups = 0, pf_refused = 0;
     uint64_t demand_behind_max = 0;
+    uint64_t loader_miss_lots = 0;  // pipelined loader batches successfully submitted
 };
 
 // One stream owns preparation and projections. Views are valid until the next prepare/clear.
@@ -125,8 +126,9 @@ public:
     // sm_70 one card: a prepare waits for the drip batch in flight only when it reads an expert the batch writes (and
     // never evicts one), instead of every prepare of a bank the batch touches waiting on the bank's ready event
     void set_drip_slot_waits(bool on);
-    // Bind a separate upload stream. Hits (last_missed() == 0 per assignment) can run while misses land.
-    void set_miss_stream(cudaStream_t);
+    // Enable split uploads and return the cache-owned upload stream (borrowed; null when unbound).
+    // Hits (last_missed() == 0 per assignment) can run while misses land.
+    cudaStream_t set_miss_stream(cudaStream_t);
     // A sequence's stream that ends: unbinds only when `mine` is the stream bound last (np > 1: another sequence's
     // binding stays, so its misses keep the copy engine)
     void release_miss_stream(cudaStream_t mine);
