@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -290,6 +291,8 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free,
     for (int &cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
     bank->set_miss_stream(miss_stream.get());
+    if (const char *pipeline = std::getenv("TQLLM_DS41_LOADER_MISS_PIPELINE"); pipeline && std::strcmp(pipeline, "1") == 0)
+        bank->set_loader_miss_pipeline(true);
     if (plan.bytes < slot_total * size_t(cfg.n_experts))
         setup_expert_tier(slot_bytes, plan.slots, source, tier_allowance);
     else

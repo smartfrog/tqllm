@@ -2,6 +2,7 @@
 #include "tq3_expert_cache.hpp"
 #include "device_cap.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 using namespace tqllm;
 static void check(cudaError_t rc) { if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc)); }
@@ -20,6 +22,69 @@ template<class T> struct Device {
     void put(const std::vector<T> & x) { check(cudaMemcpy(p, x.data(), x.size() * sizeof(T), cudaMemcpyHostToDevice)); }
     std::vector<T> get(size_t n) { std::vector<T> x(n); check(cudaMemcpy(x.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return x; }
 };
+static void run_loader_pipeline() {
+    constexpr int hidden = 512, ff = 256, slots = 18, experts = 2 * slots;
+    const std::array<uint32_t, 3> types{19, 19, 16};  // DS41 GGUF IQ1_S and IQ2_XXS, both with aux
+    std::array<std::array<std::vector<char>, 3>, experts> raw;
+    std::mt19937 rng(541);
+    for (auto & expert : raw) for (int p = 0; p < 3; ++p) {
+        uint64_t block, bytes;
+        require(gguf_block_layout(types[p], block, bytes), "missing pipeline test layout");
+        expert[p].resize(hidden * ff / block * bytes);
+        for (auto & byte : expert[p]) byte = char(rng() & 255);
+    }
+    auto source = [&](int, int id) {
+        std::array<ExpertPayload, 3> payload;
+        for (int p = 0; p < 3; ++p) payload[p] = {types[p], {raw[id][p].data(), raw[id][p].size()}};
+        return payload;
+    };
+    std::vector<int> first, second;
+    for (int i = 0; i < slots; ++i) { first.push_back(slots - 1 - i); second.push_back(slots + i); }
+
+    cudaStream_t compute, misses;
+    check(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
+    check(cudaStreamCreateWithFlags(&misses, cudaStreamNonBlocking));
+    std::array<std::vector<int>, 2> reference_slots;
+    std::vector<char> reference_bytes;
+    for (bool pipeline : {false, true}) {
+        MixedExpertCache cache(1, experts, hidden, ff, slots, size_t(16) << 20, source, compute);
+        cache.set_miss_stream(misses);
+        cache.set_loader_miss_pipeline(pipeline);
+        const auto initial_slots = cache.prepare(0, first);
+        cache.wait_misses();
+        const auto layout = cache.bank_layout(0);
+        size_t bank_bytes = 0;
+        for (size_t piece : layout.piece) bank_bytes += piece * slots;
+        char * readback = nullptr;
+        check(cudaMallocHost(reinterpret_cast<void **>(&readback), 2 * bank_bytes));
+        auto read_bank = [&](char * out) {
+            for (int p = 0; p < 6; ++p) if (const size_t bytes = layout.piece[p] * slots) {
+                check(cudaMemcpyAsync(out, layout.dst[p], bytes, cudaMemcpyDeviceToHost, compute));
+                out += bytes;
+            }
+        };
+        // Keep the old bank busy so the first replacement lot is still queued when repack reaches the third lot.
+        check(cudaLaunchHostFunc(compute, [](void *) { std::this_thread::sleep_for(std::chrono::milliseconds(75)); }, nullptr));
+        read_bank(readback);
+        const auto replacement_slots = cache.prepare(0, second);
+        cache.wait_misses();
+        read_bank(readback + bank_bytes);
+        check(cudaStreamSynchronize(compute));  // only the compute stream, via wait_misses()
+        const std::vector<char> bytes(readback, readback + 2 * bank_bytes);
+        check(cudaFreeHost(readback));
+        if (!pipeline) {
+            reference_slots = {initial_slots, replacement_slots};
+            reference_bytes = bytes;
+        } else {
+            require(initial_slots == reference_slots[0] && replacement_slots == reference_slots[1],
+                    "pipelined loader changed bank slot assignment");
+            require(bytes == reference_bytes, "pipelined loader changed bytes or overwrote a bank before release");
+        }
+    }
+    check(cudaStreamDestroy(misses));
+    check(cudaStreamDestroy(compute));
+    std::puts("loader pipeline: three lots, release/wait ordering and bitwise bank parity PASS");
+}
 static void run() {
     // the full-device cases fill a 1 GB device (device_cap.h): on the real one the desktop sharing the card frees memory
     // while it is full, and a bank that should have evicted another fit in it
@@ -612,4 +677,4 @@ static void run() {
     }
     std::puts("mixed IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS + IQ4_NL/Q2_0 banks: cold/warm/grouped/duplicates/per-expert/eviction/budget/clear PASS");
 }
-int main() { try { run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }
+int main() { try { run_loader_pipeline(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }

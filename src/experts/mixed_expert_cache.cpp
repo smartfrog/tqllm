@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <atomic>
 #include <exception>
+#include <system_error>
 #include <thread>
 #include <mutex>
 
@@ -155,7 +156,18 @@ struct MixedExpertCache::State {
     char * staging_alt = nullptr; size_t staging_alt_bytes = 0;
     cudaEvent_t staging_ready = nullptr, staging_alt_ready = nullptr, staging_join = nullptr;
     bool staged_misses = false;
+    bool pipeline_loader_misses = false, repack_pool_unavailable = false;
     std::unique_ptr<CpuPool> repack_pool;  // persistent workers for loader repacks (no per-wave thread spawn)
+    void start_repack_pool() {
+        if (repack_pool) return;
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        repack_pool = std::make_unique<CpuPool>(int(std::min(16u, std::max(1u, hw / 2))));
+    }
+    void swap_staging() {
+        std::swap(staging, staging_alt);
+        std::swap(staging_bytes, staging_alt_bytes);
+        std::swap(staging_ready, staging_alt_ready);
+    }
     char * device_staging = nullptr; size_t device_staging_bytes = 0;  // prepacked misses: one upload per prepare, then device-side scatter
     cudaStream_t miss_stream = nullptr; cudaEvent_t miss_done = nullptr; bool miss_pending = false;
     // TQueue: the cache owns its demand-miss stream (high priority; a caller's stream only switches split mode on, so the
@@ -628,9 +640,9 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         for (int id : missing) incoming.emplace_back(id, std::array<ExpertPayload, 3>{});
         // A bank needs one raw descriptor to discover its row layout. Existing banks need only tier addresses.
         if (!bank) {
-            auto & sample = incoming.front().second;
+            auto & sample = incoming.front().payload;
             sample = s.source(layer, missing.front());
-            for (int p = 0; p < 3; ++p) s.validate(sample[p], p);
+            for (int p = 0; p < 3; ++p) s.validate(sample[p], layer, p);
         }
     } else if (stream_payloads) {
         if (!s.staged_misses || s.prepacked) throw std::invalid_argument("mixed cache: async source requires row-layout staged misses");
@@ -688,27 +700,51 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     s.active = -1;
     bool all_loader = !s.tier && !stream_payloads && !s.staged_misses && !incoming.empty();
     if (all_loader && s.prepacked) for (const auto & item : incoming) if (item.prepacked) { all_loader = false; break; }
+    constexpr size_t kLoaderLot = 8;
+    bool pipeline = s.pipeline_loader_misses && all_loader && s.miss_stream && incoming.size() > kLoaderLot &&
+                    !s.prepacked && !s.batch_source && !s.async_batch_source &&
+                    std::all_of(bank->types.begin(), bank->types.end(), [](uint32_t type) {
+                        return expert_weight_format(type)->has_load_into();
+                    });
+    if (pipeline) {
+        try {
+            s.start_repack_pool();
+            pipeline = s.repack_pool->threads() > 1;
+        } catch (const std::system_error & e) {
+            std::fprintf(stderr, "mixed cache: repack workers could not start, using serial loader: %s\n", e.what());
+            pipeline = s.pipeline_loader_misses = false;
+            s.repack_pool_unavailable = true;
+        }
+    }
     if ((s.staged_misses || all_loader) && !incoming.empty()) {
         if (s.staged_misses && !stream_payloads) for (const auto & item : incoming) for (int p=0;p<3;++p)
             if (!item.payload[p].row_layout || bank->aux_stride[p] || item.payload[p].bytes.size != bank->stride[p])
                 throw std::invalid_argument("mixed cache: staged misses require bank-layout data without aux");
-        std::swap(s.staging, s.staging_alt); std::swap(s.staging_bytes, s.staging_alt_bytes);
-        std::swap(s.staging_ready, s.staging_alt_ready);
+        s.swap_staging();
         if (s.staging_ready) checked(cudaEventSynchronize(s.staging_ready));
     }
     const bool split = split_bank_layout_misses() || (this->split() && all_loader);
-    size_t need = 0;
-    if (!s.tier) for (const auto & item : incoming) {
+    size_t staging_experts = pipeline ? kLoaderLot : 0;
+    if (!s.tier && !pipeline) for (const auto & item : incoming) {
         const bool direct_reg = !stream_payloads && s.prepacked && s.registered && split && !host_coherent() &&
                                 item.prepacked != nullptr;
-        if (!direct_reg) need += State::expert_bytes(*bank);
+        if (!direct_reg) ++staging_experts;
     }
+    const size_t need = staging_experts * State::expert_bytes(*bank);
     if (need > s.staging_bytes) {
-        checked(cudaStreamSynchronize(s.stream)); if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
+        if (!pipeline) {
+            checked(cudaStreamSynchronize(s.stream)); if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
+        }
         if (s.staging) cudaFreeHost(s.staging);
         s.staging = nullptr; s.staging_bytes = 0;
         checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging), need)); s.staging_bytes = need;
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "STAGING grow layer %d: %zu experts, %.1f MB pinned%s\n", layer, incoming.size(), need / 1048576.0, (s.prepacked && !s.registered) ? " + device" : "");
+    }
+    if (pipeline && need > s.staging_alt_bytes) {
+        if (s.staging_alt_ready) checked(cudaEventSynchronize(s.staging_alt_ready));
+        if (s.staging_alt) cudaFreeHost(s.staging_alt);
+        s.staging_alt = nullptr; s.staging_alt_bytes = 0;
+        checked(cudaMallocHost(reinterpret_cast<void **>(&s.staging_alt), need)); s.staging_alt_bytes = need;
     }
     // device staging serves only an unregistered prepacked pack (one upload + scatter); tracked independently of the
     // double-buffered host staging so swapping staging <-> staging_alt cannot shrink device_staging below need.
@@ -773,20 +809,18 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     size_t per_expert = 0;
     std::array<size_t, 3> proj_off{};
     if (all_loader) for (int p = 0; p < 3; ++p) { proj_off[size_t(p)] = per_expert; per_expert += bank->stride[p] + bank->aux_stride[p]; }
-    if (all_loader) {
-        host_idle = true;  // staging_ready for this swapped staging buffer was synchronized above
-        repacked.resize(incoming.size());
-        const bool all_load_into = std::all_of(incoming.begin(), incoming.end(), [](const auto & item) {
-            return std::all_of(item.second.begin(), item.second.end(), [](const ExpertPayload & ep) {
-                return expert_weight_format(ep.type)->has_load_into();
-            });
+    const bool all_load_into = all_loader && std::all_of(incoming.begin(), incoming.end(), [](const auto & item) {
+        return std::all_of(item.payload.begin(), item.payload.end(), [](const ExpertPayload & ep) {
+            return expert_weight_format(ep.type)->has_load_into();
         });
+    });
+    auto repack = [&](size_t first, size_t count) {
         auto repack_one = [&](size_t k, int p) {
             const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
             const size_t stride = bank->stride[p], aux_stride = bank->aux_stride[p];
             char * dst_p = s.staging + k * per_expert + proj_off[size_t(p)];
             char * dst_aux = aux_stride ? (dst_p + stride) : nullptr;
-            const auto & payload = incoming[k].payload[p];
+            const auto & payload = incoming[first + k].payload[p];
             const WeightFormat * wf = expert_weight_format(payload.type);
             Mat m{};
             if (!wf->load_into(payload.bytes.data, payload.bytes.size, rows, cols, dst_p, stride, dst_aux, aux_stride, m)) {
@@ -803,21 +837,31 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
                 throw std::invalid_argument("mixed cache: per-expert runtime format changed");
             repacked[k].p[size_t(p)] = m.p; repacked[k].aux[size_t(p)] = m.aux;
         };
-        if (all_load_into) {
-            if (!s.repack_pool) {
-                const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-                s.repack_pool = std::make_unique<CpuPool>(int(std::min(16u, std::max(1u, hw / 2))));
-            }
-            s.repack_pool->run(int(incoming.size() * 3), [&](int task) { repack_one(size_t(task) / 3, task % 3); });
+        if (all_load_into && !s.repack_pool_unavailable) {
+            s.start_repack_pool();
+            s.repack_pool->run(int(count * 3), [&](int task) { repack_one(size_t(task) / 3, task % 3); });
         } else {
             // Formats without load_into() may fan out inside load(); run serially here to avoid nested thread pools.
-            for (size_t k = 0; k < incoming.size(); ++k)
+            for (size_t k = 0; k < count; ++k)
                 for (int p = 0; p < 3; ++p) repack_one(k, p);
         }
+    };
+    if (all_loader) {
+        host_idle = true;  // staging_ready for this swapped staging buffer was synchronized above
+        repacked.resize(pipeline ? kLoaderLot : incoming.size());
+        if (!pipeline) repack(0, incoming.size());
     }
     try {
-    for (size_t inc_idx = 0; inc_idx < incoming.size(); ++inc_idx) {
-        auto & item = incoming[inc_idx];
+    for (size_t in_idx = 0; in_idx < incoming.size(); ++in_idx) {
+        if (pipeline && in_idx % kLoaderLot == 0) {
+            if (in_idx) {
+                s.swap_staging();
+                if (s.staging_ready) checked(cudaEventSynchronize(s.staging_ready));
+            }
+            // The caller and pool workers fill this half while DMA reads the other one.
+            repack(in_idx, std::min(kLoaderLot, incoming.size() - in_idx));
+        }
+        auto & item = incoming[in_idx];
         const int id = item.id;
         auto & payload = item.payload;
         if (stream_payloads) {
@@ -953,7 +997,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             s.counters.transfer_bytes += total;
             batch_commit.push_back({id, target});
         } else if (!repacked.empty()) {
-            const auto & r = repacked[inc_idx];
+            const auto & r = repacked[pipeline ? in_idx % kLoaderLot : in_idx];
             for (int p = 0; p < 3; ++p) {
                 const auto & destination = bank->matrices[p];
                 batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p]);
@@ -1004,6 +1048,11 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         bank->ids[target] = id; bank->ages[target] = ++s.clock; bank->pf_age[target] = 0; s.where[id] = target;
         if (pick_space >= 0) ++s.counters.hits; else ++s.counters.misses;
         if (stream_payloads) payload = {}; // pinned staging owns the bytes until its completion event
+        if (pipeline && ((in_idx + 1) % kLoaderLot == 0 || in_idx + 1 == incoming.size())) {
+            flush_batch();
+            if (!s.staging_ready) checked(cudaEventCreateWithFlags(&s.staging_ready, cudaEventDisableTiming));
+            checked(cudaEventRecord(s.staging_ready, up));
+        }
     }
     flush_batch();
     if (!scatter.empty()) {
@@ -1026,7 +1075,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     } else
         for (const auto & d : direct) { checked(cudaMemcpyAsync(d.dst, d.src, d.bytes, cudaMemcpyHostToDevice, split ? up : s.stream)); ++s.counters.miss_copies; }
     if (!picked.empty()) tqllm_cuda::scatter_copy(picked.data(), int(picked.size()), up);
-    if (used_staging_up || used_staging_stream) {
+    if (!pipeline && (used_staging_up || used_staging_stream)) {
         if (!s.staging_ready) checked(cudaEventCreateWithFlags(&s.staging_ready, cudaEventDisableTiming));
         if (used_staging_up && used_staging_stream && up != s.stream) {
             if (!s.staging_join) checked(cudaEventCreateWithFlags(&s.staging_join, cudaEventDisableTiming));
@@ -1044,10 +1093,15 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     } catch (...) {
         for (auto [id, target] : batch_commit) { if (bank->ids[target] == id) bank->ids[target] = -1; if (s.where[id] == target) s.where[id] = -1; }
         // A later read or submission may fail after earlier records started DMA. Drain every submitted stream.
-        if (!s.tier) try { flush_batch(); } catch (...) {}
+        if (!s.tier && !pipeline) try { flush_batch(); } catch (...) {}
         if (dma_issued || used_staging_up || !direct.empty() || !picked.empty()) cudaStreamSynchronize(up);
         if (used_staging_stream || !scatter.empty() || (!split && !direct.empty())) cudaStreamSynchronize(s.stream);
         for (int id : demoted) s.tier->discard(layer, id);
+        if (pipeline) {
+            // run() has finished every repack task even on error; leave the next prepare on the serial path.
+            s.repack_pool.reset();
+            s.pipeline_loader_misses = false;
+        }
         throw;
     }
     if (s.park) {  // this layer runs now: its queued guesses are useless, its parked ones become dead letters
@@ -1367,6 +1421,7 @@ bool MixedExpertCache::full_bank(int layer, std::vector<int> & slot_of) const {
 }
 void MixedExpertCache::set_batch_source(BatchSource source) { state_->batch_source=std::move(source); }
 void MixedExpertCache::set_async_batch_source(AsyncBatchSource source) { state_->async_batch_source=std::move(source); }
+void MixedExpertCache::set_loader_miss_pipeline(bool enabled) { state_->pipeline_loader_misses = enabled; }
 void MixedExpertCache::set_staged_misses(bool enabled) {
     auto & s = *state_; checked(cudaStreamSynchronize(s.stream));
     if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));

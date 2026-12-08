@@ -86,6 +86,8 @@ public:
     // Ordered read futures; known staged banks start copying each record before later reads finish.
     using AsyncBatchSource = std::function<std::vector<std::shared_future<std::array<ExpertPayload,3>>>(int,const std::vector<int> &)>;
     void set_async_batch_source(AsyncBatchSource);
+    // Opt in for the DS41 raw GGUF source: overlap CPU load_into() with H2D on the bound miss stream.
+    void set_loader_miss_pipeline(bool enabled);
     std::vector<int> prepare(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Order miss uploads before subsequent work on the compute stream.
     std::vector<int> prepare_for_compute(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);

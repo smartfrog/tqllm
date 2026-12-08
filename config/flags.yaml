@@ -41,6 +41,12 @@ flags:
     owner: "deepseek41"
     expiry: "2027-03-01"
     doc: "DeepSeek-V4.1: opt-in pinned expert tier cap in MiB per host, shared by local ranks and reduced to leave host RAM headroom. Off by default (0: the GGUF loader alone). Measured on two RTX 3090s at the 24 GiB/rank cap it was a net loss: steady prefill 27.2 s vs 23.4 s (+16 %), converged decode 17.4 vs 15.5 tok/s (+12 %), a 128-token request 9 % slower end to end, break-even ~540 generated tokens; set it only to experiment with the tier."
+  - name: TQLLM_DS41_LOADER_MISS_PIPELINE
+    kind: user
+    default: "0"
+    owner: "deepseek41"
+    expiry: "2027-03-01"
+    doc: "DeepSeek-V4.1: set to 1 to overlap raw GGUF expert repacking and DMA for non-tier bank misses in lots of eight experts."
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"
