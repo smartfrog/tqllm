@@ -29,7 +29,7 @@ class RouteReplayTest(unittest.TestCase):
             self.assertEqual(result.totals["observed"].previous, 0)
             self.assertEqual(set(result.totals), {"observed", "current", "lru", "decayed", "protected"})
             proc = subprocess.run([sys.executable, replay.__file__, path], check=True, capture_output=True, text=True)
-            self.assertIn("| all | — | 6 | protected |", proc.stdout)
+            self.assertIn("| all | - | 6 | protected |", proc.stdout)
             original = path.read_bytes()
             failed = subprocess.run([WRITER, path], capture_output=True, text=True)
             self.assertEqual(failed.returncode, 3)

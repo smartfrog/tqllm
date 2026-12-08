@@ -27,7 +27,7 @@ HISTORY = struct.Struct("<fBQ")
 ROUTE = struct.Struct("<HIIHIIQ")
 POLICIES = ("current", "lru", "decayed", "protected")
 DISTANCE_LIMITS = (5, 15, 31, 63, 127, 255)
-DISTANCE_BUCKETS = ("cold", "0–5", "6–15", "16–31", "32–63", "64–127", "128–255", "256+")
+DISTANCE_BUCKETS = ("cold", "0-5", "6-15", "16-31", "32-63", "64-127", "128-255", "256+")
 
 
 @dataclass(frozen=True)
@@ -286,7 +286,7 @@ def print_tables(header, layers):
     print("|---|---:|---:|---|---:|---:|---:|---:|---:|---:|")
     sums = {}
     for label, totals in [(i, r.totals) for i, r in layers.items() if r.steps] + [("all", sums)]:
-        cap = "/".join(map(str, sorted(layers[label].caps))) if label != "all" else "—"
+        cap = "/".join(map(str, sorted(layers[label].caps))) if label != "all" else "-"
         steps = layers[label].steps if label != "all" else max(r.steps for r in layers.values())
         for name, row in totals.items():
             rate = 100 * (1 - row.misses / row.requested) if row.requested else 0
