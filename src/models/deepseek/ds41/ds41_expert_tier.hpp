@@ -13,10 +13,12 @@
 
 namespace tqllm {
 
+// The measured two-rank configuration (24 GiB per rank). The tier is opt-in: an unset or empty
+// TQLLM_DS41_HOST_TIER_MIB keeps it off, and setting this cap was a net loss on two RTX 3090s.
 inline constexpr size_t kDs41HostTierCap = size_t(48) << 30;
 
 inline size_t ds41_host_tier_cap(const char *value) {
-    if (!value || !*value) return kDs41HostTierCap;
+    if (!value || !*value) return 0;
     const std::string_view text(value);
     size_t mib = 0;
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);

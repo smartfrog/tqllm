@@ -44,10 +44,16 @@ size_t bank_slot_bytes(const GgufTensor &t) {
 
 size_t ds41_host_tier_allowance(int local_ranks) {
     const size_t cap = ds41_host_tier_cap(std::getenv("TQLLM_DS41_HOST_TIER_MIB"));
-    if (!cap) return 0;
+    if (!cap) {
+        std::fprintf(stderr, "deepseek41: host expert tier disabled (TQLLM_DS41_HOST_TIER_MIB unset or 0; the tier is opt-in)\n");
+        return 0;
+    }
     std::ifstream meminfo("/proc/meminfo");
     const std::string text(std::istreambuf_iterator<char>(meminfo), {});
-    return ds41_host_tier_allowance(host_ram_bytes(), host_available_bytes(text), local_ranks, cap);
+    const size_t allowance = ds41_host_tier_allowance(host_ram_bytes(), host_available_bytes(text), local_ranks, cap);
+    if (!allowance)
+        std::fprintf(stderr, "deepseek41: host expert tier disabled (not enough host RAM for the requested cap)\n");
+    return allowance;
 }
 
 void ds41_check(cudaError_t status, const char *what) {
@@ -299,7 +305,10 @@ void Ds41Cuda::setup_expert_tier(const std::vector<size_t> &slot_bytes, const st
                      lo, hi - 1, reason, double(allowance) / (size_t(1) << 30));
     };
     const size_t bytes = ds41_host_tier_bytes(allowance, slot_bytes, slots, cfg.n_experts);
-    if (!bytes) return disabled(allowance ? "a size class cannot hold one bank wave" : "no host budget");
+    if (!bytes) {
+        if (!allowance) return;  // ds41_host_tier_allowance() already reported why the tier is off
+        return disabled("a size class cannot hold one bank wave");
+    }
     int device = 0, integrated = 0;
     ds41_check(cudaGetDevice(&device), "finding CUDA device for the host expert tier");
     ds41_check(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device), "checking for shared device memory");

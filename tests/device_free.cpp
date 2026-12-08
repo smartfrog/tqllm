@@ -84,9 +84,10 @@ int main() {
     expect(tqllm::HostExpertTier::blocks_for(second_rank, 24 * GiB), 3078, "DS41 rank 1 block count");
     expect(tqllm::ds41_host_tier_bytes(24 * GiB, first_rank, std::vector<int>(20, 120), 384), 24 * GiB, "DS41 rank 0 enables the tier");
     expect(tqllm::ds41_host_tier_bytes(24 * GiB, second_rank, std::vector<int>(20, 115), 384), 24 * GiB, "DS41 rank 1 enables the tier");
-    expect(tqllm::ds41_host_tier_cap(nullptr), 48 * GiB, "DS41 defaults to 48 GiB per host");
-    expect(tqllm::ds41_host_tier_cap(""), 48 * GiB, "DS41 treats an empty override as unset");
+    expect(tqllm::ds41_host_tier_cap(nullptr), 0, "DS41 keeps the host tier off by default");
+    expect(tqllm::ds41_host_tier_cap(""), 0, "DS41 treats an empty override as off");
     expect(tqllm::ds41_host_tier_cap("0"), 0, "DS41 accepts zero to disable the tier");
+    expect(tqllm::ds41_host_tier_cap("49152"), 48 * GiB, "DS41 keeps the measured 48 GiB opt-in cap available");
     expect(tqllm::ds41_host_tier_cap("1024"), GiB, "DS41 interprets the override in MiB");
     bool invalid_cap = false;
     try { (void)tqllm::ds41_host_tier_cap("-1"); }
