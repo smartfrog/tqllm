@@ -1,4 +1,5 @@
 #pragma once
+#include "fitq_file.hpp"
 #include "hf_folder.hpp"
 #include <filesystem>
 #include <fstream>
@@ -10,6 +11,7 @@ inline std::string tokenizer_for(const std::string & model, const std::string & 
     if (!tokenizer.empty()) return tokenizer;
     const std::string ext = ".gguf";
     if (model.size() > ext.size() && model.compare(model.size() - ext.size(), ext.size(), ext) == 0) return model;
+    if (fitq::is_fitq_source(model)) return fitq::fitq_folder(model).string();
     if (hf_folder(model)) return model;  // tokenizer.json of the folder
     const std::string tqfn = ".tqfn";
     if (model.size() > tqfn.size() && model.compare(model.size() - tqfn.size(), tqfn.size(), tqfn) == 0) {

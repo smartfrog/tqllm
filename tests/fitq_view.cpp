@@ -1,0 +1,227 @@
+#include "fitq_fixture.hpp"
+#include "gguf_mapped.hpp"
+#include "hf_arch.hpp"
+#include "qwen4exp.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+
+namespace {
+
+using namespace fitq_test;
+using namespace tqllm;
+
+const std::string trunk = "model.language_model.layers.";
+
+fitq::Bytes bytes(GgufBytes data) { return {reinterpret_cast<const uint8_t *>(data.data), data.size}; }
+
+bool same(fitq::Bytes a, fitq::Bytes b) { return std::ranges::equal(a, b); }
+
+void payload(GgufBytes data, const fitq::File & reader, const std::string & name, size_t row0,
+             size_t rows, uint8_t code, size_t slot = 0) {
+    const auto & record = reader.record(name);
+    auto content = bytes(data);
+    check(content.size() >= sizeof(FitqMat), name + ": payload has no header");
+    FitqMat hdr;
+    std::memcpy(&hdr, content.data(), sizeof hdr);
+    content = content.subspan(sizeof hdr);
+    check(hdr.magic == 0x51544946 && hdr.code == code, name + ": magic/code");
+    check(hdr.rows == rows && hdr.cols == record.shape[1], name + ": header dimensions");
+    check(hdr.unit == record.unit && hdr.centre == record.centre, name + ": stored unit/centre");
+    check(hdr.rot_in_log2 == std::countr_zero(record.rot_in) && hdr.rot_out_log2 == std::countr_zero(record.rot_out),
+          name + ": rotation");
+    const auto sign = record.sign_in ? reader.record(*record.sign_in).part("bits") : fitq::Bytes{};
+    const auto out_sign = record.rot_out > 1 ? record.part("out_signs") : fitq::Bytes{};
+    check(hdr.flags == ((sign.empty() ? 0 : 2) | (out_sign.empty() ? 0 : 1)), name + ": sign flags");
+    auto part = [&](size_t n, fitq::Bytes expected, const char * key) {
+        check(n == expected.size() && n <= content.size() && same(content.first(n), expected), name + ": " + key);
+        content = content.subspan(n);
+    };
+    part(hdr.sign_bytes, sign, "input signs");
+    part(hdr.row_scale_bytes, record.part("s_row").subspan(2 * row0, 2 * rows), "scales");
+    part(hdr.out_sign_bytes, out_sign.empty() ? out_sign : out_sign.subspan(row0 / 8, rows / 8), "output signs");
+    const auto stream = record.part(code == 7 ? "u8" : "streams");
+    const auto stride = stream.size() / record.shape[0];
+    part(hdr.stream_bytes, stream.subspan(row0 * stride, rows * stride), "streams");
+    check(hdr.slot_bytes == slot && (slot ? data.size == slot : content.empty()), name + ": slot size");
+    check(std::ranges::all_of(hdr.reserved, [](auto b) { return b == 0; }) &&
+          std::ranges::all_of(content, [](auto b) { return b == 0; }), name + ": zero padding");
+}
+
+uint32_t expected_type(std::string_view name, const GgufTensor & ref) {
+    if (name == "token_embd.weight") return GGML_FITQ_INT8ROW;
+    if (name == "per_layer_token_embd.weight") return GGML_FITQ_PACKEDROW;
+    if (name.ends_with("_exps.weight")) return GGML_FITQ_EXPS;
+    if (name == "output.weight" || name == "blk.0.ssm_out.weight" || name == "blk.1.attn_output.weight")
+        return GGML_FITQ_PLAIN8;
+    if (name == "blk.0.attn_qkv.weight" || name == "blk.0.attn_gate.weight" || name == "blk.1.attn_q.weight")
+        return GGML_FITQ_T6;
+    if (name.starts_with("blk.2.")) {
+        const auto tensor = name.substr(6);
+        if (tensor == "indexer.q_proj.weight" || tensor == "indexer.k_proj.weight") return GGML_FITQ_T4;
+        if (ref.type == GGML_Q4_1 && (tensor.starts_with("attn_") || tensor.ends_with("_shexp.weight"))) return GGML_FITQ_T4;
+    }
+    if (ref.type == GGML_Q4_1) return GGML_BF16;
+    return ref.type;
+}
+
+void compare_views(const MappedGguf & model, const MappedGguf & hf_view) {
+    const auto & f = model.file();
+    const auto & hf = hf_view.file();
+    check(qwen4exp_config(f) == qwen4exp_config(hf), "FITQ config differs from HF");
+    check(f.kv.size() == hf.kv.size(), "FITQ metadata count differs from HF");
+    for (const auto & [key, a] : hf.kv) {
+        const auto & b = f.kv.at(key);
+        check(a.num == b.num && a.str == b.str && a.arr == b.arr && a.strs == b.strs, key + ": metadata differs");
+    }
+
+    check(f.tensors.size() == hf.tensors.size() + 1, "FITQ tensor count differs from HF + split MTP half");
+    for (const auto & [name, ref] : hf.tensors) {
+        if (name == "blk.2.nextn.eh_proj.weight") {
+            for (const auto half : {"blk.2.nextn.eh_proj_embd.weight", "blk.2.nextn.eh_proj_hidden.weight"}) {
+                const auto & t = f.tensors.at(half);
+                check(t.type == GGML_FITQ_T4 && t.ne == Shape{ref.ne.at(0) / 2, ref.ne.at(1)} && t.make,
+                      std::string(half) + ": MTP half");
+            }
+            continue;
+        }
+        const auto & t = f.tensors.at(name);
+        check(t.ne == ref.ne, name + ": shape differs from HF");
+        check(t.type == expected_type(name, ref), name + ": unexpected FITQ type");
+        check(bool(t.make_slice) == bool(ref.make_slice), name + ": expert builder differs from HF");
+        const bool lookup = t.type == GGML_FITQ_INT8ROW || t.type == GGML_FITQ_PACKEDROW;
+        check(bool(t.gather) == lookup, name + ": gather hook");
+        if (lookup) {
+            const std::vector<uint64_t> rows{t.ne[1] - 1, 0, 2, t.ne[1] - 1};
+            check(model.gather_rows(name, rows) == hf_view.gather_rows(name, rows), name + ": gathered values");
+            refuses("out of range", [&] { model.gather_rows(name, {t.ne[1]}); });
+        } else if (t.type != GGML_FITQ_EXPS) {
+            const auto view = model.tensor(name);
+            check(view.size == t.bytes, name + ": built or stored byte count");
+            const bool exact = t.type == GGML_F32 || t.type == GGML_F16 || t.type == GGML_BF16;
+            if (exact && t.type == ref.type && name != "blk.0.ssm_alpha.weight")
+                check(same(bytes(view), bytes(hf_view.tensor(name))), name + ": exact or transformed values differ");
+        }
+    }
+}
+
+void check_payloads(const MappedGguf & model, const fitq::File & reader) {
+    payload(model.tensor("output.weight"), reader, "lm_head.weight", 0, 512, 7);
+    payload(model.tensor("blk.0.attn_qkv.weight"), reader, trunk + "0.linear_attn.in_proj_qkv.weight", 0, 256, 6);
+    payload(model.tensor("blk.2.indexer.q_proj.weight"), reader, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", 0, 128, 4);
+    payload(model.tensor("blk.2.indexer.k_proj.weight"), reader, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", 128, 64, 4);
+    payload(model.tensor("blk.2.nextn.eh_proj_embd.weight"), reader, "mtp.fc_embedding.weight", 0, 256, 4);
+    payload(model.tensor("blk.2.nextn.eh_proj_hidden.weight"), reader, "mtp.fc_hidden.weight", 0, 256, 4);
+    const auto & qk = reader.record(trunk + "1.self_attn.indexer.index_qk_proj.weight").parts.at("data");
+    const auto & k = model.file().tensors.at("blk.1.indexer.k_proj.weight");
+    check(!k.built() && k.offset == qk.offset() + 128 * 256 * 2 && k.file == reader.path().string(), "stored indexer K range");
+    const auto alpha = trunk + "0.linear_attn.in_proj_a.weight";
+    check(same(bytes(model.tensor("blk.0.ssm_alpha.weight")), reader.record(alpha).part("data")), "GDN alpha stays in source order");
+    check(!model.file().tensors.at("blk.0.ssm_dt.bias").built(), "exact F32 remains a stored range");
+
+    constexpr uint8_t code[] = {2, 3, 4, 5};
+    for (int l = 0; l < 3; ++l) {
+        const auto d = "blk." + std::to_string(l) + ".ffn_";
+        const auto s = (l == 2 ? "mtp.layers.0." : trunk + std::to_string(l) + ".") + std::string("mlp.experts.");
+        for (const std::string proj : {"gate", "up", "down"}) {
+            const bool down = proj == "down";
+            const auto name = d + proj + "_exps.weight";
+            const size_t slot = model.file().tensors.at(name).bytes / 4;
+            const size_t count = down ? 256 : 64, cols = down ? 64 : 256;
+            const size_t max_stream = count * cols / 256 * (l == 2 ? 128 : 160);
+            const size_t minimum = ((64 + cols / 8 + count * 2 + count / 8 + max_stream) + 63) & ~size_t(63);
+            check(slot == minimum, name + ": slot sized for widest code");
+            for (size_t e = 0; e < 4; ++e) {
+                const auto [b, owner] = model.expert_owned(name, e);
+                check(bool(owner), name + ": slice lifetime");
+                payload(b, reader, s + std::to_string(e) + (down ? ".down" : ".gate_up"),
+                        proj == "up" ? 64 : 0, count, l == 2 ? 4 : code[down ? 3 - e : e], slot);
+            }
+            refuses("expert index", [&] { model.expert_owned(name, 4); });
+        }
+    }
+}
+
+void check_paths(const fs::path & dir) {
+    const auto file = dir / "model.fitq", second = dir / "second.fitq";
+    const auto empty = dir / "empty";
+    fs::create_directory(empty);
+    write(empty / "ignored.FITQ", "");
+    fs::create_directory(empty / "ignored.fitq");
+    check(!fitq::is_fitq_source(empty) && !fitq::is_fitq_source(empty / "ignored.FITQ") &&
+          !fitq::is_fitq_source(empty / "missing.fitq"), "zero regular lowercase FITQ files");
+    refuses("no .fitq file", [&] { fitq::fitq_folder(empty); });
+    check(fitq::is_fitq_source(dir) && fitq::is_fitq_source(file), "detect both source forms");
+    check(fitq::fitq_folder(dir) == dir && fitq::fitq_folder(file) == dir, "resolve the sidecar folder");
+    fs::copy_file(file, second);
+    check(fitq::is_fitq_source(dir), "ambiguous folder stays a FITQ source");
+    refuses("multiple .fitq files", [&] { fitq::fitq_folder(dir); });
+    refuses(dir.string(), [&] { MappedGguf model(dir.string()); });
+    const MappedGguf explicit_file(file.string());
+    check(explicit_file.folder() && explicit_file.file().tensors.contains("output.weight"), "open an explicit FITQ file");
+    fs::remove(second);
+}
+
+void check_sidecars(const fs::path & dir) {
+    for (const std::string name : {"config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"}) {
+        const auto path = dir / name;
+        const auto content = read(path);
+        auto modified = content;
+        modified[0] ^= 1;
+        write(path, modified);
+        refuses("meta.source_files." + name + ".sha256", [&] { MappedGguf model(dir.string()); });
+        write(path, content);
+    }
+}
+
+void real_check(const char * dir) {
+    const MappedGguf model(dir);
+    const auto & f = model.file();
+    const auto cfg = qwen4exp_config(f);
+    check(cfg.layers == 40 && cfg.experts == 256 && cfg.ple_layers == std::vector<int>{1}, "real checkpoint config");
+    check(f.tensors.size() == 1055, "real tensor count: " + std::to_string(f.tensors.size()));
+    for (int l = 0; l <= cfg.layers; ++l) {
+        const auto block = "blk." + std::to_string(l) + ".";
+        for (const std::string proj : {"gate", "up", "down"}) {
+            const auto name = block + "ffn_" + proj + "_exps.weight";
+            const auto & t = f.tensors.at(name);
+            check(t.type == GGML_FITQ_EXPS && t.ne.at(2) == 256 && bool(t.make_slice), name + ": expert bank");
+        }
+    }
+    for (const auto name : {"blk.0.attn_qkv.weight", "blk.3.attn_output.weight", "blk.1.ple_key.weight",
+                            "blk.1.ple_value.weight", "blk.40.nextn.eh_proj_embd.weight"})
+        check(f.tensors.contains(name), std::string("real folder missing ") + name);
+    check(f.tensors.at("output.weight").ne == Shape{2048, 248320}, "real LM head shape");
+    check(f.tensors.at("token_embd.weight").ne == Shape{2048, 248320}, "real token embedding shape");
+    const auto & table = f.tensors.at("per_layer_token_embd.weight");
+    check(table.ne == Shape{128, 160003584} && table.gather, "real n-gram table shape");
+    const auto rows = model.gather_rows("per_layer_token_embd.weight", {1250027, 1250028, table.ne[1] - 1});
+    check(rows.size() == 384 && std::ranges::all_of(rows, [](float v) { return std::isfinite(v); }),
+          "real n-gram rows across shards");
+    std::cout << "real FITQ: " << f.tensors.size()
+              << " tensors; 123 gate/up/down banks; dense, PLE layer 1, embeddings, LM head and MTP names checked\n";
+}
+
+} // namespace
+
+int main() try {
+    const TempFolder temp;
+    const auto fitq_dir = temp.path / "fitq", hf_dir = temp.path / "hf";
+    const Qwen4Fixture fixture(fitq_dir, hf_dir);
+    const fitq::File reader(fitq_dir, {.verify_payload = true});
+    const MappedGguf model(fitq_dir.string()), hf(hf_dir.string());
+    compare_views(model, hf);
+    check_payloads(model, reader);
+    check_paths(fitq_dir);
+    check_sidecars(fitq_dir);
+    if (const char * dir = std::getenv("FITQ_MODEL_DIR"); dir && *dir) real_check(dir);
+    else std::cout << "FITQ_MODEL_DIR unset: real folder check skipped\n";
+    std::cout << "fitq-view: " << model.file().tensors.size() << " synthetic tensors OK\n";
+} catch (const std::exception & e) {
+    std::cerr << "fitq-view: " << e.what() << '\n';
+    return 1;
+}

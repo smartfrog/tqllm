@@ -11,6 +11,7 @@
 #include "device_free.hpp"
 #include "fn_engine.hpp"
 #include "gguf.hpp"
+#include "fitq_file.hpp"
 #include "fn_ablate.hpp"
 #include "core/tp_comm.hpp"
 #include "core/split_bounds.hpp"
@@ -61,10 +62,17 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // (GdnSeqs / AttnSeqs / QsaBlockJobs kMax); checked once the manifest is read
     require(nslots <= 128, "Flash-Next serves up to --np 128");
     auto & f = f_;
-    const bool is_gguf = std::filesystem::path(manifest).extension() == ".gguf";
+    const bool is_fitq = fitq::is_fitq_source(manifest);
+    const bool is_gguf = std::filesystem::path(manifest).extension() == ".gguf" || is_fitq;
     bool slots_given = false;
     if (is_gguf) {
-        f.ggufs = tqllm::gguf_split_paths(manifest);
+        if (is_fitq) {
+            f.ggufs = {fitq::fitq_folder(manifest).string()};
+            require(weight_format(GGML_FITQ_PLAIN8) && expert_weight_format(GGML_FITQ_EXPS),
+                    "FITQ inference needs dense and expert weight formats");
+        } else {
+            f.ggufs = tqllm::gguf_split_paths(manifest);
+        }
         slots_given = true; f.slots_auto = true; f.slots = kAutoStartSlots;
     } else {
         std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);

@@ -15,6 +15,8 @@ int main() {
     check(tqllm::tokenizer_for("", "").empty(), "nothing given: none");
     const auto dir = std::filesystem::temp_directory_path() / "tqfn_tokenizer_test";
     std::filesystem::create_directories(dir);
+    std::ofstream(dir / "model.fitq").put('\0');
+    check(tqllm::tokenizer_for((dir / "model.fitq").string(), "") == dir.string(), ".fitq without --tokenizer: its folder");
     std::ofstream(dir / "m.tqfn") << "# manifest\nmtp=mtp.gguf\ngguf=part-00001.gguf\ngguf=/abs/part-00002.gguf\n";
     check(tqllm::tokenizer_for((dir / "m.tqfn").string(), "") == (dir / "part-00001.gguf").string(), ".tqfn without --tokenizer: its first gguf= shard");
     std::ofstream(dir / "abs.tqfn") << "gguf=/models/x-00001.gguf\n";

@@ -17,6 +17,11 @@ namespace tqllm::fitq {
 
 using Bytes = std::span<const uint8_t>;
 
+// Classification only: an ambiguous folder is still a FITQ source.
+bool is_fitq_source(const std::filesystem::path & path);
+// The sidecar folder; validates the file or the folder's unique FITQ entry.
+std::filesystem::path fitq_folder(const std::filesystem::path & path);
+
 // Borrows the path and read-only mapping from the owning File.
 class Part {
 public:

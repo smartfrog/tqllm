@@ -1,6 +1,7 @@
 #include "gguf_mapped.hpp"
 #include "dequant.hpp"
 #include "hf_folder.hpp"
+#include "fitq_file.hpp"
 #include <map>
 #include <set>
 #include <mutex>
@@ -51,7 +52,7 @@ struct MappedGguf::Folder {
 };
 
 MappedGguf::MappedGguf(const std::string & path, GgufDialect dialect) {
-    if (hf_folder(path)) { folder_ = std::make_unique<Folder>(); file_ = hf_open(path); return; }
+    if (fitq::is_fitq_source(path) || hf_folder(path)) { folder_ = std::make_unique<Folder>(); file_ = hf_open(path); return; }
     mapping_ = std::make_unique<Mapping>(path); file_ = gguf_open_shard(path, dialect);
 }
 MappedGguf::MappedGguf(const std::string & path, Raw) : mapping_(std::make_unique<Mapping>(path)) { file_.path = path; }

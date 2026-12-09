@@ -72,19 +72,21 @@ size_t product(size_t a, size_t b, std::string_view field) {
     return a * b;
 }
 
+bool fitq_suffix(const fs::path & path) { return path.filename().string().ends_with(".fitq"); }
+
 fs::path find_file(const fs::path & path) try {
     if (!fs::is_directory(path)) {
-        if (!path.filename().string().ends_with(".fitq")) refuse("path", "expected a .fitq file or a folder");
+        if (!fitq_suffix(path)) refuse("path", "expected a .fitq file or a folder");
         if (!fs::is_regular_file(path)) refuse("path", "expected a regular .fitq file");
         return fs::absolute(path);
     }
     fs::path file;
     for (const auto & entry : fs::directory_iterator(path)) {
-        if (!entry.path().filename().string().ends_with(".fitq") || !entry.is_regular_file()) continue;
-        if (!file.empty()) refuse("folder", "multiple .fitq files");
+        if (!fitq_suffix(entry.path()) || !entry.is_regular_file()) continue;
+        if (!file.empty()) refuse("folder " + path.string(), "multiple .fitq files");
         file = entry.path();
     }
-    if (file.empty()) refuse("folder", "no .fitq file");
+    if (file.empty()) refuse("folder " + path.string(), "no .fitq file");
     return fs::absolute(file);
 } catch (const fs::filesystem_error & e) {
     refuse("FITQ path " + path.string(), e.code().message());
@@ -318,6 +320,18 @@ void verify_values(const Record & record) {
 }
 
 } // namespace
+
+bool is_fitq_source(const fs::path & path) {
+    std::error_code ec;
+    if (fitq_suffix(path) && fs::is_regular_file(path, ec)) return true;
+    for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_error;
+        if (fitq_suffix(it->path()) && it->is_regular_file(entry_error)) return true;
+    }
+    return false;
+}
+
+fs::path fitq_folder(const fs::path & path) { return find_file(path).parent_path(); }
 
 File::File(const fs::path & path, OpenOptions options)
     : path_(find_file(path)) {

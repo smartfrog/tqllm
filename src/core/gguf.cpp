@@ -1,6 +1,7 @@
 #include "gguf.hpp"
 #include "paw_gguf.hpp"
 #include "hf_folder.hpp"
+#include "fitq_file.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -166,6 +167,15 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
             elems = 640; bytes = 2 + 40 * uint64_t(gguf_fnt_kb(type)); return true;
         case GGML_FNT4G512: case GGML_FNT5G512: case GGML_FNT6G512: case GGML_FNT7G512: case GGML_FNT8G512:  // FP16 scale + 4 x k * 8 B
             elems = 512; bytes = 2 + 32 * uint64_t(gguf_fnt_kb(type)); return true;
+        // Stream bytes only. The FITQ view sizes matrix headers, signs and scales separately.
+        case GGML_FITQ_T2:    elems = 256; bytes = 64;  return true;
+        case GGML_FITQ_T2P5:  elems = 256; bytes = 80;  return true;
+        case GGML_FITQ_T3:    elems = 256; bytes = 96;  return true;
+        case GGML_FITQ_T3P5:  elems = 256; bytes = 112; return true;
+        case GGML_FITQ_T4:    elems = 256; bytes = 128; return true;
+        case GGML_FITQ_T5:    elems = 256; bytes = 160; return true;
+        case GGML_FITQ_T6:    elems = 256; bytes = 192; return true;
+        case GGML_FITQ_PLAIN8: elems = 256; bytes = 256; return true;
         default: return false;
     }
 }
@@ -453,7 +463,7 @@ std::vector<std::string> gguf_split_paths(const std::string & path, GgufDialect 
 }
 
 GgufFile gguf_open(const std::string & path, GgufDialect dialect) {
-    if (hf_folder(path)) return hf_open(path);  // a Hugging Face checkpoint folder, opened in place
+    if (fitq::is_fitq_source(path) || hf_folder(path)) return hf_open(path);
     const auto paths = gguf_split_paths(path, dialect);
     if (paths.size() <= 1) {
         GgufFile f = gguf_open_shard(path, dialect);

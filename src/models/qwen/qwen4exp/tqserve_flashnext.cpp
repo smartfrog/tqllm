@@ -3,6 +3,7 @@
 #include "fn_engine.hpp"
 #include "core/tp_comm.hpp"
 #include "gguf.hpp"
+#include "fitq_file.hpp"
 #include "tqllm/tokenizer.hpp"
 
 namespace {
@@ -55,10 +56,10 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
     }
     return std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
 }
-// a model path ending in .tqfn or a qwen4exp GGUF selects Flash-Next; this object file is linked
+// A .tqfn manifest, qwen4exp GGUF or FITQ source selects Flash-Next; this object file is linked
 // into tqserve directly (not through the static library), so its registration runs
 const bool registered_flashnext = (tqllm::register_engine({"flashnext", [](const std::filesystem::path & p) {
-                                                               return p.extension() == ".tqfn" ||
+                                                               return p.extension() == ".tqfn" || tqllm::fitq::is_fitq_source(p) ||
                                                                       (p.extension() == ".gguf" && tqllm::gguf_architecture(p.string()) == "qwen4exp");
                                                            },
                                                            &make_flashnext}), true);

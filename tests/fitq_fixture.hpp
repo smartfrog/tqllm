@@ -202,7 +202,7 @@ public:
         ple(p + "layers.0.ple.");
         block("mtp.layers.0.", 2, true);
         matrix("mtp.fc_embedding.weight", 256, 256, "t4", 2);
-        matrix("mtp.fc_hidden.weight", 256, 256, "t4", 2);
+        matrix("mtp.fc_hidden.weight", 256, 256, "t4", 2, 64, true, 13);
         exact("mtp.pre_fc_norm_embedding.weight", {256}, 2);
         exact("mtp.pre_fc_norm_hidden.weight", {512}, 2);
         for (const char * name : {"input_mix_weight_down", "input_mix_weight_up"}) {
