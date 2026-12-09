@@ -1,10 +1,13 @@
 #include "fitq.hpp"
+#include "fitq_fixture.hpp"
+#include "fitq_packed_experts.hpp"
 #include "fitq_reference.hpp"
-#include "packed_experts.hpp"
 
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+
+void check_fitq_shared_gate(const char *, tqllm::MixedExpertCache &, const std::filesystem::path &, int, int);
 
 namespace {
 using namespace fitq_reference;
@@ -50,6 +53,7 @@ std::vector<char> expert_payload(int code, int max_code, int rows, int cols, int
     hdr.out_sign_bytes = rows / 8;
     hdr.unit = 0.125f + seed / 128.f;
     hdr.centre = 127.75f + seed / 16.f;
+    if (code == 7) { hdr.unit = 1.f; hdr.centre = 128.f; }
     uint64_t block, bytes, max_bytes;
     check(gguf_block_layout(GGML_FITQ_T2 + code, block, bytes) &&
           gguf_block_layout(GGML_FITQ_T2 + max_code, block, max_bytes), "test expert block layout");
@@ -74,11 +78,53 @@ std::vector<char> expert_payload(int code, int max_code, int rows, int cols, int
     return out;
 }
 
+void check_external_pack(const MixedExpertCache::Source & source) {
+    const fitq_test::TempFolder temp;
+    const auto path = (temp.path / "experts.pack").string();
+    using Field = uint32_t FitqSlot::*;
+    const auto write = [&](Field field, bool bad_code = false) {
+        write_packed_experts(path, 1, experts, false, [&](int l, int e) {
+            auto parts = repack_expert(source(l, e), hidden, ff, false);
+            if (e == experts - 1 && (field || bad_code)) {
+                FitqSlot hdr;
+                std::memcpy(&hdr, parts[4].data(), sizeof hdr);
+                if (field) hdr.*field = UINT32_MAX;
+                if (bad_code) hdr.code = 8;
+                std::memcpy(parts[4].data(), &hdr, sizeof hdr);
+            }
+            return parts;
+        });
+    };
+    const auto validate = [&] {
+        const auto pack = open_packed(path);
+        const std::span<const char> bytes(pack.map, pack.bytes);
+        try {
+            validate_fitq_pack(pack, bytes, 0, hidden, ff, source);
+        } catch (...) {
+            munmap(const_cast<char *>(pack.map), pack.bytes);
+            throw;
+        }
+        munmap(const_cast<char *>(pack.map), pack.bytes);
+    };
+    write(nullptr);
+    validate();
+    for (const auto & [field, name] : {std::pair<Field, const char *>{&FitqSlot::rows, "rows"},
+                                       {&FitqSlot::sign_bytes, "sign_bytes"}, {&FitqSlot::slot_bytes, "slot_bytes"},
+                                       {nullptr, "code"}}) {
+        write(field, !field);
+        std::string error;
+        try { validate(); } catch (const std::runtime_error & e) { error = e.what(); }
+        check(error.find("expert 4 down") != std::string::npos && error.find(name) != std::string::npos,
+              "external pack did not refuse " + std::string(name) + ": " + error);
+    }
+    std::puts("fitq-expert-bank: valid external pack accepted; bad rows, stream offset, slot_bytes and code refused");
+}
+
 void check_bank() {
     std::array<std::array<std::vector<char>, 3>, experts> data;
     for (int e = 0; e < experts; ++e) {
         data[e][0] = expert_payload(2 + e, 6, ff, hidden, e);
-        data[e][1] = expert_payload(2 + e, 6, ff, hidden, e + experts);
+        data[e][1] = expert_payload(e == experts - 1 ? 7 : 2 + e, 7, ff, hidden, e + experts);
         data[e][2] = expert_payload(6 - e, 6, hidden, ff, e + 2 * experts);
     }
     auto source = [&](int, int id) {
@@ -86,6 +132,7 @@ void check_bank() {
         for (int p = 0; p < 3; ++p) out[p] = {GGML_FITQ_EXPS, {data[id][p].data(), data[id][p].size()}};
         return out;
     };
+    check_external_pack(source);
     MixedExpertCache cache(1, experts, hidden, ff, experts, 16u << 20, source, nullptr);
     constexpr int n = 35, A = n * experts;
     std::vector<int> ids(A);
@@ -119,6 +166,14 @@ void check_bank() {
     const auto same = [](std::span<const float> a, std::span<const float> b) {
         return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
     };
+    auto poison = [&] {
+        // All-one float bits are NaN; never compare a previous launch's results.
+        check_cuda(cudaMemset(eg.p, 0xff, A * ff * sizeof(float)));
+        check_cuda(cudaMemset(eu.p, 0xff, A * ff * sizeof(float)));
+        check_cuda(cudaMemset(ed.p, 0xff, A * hidden * sizeof(float)));
+        check_cuda(cudaDeviceSynchronize());
+    };
+    poison();
     products(cache, wide);
     check(same(eg.get(A * ff), expected[0]) && same(eu.get(A * ff), expected[1]) &&
           same(ed.get(A * hidden), expected[2]), "FITQ 32-column tiles differ from decode");
@@ -132,6 +187,7 @@ void check_bank() {
         check_cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
         check_cuda(cudaGraphInstantiate(&exec, graph, 0));
         for (int i = 0; i < 2; ++i) {
+            poison();
             check_cuda(cudaGraphLaunch(exec, cudaStreamPerThread));
             check_cuda(cudaStreamSynchronize(cudaStreamPerThread));
             check(same(eg.get(A * ff), expected[0]) && same(eu.get(A * ff), expected[1]) &&
@@ -237,12 +293,9 @@ void check_goldens(MixedExpertCache & cache, const MixedExpertCache::Source & so
         std::transform(bits.begin(), bits.end(), out.begin(), bf16);
         return out;
     };
-    const auto shared_x = from_bits(a8 + "shared", ".x.bf16.bin");
-    x.put(shared_x);
     slots.put(cache.prepare(0, {0, 160}));
     std::vector<__half> down_x(2 * inner);
     const ExpertRoutes pair{slots.p, nullptr, nullptr, 1, 2};
-    expert_gateup_a8(cache.gate(), cache.up(), inner, x.p, pair, {eg.p, dg.p}, {eu.p, du.p}, false, nullptr);
     for (int a = 0; a < 2; ++a) {
         const int e = a * 160;
         const auto input = from_bits(a8 + "e" + std::to_string(e) + "__down", ".in.bf16.bin");
@@ -251,30 +304,20 @@ void check_goldens(MixedExpertCache & cache, const MixedExpertCache::Source & so
     }
     ax.put(down_x);
     expert_down_a8(cache.down(), h, ax.p, pair, {ed.p, dd.p}, false, nullptr);
-    const std::array values{eg.get(2 * inner), eu.get(2 * inner), ed.get(2 * h)};
-    const std::array dots{dg.get(2 * inner), du.get(2 * inner), dd.get(2 * h)};
+    const auto values = ed.get(2 * h);
+    const auto dots = dd.get(2 * h);
     for (int a = 0; a < 2; ++a) {
         const int e = a * 160;
-        for (const bool down : {false, true}) {
-            const auto stem = a8 + "e" + std::to_string(e) + (down ? "__down" : "__gate_up");
-            const auto expected = read<float>(file(stem, ".y.f32.bin"));
-            const auto acc = read<int>(file(stem, ".acc.i32.bin"));
-            const auto sums = read<int>(file(down ? stem : a8 + "shared", ".sum_a_seg128.i32.bin"));
-            const int bias = 128 * std::accumulate(sums.begin(), sums.end(), 0);
-            const int rows = down ? h : inner;
-            double peak = 0, err = 0;
-            for (int p = down ? 2 : 0; p < (down ? 3 : 2); ++p) {
-                const int start = down ? 0 : p * rows;
-                for (int r = 0; r < rows; ++r) {
-                    check(dots[p][a * rows + r] + bias == acc.at(start + r), stem + ": integer product");
-                    peak = std::max(peak, std::abs(double(expected.at(start + r))));
-                    err = std::max(err, std::abs(double(values[p][a * rows + r]) - expected.at(start + r)));
-                }
-            }
-            check(err <= 7e-7 * peak, stem + ": float epilogue error " + std::to_string(err / peak));
-            std::printf("L0 e%d %s: integer bit-exact, FP32 %.3g max/peak\n", e,
-                        down ? "down" : "gate_up", err / peak);
-        }
+        const auto stem = a8 + "e" + std::to_string(e) + "__down";
+        const auto expected = read<float>(file(stem, ".y.f32.bin"));
+        const auto acc = read<int>(file(stem, ".acc.i32.bin"));
+        const auto sums = read<int>(file(stem, ".sum_a_seg128.i32.bin"));
+        const int bias = 128 * std::accumulate(sums.begin(), sums.end(), 0);
+        for (int r = 0; r < h; ++r)
+            check(dots[a * h + r] + bias == acc.at(r), stem + ": integer product");
+        double relative;
+        require_relative(std::span(values).subspan(a * h, h), expected, 7e-7, stem, &relative);
+        std::printf("L0 e%d down: integer bit-exact, FP32 %.3g max/peak\n", e, relative);
     }
 
     // The oracle contains decoded weights/signs for these two projections,
@@ -370,8 +413,11 @@ void check_real_bank(const char * dir, const char * oracle) {
     check(cache.stats().device_bytes == bytes && cache.stats().evictions == 0 &&
           std::abs(measured - oracle_gib) < 0.01 * oracle_gib, "FITQ resident bank byte count");
     std::printf("FITQ resident: %d x %d experts, %.4f GiB (%zu bytes), oracle %.4f GiB\n", layers, count, measured, bytes, oracle_gib);
-    if (oracle && *oracle) check_goldens(cache, source, fs::path(oracle) / "golden", h, inner);
-    else std::puts("FITQ_GOLDEN_DIR unset or empty: golden expert products skipped");
+    if (oracle && *oracle) {
+        const auto golden = fs::path(oracle) / "golden";
+        check_fitq_shared_gate(dir, cache, golden, h, inner);
+        check_goldens(cache, source, golden, h, inner);
+    } else std::puts("FITQ_GOLDEN_DIR unset or empty: golden expert products skipped");
 }
 } // namespace
 
