@@ -67,6 +67,11 @@ std::string sha256(const Data & data) {
 struct Fixture {
     std::string prefix, text, payload;
 
+    Fixture(std::string header, std::string bytes)
+        : prefix(16, '\0'), text(std::move(header)), payload(std::move(bytes)) {
+        prefix.replace(0, 5, "FITQ\1");
+    }
+
     explicit Fixture(const fs::path & path) {
         const auto bytes = read(path);
         prefix = bytes.substr(0, 16);
@@ -91,6 +96,10 @@ struct Fixture {
     }
 
     size_t after(std::string_view marker) const { return at(marker) + marker.size(); }
+
+    void replace(std::string_view from, std::string_view to) {
+        text.replace(at(from), from.size(), to);
+    }
 
     void resign(bool refresh_weights = true) {
         if (refresh_weights) {
@@ -119,6 +128,11 @@ struct Fixture {
         }
         text.replace(after("\"" + name + "\":\""), 64, hash.hex());
         resign();
+    }
+
+    size_t part_offset(const std::string & name, const std::string & part) const {
+        const auto header = tqllm::parse_json(text);
+        return size_t(header.get("tensors")->get(name)->get("parts")->get(part)->arr[0].num);
     }
 };
 
@@ -250,6 +264,165 @@ void container(const fs::path & vectors) {
     refuses("tensors.lm_head.weight.sign_in: HEAD.in.lm_head", [&] {
         File bad(out, {.needs_record = [](std::string_view) { return false; }});
     });
+}
+
+Fixture single_tensor(std::string_view record, std::string payload) {
+    const std::string zero(64, '0');
+    Fixture f(R"({"format":"FITQ","meta":{"names":{"embedding":"emb","experts":"exp","head":"out","layers":"l."},)"
+              R"("signature":")" + zero + R"(","snapshot":"1.0","tensor_sha256":{"test":")" + zero +
+              R"("},"weights_sha256":")" + zero + R"("},"tensors":{"test":)" + std::string(record) +
+              R"(},"version":1})", std::move(payload));
+    f.rehash_tensor("test");
+    return f;
+}
+
+enum class Seal { all, header, none };
+
+struct HeaderRefusal {
+    std::string_view label, field, from, to;
+    Seal seal = Seal::all;
+};
+
+void header_refusals(const Fixture & control, const fs::path & path, std::span<const HeaderRefusal> cases) {
+    control.save(path);
+    check(!File(path, {.verify_payload = true}).records().empty(), "signed positive control");
+    for (const auto & test : cases) {
+        auto f = control;
+        f.replace(test.from, test.to);
+        if (test.seal != Seal::none) f.resign(test.seal == Seal::all);
+        f.save(path);
+        try {
+            refuses(test.field, [&] { File bad(path); });
+        } catch (const std::runtime_error & e) {
+            throw std::runtime_error(std::string(test.label) + ": " + e.what());
+        }
+    }
+}
+
+void record_refusals(const fs::path & vectors) {
+    const TempFolder tmp;
+    const auto path = tmp.path / "record.fitq";
+    const Fixture rows(vectors / "rows.fitq"), ends(vectors / "ends.fitq");
+    const HeaderRefusal packedrow_cases[] = {
+        {"unit type", "tensors.golden.rows_t2_d416.weight.unit: wrong JSON type", "0.01878814958035946", "1"},
+        {"unit positive", "tensors.golden.rows_t2_d416.weight.unit", "0.01878814958035946", "-1.0"},
+        {"unit fp32", "tensors.golden.rows_t2_d416.weight.unit", "0.01878814958035946", "0.1"},
+        {"unit range", "tensors.golden.rows_t2_d416.weight.unit", "0.01878814958035946", "1e+40"},
+        {"centre type", "tensors.golden.rows_t2_d416.weight.centre: wrong JSON type",
+                       R"("centre":126.35546875)", R"("centre":126)"},
+        {"centre constant", "tensors.golden.rows_t2_d416.weight.centre", R"("centre":126.35546875)", R"("centre":126.0)"},
+        {"L constant", "tensors.golden.rows_t2_d416.weight.L", R"("L":32)", R"("L":31)"},
+        {"kS constant", "tensors.golden.rows_t2_d416.weight.kS", R"("kS":8)", R"("kS":9)"},
+        {"V constant", "tensors.golden.rows_t2_d416.weight.V", R"("V":4)", R"("V":8)"},
+        {"missing kind key", "tensors.golden.rows_t2_d416.weight.effort", R"("effort":"1x",)", ""},
+        {"layer type", "tensors.golden.rows_t2_d416.weight.layer", R"("layer":-1)", R"("layer":-1.0)"},
+        {"role type", "tensors.golden.rows_t2_d416.weight.role", R"("role":"table")", R"("role":null)"},
+        {"rank", "tensors.golden.rows_t2_d416.weight.shape", "[6,416]", "[6,416,1]"},
+        {"empty dimension", "tensors.golden.rows_t2_d416.weight.shape", "[6,416]", "[0,416]"},
+        {"packedrow width", "tensors.golden.rows_t2_d416.weight.shape", "[6,416]", "[6,415]"},
+    };
+    header_refusals(rows, path, packedrow_cases);
+
+    const HeaderRefusal matrix_cases[] = {
+        {"matrix tile shape", "tensors.lm_head.weight.shape", R"("shape":[64,256],"sign_in":"HEAD.in.lm_head")",
+                              R"("shape":[64,255],"sign_in":"HEAD.in.lm_head")"},
+        {"rot_in power of two", "tensors.lm_head.weight.rot_in", R"("rot_in":256,"rot_out":1)",
+                                R"("rot_in":3,"rot_out":1)"},
+        {"rot_out divisor", "tensors.lm_head.weight.rot_out", R"("rot_in":256,"rot_out":1)",
+                            R"("rot_in":256,"rot_out":128)"},
+        {"sign block", "tensors.HEAD.in.lm_head.block", R"("block":256,"kind":"signs")", R"("block":3,"kind":"signs")"},
+        {"sign n", "tensors.HEAD.in.lm_head.n", R"("n":256,"parts":{"bits":[0,32]})", R"("n":255,"parts":{"bits":[0,32]})"},
+        {"missing sign name", "tensors.lm_head.weight.sign_in: does not name a signs record",
+                              R"("sign_in":"HEAD.in.lm_head")", R"("sign_in":"missing")"},
+        {"non-sign reference", "tensors.lm_head.weight.sign_in: does not name a signs record",
+                               R"("sign_in":"HEAD.in.lm_head")", R"("sign_in":"golden.embedding_int8.weight")"},
+        {"null with rotation", "tensors.lm_head.weight.sign_in",
+                               R"("sign_in":"HEAD.in.lm_head")", R"("sign_in":null)"},
+        {"sign with identity", "tensors.lm_head.weight.sign_in", R"("rot_in":256,"rot_out":1)",
+                               R"("rot_in":1,"rot_out":1)"},
+        {"sign block mismatch", "tensors.lm_head.weight.sign_in: HEAD.in.lm_head: n or block",
+                                R"("rot_in":256,"rot_out":1)", R"("rot_in":128,"rot_out":1)"},
+        {"sign width mismatch", "tensors.lm_head.weight.sign_in: MTP.in.layers.0.mlp.experts.gate_up: n or block",
+                                R"("rot_in":256,"rot_out":1,"shape":[64,256],"sign_in":"HEAD.in.lm_head")",
+                                R"("rot_in":128,"rot_out":1,"shape":[64,256],"sign_in":"MTP.in.layers.0.mlp.experts.gate_up")"},
+    };
+    header_refusals(ends, path, matrix_cases);
+
+    const Fixture part_control = single_tensor(
+        R"({"kind":"int8row","layer":-1,"parts":{"scale":[0,2],"u8":[64,32]},"role":"table","shape":[1,32]})",
+        std::string(1, '\1') + std::string(95, '\0'));
+    part_control.save(path);
+    check(File(path, {.verify_payload = true}).record("test").part("scale").size() == 2, "part positive control");
+    const HeaderRefusal part_cases[] = {
+        {"part missing", "tensors.test.parts.u8", R"(,"u8":[64,32])", ""},
+        {"part size", "tensors.test.parts.u8", R"("u8":[64,32])", R"("u8":[64,31])"},
+    };
+    for (const auto & test : part_cases) {
+        // Keep the entire layout legal so these isolate the kind's part requirements.
+        auto f = part_control;
+        f.replace(test.from, test.to);
+        f.payload.resize(test.to.empty() ? 2 : 95);
+        f.rehash_tensor("test");
+        f.save(path);
+        refuses(test.field, [&] { File bad(path); });
+    }
+}
+
+void metadata_refusals(const fs::path & vectors) {
+    const TempFolder tmp;
+    const Fixture rows(vectors / "rows.fitq");
+    const std::string tensor_prefix = R"("golden.rows_t2_d416.weight":")";
+    const std::string tensor_digit = tensor_prefix + rows.text[rows.after(tensor_prefix)];
+    const std::string weights = rows.text.substr(rows.after(R"("weights_sha256":")"), 64);
+    const std::string short_weights = weights.substr(1);
+    const HeaderRefusal cases[] = {
+        {"names missing", "meta.names", R"("names":)", R"("names_removed":)"},
+        {"names type", "meta.names: wrong JSON type", R"("names":{"embedding":"model.language_model.embed_tokens.weight","experts":"mlp.experts","head":"lm_head.weight","layers":"model.language_model.layers."})",
+                       R"("names":null)"},
+        {"names count", "meta.names: expected exactly", R"("head":"lm_head.weight",)", ""},
+        {"names key", "meta.names.head: missing", R"("head":"lm_head.weight")", R"("hd":"lm_head.weight")"},
+        {"names empty", "meta.names.head: expected a non-empty string", R"("head":"lm_head.weight")", R"("head":"")"},
+        {"names value type", "meta.names.head: expected a non-empty string", R"("head":"lm_head.weight")", R"("head":1)"},
+        {"sizes", "meta.sizes", R"("snapshot":"1.0")", R"("sizes":{},"snapshot":"1.0")"},
+        {"stats", "meta.stats", R"("snapshot":"1.0")", R"("snapshot":"1.0","stats":{})"},
+        {"signature hex", "meta.signature: expected 64 lowercase hex digits", R"("signature":")",
+                          R"("signature":"A)", Seal::none},
+        {"short weights digest", "meta.weights_sha256: expected 64 lowercase hex digits", weights,
+                                 short_weights, Seal::header},
+        {"tensor hex", "meta.tensor_sha256.golden.rows_t2_d416.weight: expected 64 lowercase hex digits",
+                       tensor_digit, R"("golden.rows_t2_d416.weight":"G)"},
+    };
+    header_refusals(rows, tmp.path / "meta.fitq", cases);
+}
+
+void value_refusals(const fs::path & vectors) {
+    const TempFolder tmp;
+    const auto path = tmp.path / "values.fitq";
+    const Fixture rows(vectors / "rows.fitq"), ends(vectors / "ends.fitq");
+    const auto signs = single_tensor(R"({"block":1,"kind":"signs","layer":-1,"n":3,"parts":{"bits":[0,4]},"role":"signs","shape":[3]})",
+                                     std::string(4, '\0'));
+    const auto boolean = single_tensor(R"({"dtype":"BOOL","kind":"exact","layer":-1,"parts":{"data":[0,2]},"role":"test","shape":[2]})",
+                                       std::string("\0\1", 2));
+    struct ValueRefusal {
+        const Fixture & control;
+        std::string name, part;
+        std::string_view bytes;
+    };
+    const ValueRefusal cases[] = {
+        {rows, "golden.rows_t2_d416.weight", "scale", std::string_view("\0\0", 2)},
+        {ends, "lm_head.weight", "s_row", std::string_view("\0\x7c", 2)},
+        {signs, "test", "bits", "\x08"},
+        {boolean, "test", "data", "\x02"},
+    };
+    for (const auto & test : cases) {
+        auto f = test.control;
+        f.save(path);
+        check(!File(path, {.verify_payload = true}).record(test.name).part(test.part).empty(), "payload positive control");
+        f.payload.replace(f.part_offset(test.name, test.part), test.bytes.size(), test.bytes);
+        f.rehash_tensor(test.name); // The malformed value, not its digest, must trigger the refusal.
+        f.save(path);
+        refuses("tensors." + test.name + ".parts." + test.part + ":", [&] { File bad(path, {.verify_payload = true}); });
+    }
 }
 
 // FORMAT.md section 6.8: tile words come from the same xorshift32 sequence.
@@ -530,9 +703,7 @@ void packedrow_refusals(const fs::path & vectors) {
              {"golden.rows_t3p5_d416.weight", (28 + 7) * 4},
          }) {
         Fixture f(path);
-        const auto header = tqllm::parse_json(f.text);
-        const auto * stream = header.get("tensors")->get(name)->get("parts")->get("streams");
-        f.payload[size_t(stream->arr[0].num) + pad_byte] |= 1;
+        f.payload[f.part_offset(name, "streams") + pad_byte] |= 1;
         f.rehash_tensor(name);
         f.save(out);
         refuses("non-zero packedrow tail pad bits", [&] { File bad(out, {.verify_payload = true}); });
@@ -550,6 +721,9 @@ int main(int argc, char ** argv) {
     try {
         check(argc == 2, "usage: test-fitq-format VECTORS");
         container(argv[1]);
+        record_refusals(argv[1]);
+        metadata_refusals(argv[1]);
+        value_refusals(argv[1]);
         codec_t2();
         all_codes();
         short_rings();
