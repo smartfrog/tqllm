@@ -1,0 +1,287 @@
+#include "fitq_codec.hpp"
+#include "fitq_bits.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+
+namespace tqllm::fitq {
+namespace {
+
+uint32_t state_window(Bytes stream, unsigned bits, unsigned end, unsigned state_bits) {
+    uint32_t state = 0;
+    unsigned pos = (end + bits - state_bits) % bits;
+    for (unsigned i = 0; i < state_bits; ++i) {
+        const auto word = detail::load_le<uint32_t>(stream.data() + 4 * (pos / 32));
+        state = (state << 1) | ((word >> (31 - pos % 32)) & 1);
+        if (++pos == bits) pos = 0;
+    }
+    return state;
+}
+
+uint32_t syav(uint32_t state, unsigned phase) {
+    constexpr uint32_t multiplier[] = {0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded};
+    const uint32_t mixed = state * multiplier[phase];
+    return (mixed & 0x87878787u) * 0x11u + mixed;
+}
+
+// Section 6.3: each word contains four byte lanes, one per output value.
+uint32_t fine_word(Bytes fine, unsigned step, unsigned bits) {
+    const auto word = [&](unsigned index) { return detail::load_le<uint32_t>(fine.data() + 4 * index); };
+    if (bits != 3) {
+        const unsigned steps_per_word = 8 / bits;
+        const unsigned shift = (step % steps_per_word) * bits;
+        const uint32_t mask = ((1u << bits) - 1) * 0x01010101u;
+        return (word(step / steps_per_word) >> shift) & mask;
+    }
+    const unsigned group = 3 * (step / 8), index = step % 8;
+    if (index < 6) return (word(group + index / 2) >> (3 * (index % 2))) & 0x07070707u;
+    const uint32_t middle = word(group + 1);
+    if (index == 6) return ((word(group) >> 6) & 0x03030303u) | ((middle >> 4) & 0x04040404u);
+    return ((middle >> 7) & 0x01010101u) | ((word(group + 2) >> 5) & 0x06060606u);
+}
+
+uint32_t split_word(const CodeType & code, uint32_t state, unsigned step, Bytes fine) {
+    constexpr uint32_t k0[] = {0xa4b0a0d3, 0x56a38bfb, 0x67bc822d, 0xed744423};
+    constexpr uint32_t k1[] = {0xca260199, 0xe0a3bae7, 0x30541ca5, 0x6764aa37};
+    constexpr uint32_t nibbles = 0x0f0f0f0fu;
+    const unsigned phase = step % 4;
+    const uint32_t a = state * k0[phase];
+    uint32_t coarse = (a & nibbles) + ((a >> 4) & nibbles);
+    if (code.state_bits == 32) coarse += (state * k1[phase]) & nibbles; // Q3, vs Q2's two nibbles
+    return code.coarse_scale * coarse + code.fine_scale * fine_word(fine, step, code.fine_bits);
+}
+
+void decode_steps(const CodeType & code, Bytes stream, size_t length, size_t first_step,
+                  std::span<uint8_t> values) {
+    const unsigned coarse_step = code.step_bits - 4 * code.fine_bits;
+    const unsigned bits = unsigned(length / 4) * coarse_step;
+    const Bytes fine = stream.subspan(4 * ((bits + 31) / 32));
+    for (size_t i = 0; i < values.size() / 4; ++i) {
+        const unsigned step = unsigned(first_step + i);
+        const uint32_t state = state_window(stream, bits, (step + 1) * coarse_step, code.state_bits);
+        const uint32_t word = code.fine_bits ? split_word(code, state, step, fine) : syav(state, step % 4);
+        for (unsigned lane = 0; lane < 4; ++lane) values[4 * i + lane] = uint8_t(word >> (8 * lane));
+    }
+}
+
+void unpack_sign_bits(Bytes bits, std::span<uint8_t> negative, std::string_view field) {
+    if (bits.size() != detail::sign_bytes(negative.size())) detail::refuse(field, "wrong sign byte count");
+    if (!detail::zero_sign_padding(bits, negative.size())) detail::refuse(field, "non-zero unused sign bits");
+    // LE words with low-coordinate bits first are also low-coordinate bytes first.
+    for (size_t i = 0; i < negative.size(); ++i) negative[i] = (bits[i / 8] >> (i % 8)) & 1;
+}
+
+void hadamard(std::span<double> values, size_t block) {
+    const double divisor = std::sqrt(double(block));
+    for (size_t start = 0; start < values.size(); start += block) {
+        auto x = values.subspan(start, block);
+        for (size_t half = 1; half < block; half *= 2) {
+            for (size_t base = 0; base < block; base += 2 * half) {
+                for (size_t j = base; j < base + half; ++j) {
+                    const double a = x[j], b = x[j + half];
+                    x[j] = a + b;
+                    x[j + half] = a - b;
+                }
+            }
+        }
+        for (double & v : x) v /= divisor;
+    }
+}
+
+void apply_signs(std::span<double> values, Bytes negative) {
+    for (size_t i = 0; i < negative.size(); ++i) {
+        if (negative[i]) values[i] = -values[i];
+    }
+}
+
+float row_scale(const Record & record, std::string_view part, size_t row) {
+    const uint16_t half = detail::load_le<uint16_t>(record.part(part).data() + 2 * row);
+    if (!detail::valid_row_scale(half)) {
+        detail::refuse("tensors." + record.name + ".parts." + std::string(part), "non-finite or zero row scale");
+    }
+    const int exponent = (half >> 10) & 31;
+    const unsigned fraction = half & 1023;
+    const float value = exponent ? std::ldexp(float(1024 + fraction), exponent - 25) : std::ldexp(float(fraction), -24);
+    return (half & 0x8000) ? -value : value;
+}
+
+void scale_values(const Record & record, Bytes values, float scale, std::span<float> output) {
+    for (size_t i = 0; i < values.size(); ++i) {
+        const float normalized = (float(values[i]) - record.centre) * record.unit;
+        output[i] = normalized * scale;
+    }
+}
+
+} // namespace
+
+const CodeType * find_code(std::string_view name) {
+    static constexpr CodeType types[] = {
+        {"t2",   32,  8, 0, 0, 0, 126.35546875f},
+        {"t2p5", 32, 10, 0, 0, 0, 126.35546875f},
+        {"t3",   32, 12, 0, 0, 0, 126.35546875f},
+        {"t3p5", 24, 14, 2, 1, 4, 21.0f},
+        {"t4",   32, 16, 2, 1, 4, 28.5f},
+        {"t5",   32, 20, 3, 4, 7, 114.5f},
+        {"t6",   32, 24, 4, 4, 3, 112.5f},
+    };
+    for (const auto & type : types) {
+        if (type.name == name) return &type;
+    }
+    return nullptr;
+}
+
+size_t ring_bytes(const CodeType & code, size_t values) {
+    if (values == 0 || values > 256 || values % 32 != 0) detail::refuse("ring length", "expected 32..256 by 32");
+    return ((values / 4 * code.step_bits + 31) / 32) * 4;
+}
+
+size_t row_stream_bytes(const CodeType & code, size_t width) {
+    if (!width || width % 32 != 0) detail::refuse("shape", "packedrow width must be a positive multiple of 32");
+    const size_t tail = width % 256;
+    return width / 256 * ring_bytes(code, 256) + (tail ? ring_bytes(code, tail) : 0);
+}
+
+void decode_ring(std::string_view name, Bytes stream, std::span<uint8_t> values) {
+    const auto * code = find_code(name);
+    if (!code) detail::refuse("code", "unknown code type " + std::string(name));
+    if (stream.size() != ring_bytes(*code, values.size())) detail::refuse("stream size", "does not match ring length");
+    if (!detail::zero_ring_padding(*code, stream, values.size())) detail::refuse("stream", "non-zero pad bits");
+    decode_steps(*code, stream, values.size(), 0, values);
+}
+
+void decode_row(const Record & record, size_t row, std::span<float> output) {
+    const bool matrix = record.kind == "packed" || record.kind == "plain8";
+    if (!matrix && record.kind != "int8row" && record.kind != "packedrow") {
+        detail::refuse("tensors." + record.name + ".kind", "expected a matrix or row table");
+    }
+    const size_t width = record.shape[1];
+    if (row >= record.shape[0] || output.size() != width) {
+        detail::refuse("tensors." + record.name + ".shape", "row or output width out of bounds");
+    }
+    const float scale = row_scale(record, matrix ? "s_row" : "scale", row);
+    if (record.kind == "plain8" || record.kind == "int8row") {
+        scale_values(record, record.part("u8").subspan(row * width, width), scale, output);
+        return;
+    }
+
+    const auto & code = *find_code(record.code);
+    const auto streams = record.part("streams");
+    std::array<uint8_t, 256> values;
+    if (matrix) {
+        // Only decode the four steps for this row in each 16x16 tile.
+        const size_t tile_bytes = ring_bytes(code, 256);
+        const size_t row_start = (row / 16) * (width / 16) * tile_bytes;
+        auto tile_row = std::span(values).first(16);
+        for (size_t col = 0; col < width; col += 16) {
+            const auto tile = streams.subspan(row_start + (col / 16) * tile_bytes, tile_bytes);
+            decode_steps(code, tile, 256, (row % 16) * 4, tile_row);
+            scale_values(record, tile_row, scale, output.subspan(col, 16));
+        }
+        return;
+    }
+
+    const size_t stride = row_stream_bytes(code, width), tail = width % 256;
+    const auto packed = streams.subspan(row * stride, stride);
+    if (tail && !detail::zero_ring_padding(code, packed.last(ring_bytes(code, tail)), tail)) {
+        detail::refuse("tensors." + record.name + ".parts.streams", "non-zero packedrow tail pad bits");
+    }
+    for (size_t col = 0, offset = 0; col < width; col += 256) {
+        const size_t count = std::min<size_t>(256, width - col);
+        const size_t bytes = ring_bytes(code, count);
+        auto piece = std::span(values).first(count);
+        decode_steps(code, packed.subspan(offset, bytes), count, 0, piece);
+        scale_values(record, piece, scale, output.subspan(col, count));
+        offset += bytes;
+    }
+}
+
+void unpack_signs(Bytes bits, std::span<uint8_t> negative) {
+    unpack_sign_bits(bits, negative, "signs");
+}
+
+void rotate(std::span<double> values, size_t block, Bytes negative, Rotation direction) {
+    if (!std::has_single_bit(block) || values.size() % block != 0) {
+        detail::refuse("rotation block", "expected a power of two dividing vector length");
+    }
+    if (negative.size() != (block == 1 ? 0 : values.size()) ||
+        std::ranges::any_of(negative, [](uint8_t sign) { return sign > 1; })) {
+        detail::refuse("signs", "wrong sign vector length or value");
+    }
+    if (block == 1) return;
+    if (direction == Rotation::forward) apply_signs(values, negative);
+    hadamard(values, block);
+    if (direction == Rotation::inverse) apply_signs(values, negative);
+}
+
+void reconstruct_original(const File & file, std::string_view name, size_t first_row, std::span<float> rows) {
+    const auto & record = file.record(name);
+    const std::string field = "tensors." + record.name;
+    if (record.kind != "packed" && record.kind != "plain8") detail::refuse(field + ".kind", "expected a matrix");
+    const size_t width = record.shape[1], block = record.rot_out;
+    const size_t count = rows.size() / width;
+    if (rows.size() % width || first_row > record.shape[0] || count > record.shape[0] - first_row) {
+        detail::refuse(field + ".shape", "row range or width out of bounds");
+    }
+    if (first_row % block || count % block) detail::refuse(field + ".rot_out", "row range must align to output block");
+    if (rows.empty() || (record.rot_in == 1 && block == 1)) return;
+
+    std::vector<uint8_t> in_signs, out_signs;
+    if (record.sign_in) {
+        in_signs.resize(width);
+        const auto & sign = file.record(*record.sign_in);
+        unpack_sign_bits(sign.part("bits"), in_signs, "tensors." + sign.name + ".parts.bits");
+    }
+    if (block > 1) {
+        out_signs.resize(record.shape[0]);
+        unpack_sign_bits(record.part("out_signs"), out_signs, field + ".parts.out_signs");
+    }
+    std::vector<double> scratch(block * width), column(block);
+    for (size_t base = 0; base < count; base += block) {
+        auto tile = rows.subspan(base * width, scratch.size());
+        std::ranges::copy(tile, scratch.begin());
+        if (record.rot_in > 1) {
+            for (size_t r = 0; r < block; ++r) {
+                auto row = std::span(scratch).subspan(r * width, width);
+                hadamard(row, record.rot_in);
+                apply_signs(row, in_signs);
+            }
+        }
+        if (block > 1) {
+            const auto signs = Bytes(out_signs).subspan(first_row + base, block);
+            for (size_t c = 0; c < width; ++c) {
+                for (size_t r = 0; r < block; ++r) column[r] = scratch[r * width + c];
+                hadamard(column, block);
+                apply_signs(column, signs);
+                for (size_t r = 0; r < block; ++r) scratch[r * width + c] = column[r];
+            }
+        }
+        std::ranges::copy(scratch, tile.begin()); // sole narrowing, after both fp64 transforms
+    }
+}
+
+namespace detail {
+
+size_t sign_bytes(size_t count) {
+    return (count / 32 + (count % 32 != 0)) * 4;
+}
+
+bool zero_sign_padding(Bytes bits, size_t count) {
+    return count % 32 == 0 || (load_le<uint32_t>(bits.data() + bits.size() - 4) >> (count % 32)) == 0;
+}
+
+bool valid_row_scale(uint16_t half) {
+    return (half & 0x7fff) != 0 && (half & 0x7c00) != 0x7c00;
+}
+
+bool zero_ring_padding(const CodeType & code, Bytes stream, size_t values) {
+    const size_t bits = values / 4 * (code.step_bits - 4 * code.fine_bits);
+    const size_t used = bits % 32;
+    if (used == 0) return true;
+    const auto word = load_le<uint32_t>(stream.data() + 4 * (bits / 32));
+    return (word & (UINT32_MAX >> used)) == 0;
+}
+
+} // namespace detail
+} // namespace tqllm::fitq
