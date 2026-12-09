@@ -249,14 +249,34 @@ void real_check(const char * dir) {
     const auto cfg = qwen4exp_config(f);
     check(cfg.layers == 40 && cfg.experts == 256 && cfg.ple_layers == std::vector<int>{1}, "real checkpoint config");
     check(f.tensors.size() == 1055, "real tensor count: " + std::to_string(f.tensors.size()));
+    uint64_t bank_bytes = 0, largest = 0;
+    int largest_layer = -1;
     for (int l = 0; l <= cfg.layers; ++l) {
         const auto block = "blk." + std::to_string(l) + ".";
+        uint64_t layer_bytes = 0;
         for (const std::string proj : {"gate", "up", "down"}) {
             const auto name = block + "ffn_" + proj + "_exps.weight";
             const auto & t = f.tensors.at(name);
             check(t.type == GGML_FITQ_EXPS && t.ne.at(2) == 256 && bool(t.make_slice), name + ": expert bank");
+            layer_bytes += t.bytes;
+        }
+        if (l < cfg.layers) {
+            const auto & input = f.kv.at("tqllm.fitq." + block + "gate_input");
+            check(input.num == 11 && input.str.size() == 256, block + " shared gate/up input signs");
+            bank_bytes += layer_bytes;
+            if (layer_bytes > largest) {
+                largest = layer_bytes;
+                largest_layer = l;
+            }
         }
     }
+    // Independent container accounting (bank_plan_check.py) counts gate_up
+    // as one record; the view has two aligned slots, each with its own header.
+    const double gib = double(bank_bytes) / (uint64_t(1) << 30);
+    check(std::abs(gib - 16.5665) < 0.165665 && largest_layer == 2 &&
+          std::abs(double(largest) / (1 << 20) - 577.7) < 5.777, "FITQ padded bank header accounting");
+    std::printf("FITQ expert headers: %.4f GiB padded, layer %d largest (%.1f MiB)\n",
+                gib, largest_layer, double(largest) / (1 << 20));
     for (const auto name : {"blk.0.attn_qkv.weight", "blk.3.attn_output.weight", "blk.1.ple_key.weight",
                             "blk.1.ple_value.weight", "blk.40.nextn.eh_proj_embd.weight"})
         check(f.tensors.contains(name), std::string("real folder missing ") + name);

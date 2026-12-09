@@ -288,6 +288,8 @@ struct GemvSegs { int n = 0; int start[kGemvSegs + 1] = {}; const __nv_bfloat16 
 // rows_per_block as in fn_gemv_bf16_tokens: R rows of a segment per block, bit-identical.
 void fn_gemv_bf16_segments(const GemvSegs & g, const float * x, int cols, int tokens, cudaStream_t, int rows_per_block = 0);
 void fn_swiglu_bf16_h(const __nv_bfloat16 * gate, const __nv_bfloat16 * up, __half * out, int64_t count, cudaStream_t);
+void fn_swiglu_bf16_h_slots(const __nv_bfloat16 * gate, const __nv_bfloat16 * up, __half * out,
+                          const int * slots, int assignments, int ff, cudaStream_t);
 // fn_swiglu_bf16_h on the assignments listed per slot (counts[slots], groups[slots][capacity] of assignment indices, rows of ff)
 void fn_swiglu_bf16_h_groups(const __nv_bfloat16 * gate, const __nv_bfloat16 * up, __half * out, const int * counts, const int * groups,
                              int slots, int capacity, int ff, cudaStream_t);

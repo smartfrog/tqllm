@@ -113,6 +113,62 @@ std::vector<float> layer0_residual(const Checkpoint & cp, std::span<const float>
     return out;
 }
 
+void check_routed_layer(Checkpoint & cp, Fixtures & fixtures, const std::vector<float> & input) {
+    cp.run.exact = true;
+    const auto & c = cp.config;
+    constexpr int layer = 0, tokens = 5;
+    check(cp.fitq_gate_input(layer).meta, "FITQ shared gate signs were not preloaded");
+    const auto source = [&](int l, int e) { return cp.expert_payload(l, e); };
+    const size_t budget = size_t(1) << 30;
+    MixedExpertCache full(c.layers, c.experts, c.hidden, c.expert_ff, c.experts, budget, source, nullptr);
+    std::vector<int> all(c.experts);
+    std::iota(all.begin(), all.end(), 0);
+    full.prepare(layer, all);
+    const auto layout = full.bank_layout(layer);
+    const auto packed_size = layout.block * c.experts;
+    char * packed = nullptr;
+    ck(cudaMallocHost(&packed, packed_size));
+    std::unique_ptr<char, decltype(&cudaFreeHost)> packed_owner(packed, cudaFreeHost);
+    for (int e = 0; e < c.experts; ++e) {
+        size_t off = size_t(e) * layout.block;
+        const auto projections = tqllm::repack_expert(source(layer, e), c.hidden, c.expert_ff, false);
+        for (const auto & projection : projections) {
+            if (!projection.empty()) std::memcpy(packed + off, projection.data(), projection.size());
+            off += projection.size();
+        }
+        check(off == size_t(e + 1) * layout.block, "FITQ staged expert block size");
+    }
+    MixedExpertCache stage(c.layers, c.experts, c.hidden, c.expert_ff, c.topk, budget, source, nullptr);
+    stage.set_prepacked([&](int l, int e) { return l == layer ? packed + size_t(e) * layout.block : nullptr; }, true);
+    stage.prepare(layer, {0});
+    ck(cudaDeviceSynchronize());
+
+    std::vector<float> prompt(tokens * input.size());
+    for (int t = 0; t < tokens; ++t)
+        std::rotate_copy(input.begin(), input.begin() + t, input.end(), prompt.begin() + t * input.size());
+    auto decode_verify = [&](MixedExpertCache & cache, int n) {
+        DecodeModel model(cp, fixtures, cache, 1024);
+        model.spec = n > 1;
+        auto residual = std::make_unique<::Device<float>>(size_t(n) * input.size());
+        residual->put(std::vector<float>(prompt.begin(), prompt.begin() + residual->count));
+        model.layer_forward_step(layer, residual, n, nullptr, nullptr, cache, nullptr, nullptr, true);
+        return residual->get();
+    };
+    const auto decode = decode_verify(full, 1);
+    check(decode == decode_verify(stage, 1), "FITQ resident and host-slot decode differ");
+    const auto verify = decode_verify(full, tokens);
+    check(verify == decode_verify(stage, tokens), "FITQ resident and wave verify differ");
+    {
+        DecodeModel model(cp, fixtures, stage, 1024);
+        ::Device<float> wide(prompt.size());
+        wide.put(prompt);
+        model.prefill_layer(layer, wide.p, tokens, nullptr, stage);
+        require_relative(wide.get(), verify, 1e-6, "FITQ staged layer vs resident verify");
+        model.release_prefill();
+    }
+    std::puts("FITQ layer 0: resident and host-slot decode bit-exact; staged prefill matches resident verify");
+}
+
 } // namespace
 
 void check_fitq_layer(const char * dir) {
@@ -173,4 +229,5 @@ void check_fitq_layer(const char * dir) {
     const auto head_ref = dense_cpu(cp, "output.weight", row, 32, false);
     require_relative(std::span(logits).first(head_ref.size()), head_ref, 7e-7, "Checkpoint head A8", &error);
     std::printf("Checkpoint: 1/65-token packed projection bit-exact; real LM head %.3g max/peak (32 logits)\n", error);
+    check_routed_layer(cp, fixtures, input);
 }

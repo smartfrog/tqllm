@@ -455,7 +455,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // BF16 shared-expert gate / up (UD-Q8_K_XL) convert the F32 rows: they must be written
     const bool bf16_shexp = (cp.has_tensor(prefix + "ffn_gate_shexp.weight") && cp.is_bf16(prefix + "ffn_gate_shexp.weight")) ||
                             (cp.has_tensor(prefix + "ffn_up_shexp.weight") && cp.is_bf16(prefix + "ffn_up_shexp.weight"));
-    const bool skip_ffn_f32 = ffn_h && !segs && n > 64 && !capturing && !(trunk && !capturing && tqllm::flashnext::moe_dump_wants(layer)) &&
+    const bool skip_ffn_f32 = ffn_h && !sink->xr_f32 && !segs && n > 64 && !capturing && !(trunk && !capturing && tqllm::flashnext::moe_dump_wants(layer)) &&
                               layer_dump_layer() < 0 &&
                               cp.file(prefix + "ffn_gate_inp.weight").file().tensors.at(prefix + "ffn_gate_inp.weight").type != GGML_BF16 &&
                               cp.half_copy_ok(prefix + "ffn_gate_inp.weight") && cp.half_copy_ok(prefix + "ffn_gate_inp_shexp.weight") &&
@@ -598,12 +598,14 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         else if (comb != sink->wide + o * width) ck(cudaMemcpyAsync(sink->wide + o * width, combined.p, size_t(n) * width * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
         ck(cudaMemcpyAsync(sink->inject + o * c.hc, inject.p, size_t(n) * c.hc * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
         if (!ffn_h) tqllm_cuda::vis_f32_to_h(mixed.p, sink->xr + o * h, int64_t(n) * h, nullptr);
+        if (sink->xr_f32) ck(cudaMemcpyAsync(sink->xr_f32 + o * h, mixed.p, mixed.count * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
         ck(cudaMemcpyAsync(sink->routed + o * c.topk, routed.p, size_t(n) * c.topk * sizeof(int), cudaMemcpyDeviceToDevice, nullptr));
         ck(cudaMemcpyAsync(sink->weights + o * c.topk, weights.p, size_t(n) * c.topk * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
         ck(cudaMemcpyAsync(sink->shared_weights + o, shared_weights.p, size_t(n) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
         shared_expert(sink->xr + o * h, sink->sd + o * h);  // the same FP16 rows (no second conversion)
         return;
     }
+    const FnGateA8 gate_a8(cp.fitq_gate_input(layer), mixed.p, n);
     // the routed experts' rows, the shared expert and the hyper-connection combine of this layer's output in one launch
     // (fn_moe_hc_combine_to: fn_moe_combine then hc_combine, the same values); the waves and --split paths keep the pair
     std::unique_ptr<Device<float>> updated;
@@ -669,6 +671,16 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 if (selected.split()) selected.wait_misses();
                 std::vector<int> slot_of(size_t(c.experts), -1);
                 for (size_t i = 0; i < wave.size(); ++i) slot_of[size_t(wave[i])] = wslots[i];
+                const auto m = selected.gate(), u2 = selected.up(), md_w = selected.down();
+                if (m.type == GGML_FITQ_EXPS) {
+                    std::vector<int> mapped(A);
+                    for (int a = 0; a < A; ++a) mapped[a] = slot_of[size_t(wave_ids[a])];
+                    Device<int> slots(A); slots.put(mapped);
+                    fn_moe_a8(m, u2, md_w, mixed.p, {slots.p, nullptr, nullptr, n, c.topk}, c.expert_ff, gate_a8.act,
+                              ed.p, eg.p, eu.p, ax.p);
+                    ck(cudaStreamSynchronize(nullptr));  // finish reading the wave before replacing its slots
+                    continue;
+                }
                 std::vector<int> hm(size_t(2) * A * DS); int groups[2] = {0, 0};
                 for (int part = 0; part < 2; ++part) {  // 0: gate/up (token input), 1: down (assignment input)
                     int * out = hm.data() + size_t(part) * A * DS; std::vector<int> open_at(size_t(W) + 1, -1); int g = 0;
@@ -689,7 +701,6 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 std::vector<int> grp(size_t(W) * wcap, 0), fill(size_t(W), 0);
                 for (int a = 0; a < A; ++a) { const int sl = slot_of[size_t(wave_ids[size_t(a)])]; if (sl >= 0) grp[size_t(sl) * wcap + size_t(fill[size_t(sl)]++)] = a; }
                 Device<int> dcnt(cnt.size()), dgrp(grp.size()); dcnt.put(cnt); dgrp.put(grp);
-                auto m = selected.gate(), u2 = selected.up(), md_w = selected.down();
                 const auto wp = tqllm::flashnext::select_expert_path({
                     tqllm::flashnext::ExpertDispatchMode::Waves,
                     expert_caps(m), expert_caps(u2), expert_caps(md_w),
@@ -776,7 +787,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             }
         }
         Device<__nv_bfloat16> ed(size_t(A) * h);
-        if (use_grouped_gemm) {
+        if (fn_moe_a8(mg, mu, md, mixed.p, {slots_p, nullptr, nullptr, n, c.topk}, c.expert_ff, gate_a8.act, ed.p)) {
+            // FITQ consumes the same device slot map as the other resident paths.
+        } else if (use_grouped_gemm) {
             const int nslots = cache.slots(layer);
             const bool tiled = tqllm_cuda::is_tiled_experts();
             const int bn = (n * c.topk <= nslots * 24) ? 32 : ((n * c.topk <= nslots * 64) ? 64 : 128);
@@ -1073,7 +1086,15 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             else if (ep.gate == GU::Matvec2) m.fmt->expert_matvec2(m, u, xr.p, eg.p, eu.p, c.expert_ff, which, n, c.topk, nullptr);
             else { m.fmt->expert_matvec(m, xr.p, eg.p, c.expert_ff, which, n, c.topk, false, nullptr); u.fmt->expert_matvec(u, xr.p, eu.p, c.expert_ff, which, n, c.topk, false, nullptr); }
         };
-        if (hit_n) gate_up(hit_p, 0);
+        const bool fitq = cache.gate().type == GGML_FITQ_EXPS;
+        auto run_fitq = [&](const int * which) {
+            fn_moe_a8(cache.gate(), cache.up(), cache.down(), mixed.p, {which, nullptr, nullptr, n, c.topk},
+                      c.expert_ff, gate_a8.act, ed.p, eg.p, eu.p, ax.p);
+        };
+        if (hit_n) {
+            if (fitq) run_fitq(hit_p);
+            else gate_up(hit_p, 0);
+        }
         issue_prefetch();  // after the hit launches: the GPU has work while the host issues copies
         auto m = cache.down();
         const bool dn_rot = ep.swiglu == SW::Rot128;
@@ -1087,20 +1108,24 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             }
         }
         cache.wait_misses();
-        if (miss_n) gate_up(miss_p, 1);
-        if (dn_rot) m.fmt->swiglu_bf16_h_rot128(eg.p, eu.p, ax.p, A, c.expert_ff, nullptr);
-        else if (ep.swiglu != SW::Fused) tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(ax.count), nullptr);
-        if (split_down) {
-            if (dn_rot) m.fmt->expert_matvec_dedup_rot(m, ax.p, ed.p, h, dmap[4], groups[4], nullptr);
-            else m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[4], groups[4], nullptr);
-        } else if (ep.down == DN::DedupRot) {
-            m.fmt->expert_matvec_dedup_rot(m, ax.p, ed.p, h, dmap[2], groups[2], nullptr);
-        } else if (ep.down == DN::MatvecRot) {
-            m.fmt->expert_matvec_rot(m, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
-        } else if (ep.down == DN::Dedup) {
-            m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[2], groups[2], nullptr);
+        if (fitq) {
+            if (miss_n) run_fitq(miss_p);
         } else {
-            m.fmt->expert_matvec(m, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
+            if (miss_n) gate_up(miss_p, 1);
+            if (dn_rot) m.fmt->swiglu_bf16_h_rot128(eg.p, eu.p, ax.p, A, c.expert_ff, nullptr);
+            else if (ep.swiglu != SW::Fused) tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(ax.count), nullptr);
+            if (split_down) {
+                if (dn_rot) m.fmt->expert_matvec_dedup_rot(m, ax.p, ed.p, h, dmap[4], groups[4], nullptr);
+                else m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[4], groups[4], nullptr);
+            } else if (ep.down == DN::DedupRot) {
+                m.fmt->expert_matvec_dedup_rot(m, ax.p, ed.p, h, dmap[2], groups[2], nullptr);
+            } else if (ep.down == DN::MatvecRot) {
+                m.fmt->expert_matvec_rot(m, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
+            } else if (ep.down == DN::Dedup) {
+                m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[2], groups[2], nullptr);
+            } else {
+                m.fmt->expert_matvec(m, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
+            }
         }
         if (!cpu_rows.empty()) {
             static cudaEvent_t gpu_done = [] { cudaEvent_t e; ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); return e; }();
@@ -1197,6 +1222,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             else if (k == GU::Matvec) mm.fmt->expert_matvec(mm, x, y, rows, routed.p, n, c.topk, false, nullptr);
             else sliced(mm, x, y, rows, cols, false);
         };
+        if (fn_moe_a8(mg, mu, md, mixed.p, {routed.p, nullptr, nullptr, n, c.topk}, c.expert_ff, gate_a8.act,
+                      ed.p, eg.p, eu.p, ax.p)) {
+            // The cache supplied all slot indices on the compute stream.
+        } else {
         if (ep.gate == GU::Dedup2Rot) {
             Device<__half> xr_r(xr.count);
             mg.fmt->rot128_rows(xr.p, xr_r.p, n, h, nullptr);
@@ -1214,6 +1243,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             else if (ep.down == DN::Dedup) md.fmt->expert_matvec_dedup(md, ax.p, ed.p, h, dmap.p + size_t(A) * DS, groups[1], nullptr);
             else if (ep.down == DN::Matvec) md.fmt->expert_matvec(md, ax.p, ed.p, h, routed.p, n, c.topk, true, nullptr);
             else sliced(md, ax.p, ed.p, h, c.expert_ff, true);
+        }
         }
         shared_expert(xr.p);
         moe_out(ed.p);

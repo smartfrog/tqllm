@@ -326,6 +326,17 @@ void FitqView::block(const HfFolder & h, const std::string & s, const std::strin
         up.push_back(matrix(gu, ff, ff));
         down.push_back(matrix(dw, 0, hidden));
     }
+    // The source gate_up record gives both halves the same input rotation.
+    // Publish it once per layer only when every routed expert shares it.
+    const auto & first = gate.front();
+    if (std::all_of(gate.begin(), gate.end(), [&](const Matrix & m) {
+            return m.hdr.rot_in_log2 == first.hdr.rot_in_log2 && std::ranges::equal(m.signs, first.signs);
+        })) {
+        GgufValue & sign = out_.kv["tqllm.fitq." + d + "gate_input"];
+        sign.num = first.hdr.rot_in_log2;
+        if (!first.signs.empty())
+            sign.str.assign(reinterpret_cast<const char *>(first.signs.data()), first.signs.size());
+    }
     for (auto [proj, slices] : {std::pair{"gate", &gate}, {"up", &up}, {"down", &down}}) {
         const std::string name = d + "ffn_" + proj + "_exps.weight";
         t[name] = bank(std::move(*slices), name);

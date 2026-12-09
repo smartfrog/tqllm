@@ -61,6 +61,11 @@ public:
 class Checkpoint {
     std::vector<std::unique_ptr<MappedGguf>> files_;
     std::map<std::string, size_t> owners_;
+    struct FitqGateInput {
+        std::unique_ptr<Device<char>> storage;
+        Mat mat;
+    };
+    mutable std::vector<FitqGateInput> fitq_gate_inputs_;
     static constexpr std::array<const char *, 3> expert_suffixes{
         "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
     void validate_expert_shape(const std::string & name, const GgufTensor & tensor, int projection) const {
@@ -539,6 +544,10 @@ public:
     uint32_t expert_type(int layer, int proj) const {
         const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
         return uint32_t(file(name).file().tensors.at(name).type);
+    }
+    void preload_fitq_gate_inputs() const;
+    Mat fitq_gate_input(int layer) const {
+        return size_t(layer) < fitq_gate_inputs_.size() ? fitq_gate_inputs_[layer].mat : Mat{};
     }
     std::array<ExpertPayload, 3> expert_payload(int layer, int id) const {
         std::array<ExpertPayload, 3> result;
