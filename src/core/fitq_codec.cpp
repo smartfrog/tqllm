@@ -10,8 +10,17 @@ namespace tqllm::fitq {
 namespace {
 
 uint32_t state_window(Bytes stream, unsigned bits, unsigned end, unsigned state_bits) {
-    uint32_t state = 0;
     unsigned pos = (end + bits - state_bits) % bits;
+    if ((bits & 31u) == 0 && bits >= 32u) {
+        const unsigned wc = bits >> 5;
+        const unsigned w0 = pos >> 5;
+        const unsigned w1 = (w0 + 1u == wc) ? 0u : (w0 + 1u);
+        const unsigned sh = pos & 31u;
+        const uint32_t lo = detail::load_le<uint32_t>(stream.data() + 4u * w0);
+        const uint32_t combined = sh ? ((lo << sh) | (detail::load_le<uint32_t>(stream.data() + 4u * w1) >> (32u - sh))) : lo;
+        return combined >> (32u - state_bits);
+    }
+    uint32_t state = 0;
     for (unsigned i = 0; i < state_bits; ++i) {
         const auto word = detail::load_le<uint32_t>(stream.data() + 4 * (pos / 32));
         state = (state << 1) | ((word >> (31 - pos % 32)) & 1);

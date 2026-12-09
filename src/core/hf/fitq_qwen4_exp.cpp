@@ -9,7 +9,10 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <mutex>
+#include <thread>
 
 namespace tqllm {
 namespace {
@@ -269,29 +272,58 @@ GgufTensor FitqView::gather(const std::vector<const Record *> & records, uint32_
         reader->advise_random();
     }
     t.gather = [table, reader, cols, rows](const std::vector<uint64_t> & want, float * out) {
-        std::vector<uint8_t> packed;
-        for (size_t i = 0; i < want.size(); ++i) {
-            const auto row = want[i];
-            if (row >= rows) bad("row table", "row out of range");
-            const auto k = size_t(std::upper_bound(table->starts.begin(), table->starts.end(), row) - table->starts.begin() - 1);
-            const auto & shard = table->shards[k];
-            const auto local = row - table->starts[k];
-            const std::span<float> output(out + i * cols, size_t(cols));
-            if (!reader) {
-                fitq::decode_row(shard, local, output);
-                continue;
+        auto run_range = [&](size_t begin, size_t end) {
+            std::vector<uint8_t> packed;
+            for (size_t i = begin; i < end; ++i) {
+                const auto row = want[i];
+                if (row >= rows) bad("row table", "row out of range");
+                const auto k = size_t(std::upper_bound(table->starts.begin(), table->starts.end(), row) - table->starts.begin() - 1);
+                const auto & shard = table->shards[k];
+                const auto local = row - table->starts[k];
+                const std::span<float> output(out + i * cols, size_t(cols));
+                if (!reader) {
+                    fitq::decode_row(shard, local, output);
+                    continue;
+                }
+                const auto & stream = shard.parts.at("streams");
+                const auto & scales = shard.parts.at("scale");
+                const size_t stride = stream.size() / shard.shape[0];
+                packed.resize(stride);
+                uint8_t scale[2];
+                if (reader->read_at(scale, sizeof scale, scales.offset() + local * sizeof scale) != sizeof scale)
+                    bad(shard.name, "short read of packedrow scale");
+                if (reader->read_at(packed.data(), stride, stream.offset() + local * stride) != int64_t(stride))
+                    bad(shard.name, "short read of packedrow stream");
+                fitq::decode_packed_row(shard, scale, packed, output);
             }
-            const auto & stream = shard.parts.at("streams");
-            const auto & scales = shard.parts.at("scale");
-            const size_t stride = stream.size() / shard.shape[0];
-            packed.resize(stride);
-            uint8_t scale[2];
-            if (reader->read_at(scale, sizeof scale, scales.offset() + local * sizeof scale) != sizeof scale)
-                bad(shard.name, "short read of packedrow scale");
-            if (reader->read_at(packed.data(), stride, stream.offset() + local * stride) != int64_t(stride))
-                bad(shard.name, "short read of packedrow stream");
-            fitq::decode_packed_row(shard, scale, packed, output);
+        };
+        const size_t n = want.size();
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t nthreads = n >= 256 ? std::min<size_t>(8, std::max<size_t>(1, hw ? hw / 2 : 4)) : 1;
+        if (nthreads <= 1) {
+            run_range(0, n);
+            return;
         }
+        std::vector<std::thread> workers;
+        workers.reserve(nthreads - 1);
+        std::exception_ptr err;
+        std::mutex err_mu;
+        for (size_t t_idx = 0; t_idx < nthreads; ++t_idx) {
+            const size_t b = (n * t_idx) / nthreads;
+            const size_t e = (n * (t_idx + 1)) / nthreads;
+            auto work = [&, b, e] {
+                try {
+                    run_range(b, e);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!err) err = std::current_exception();
+                }
+            };
+            if (t_idx + 1 == nthreads) work();
+            else workers.emplace_back(std::move(work));
+        }
+        for (auto & w : workers) w.join();
+        if (err) std::rethrow_exception(err);
     };
     t.make = []() -> std::vector<char> { bad("row table", "read the table with gather_rows"); };
     return t;
