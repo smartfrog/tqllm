@@ -493,8 +493,8 @@ void FitqView::map(const HfFolder & h) {
         // one ordinary matrix would lose the separate activation rotations.
         t[d + "nextn.eh_proj_embd.weight"] = weight(mtp + "fc_embedding.weight");
         t[d + "nextn.eh_proj_hidden.weight"] = weight(mtp + "fc_hidden.weight");
-        t[d + "nextn.enorm.weight"] = values(mtp + "pre_fc_norm_embedding.weight", GGML_F32);
-        t[d + "nextn.hnorm.weight"] = values(mtp + "pre_fc_norm_hidden.weight", GGML_F32);
+        t[d + "nextn.enorm.weight"] = values(mtp + "pre_fc_norm_embedding.weight", GGML_F32, norm_gamma);
+        t[d + "nextn.hnorm.weight"] = values(mtp + "pre_fc_norm_hidden.weight", GGML_F32, norm_gamma);
         const auto mix = mtp + "hyper_connection_mixer.";
         t[d + "nextn.hc_head_down.weight"] = weight(mix + "input_mix_weight_down.weight");
         t[d + "nextn.hc_head_up.weight"] = weight(mix + "input_mix_weight_up.weight");

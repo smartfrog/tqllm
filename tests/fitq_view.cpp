@@ -108,7 +108,9 @@ void compare_views(const MappedGguf & model, const MappedGguf & hf_view) {
             if (exact && t.type == ref.type && name != "blk.0.ssm_alpha.weight") {
                 const auto raw = hf_view.tensor(name);
                 const bool offset_norm = (name.ends_with("_norm.weight") && name != "blk.0.ssm_norm.weight")
-                                         || name.find(".ple_norm_") != std::string::npos;
+                                         || name.find(".ple_norm_") != std::string::npos
+                                         || name.ends_with(".enorm.weight")
+                                         || name.ends_with(".hnorm.weight");
                 if (!offset_norm) check(same(bytes(view), bytes(raw)), name + ": exact or transformed values differ");
                 else {
                     check(t.type == GGML_F32 && raw.size == view.size, name + ": RMSNorm size");
@@ -125,7 +127,42 @@ void compare_views(const MappedGguf & model, const MappedGguf & hf_view) {
 }
 
 void check_payloads(const MappedGguf & model, const fitq::File & reader) {
-    payload(model.tensor("output.weight"), reader, "lm_head.weight", 0, 512, 7);
+    const auto head_raw = model.tensor("output.weight");
+    payload(head_raw, reader, "lm_head.weight", 0, 512, 7);
+    {
+        const std::vector<uint32_t> ids{511, 0, 17, 3, 255};
+        const auto sliced = fitq::slice_plain8_rows({head_raw.data, head_raw.size}, ids);
+        FitqMat hdr{};
+        std::memcpy(&hdr, sliced.data(), sizeof hdr);
+        check(hdr.magic == 0x51544946 && hdr.code == kFitqCodePlain8 && hdr.rows == ids.size() && hdr.cols == 256 &&
+              hdr.rot_out_log2 == 0 && hdr.row_scale_bytes == ids.size() * 2 && hdr.stream_bytes == ids.size() * 256,
+              "slice_plain8_rows header");
+        const auto & head_rec = reader.record("lm_head.weight");
+        const auto sign = reader.record(*head_rec.sign_in).part("bits");
+        const auto scales = head_rec.part("s_row");
+        const auto streams = head_rec.part("u8");
+        const size_t scale_off = sizeof hdr + hdr.sign_bytes;
+        const size_t stream_off = size_t(fitq_stream_offset(hdr, false));
+        check(sliced.size() == stream_off + hdr.stream_bytes, "slice_plain8_rows total size");
+        check(same({reinterpret_cast<const uint8_t *>(sliced.data() + sizeof hdr), hdr.sign_bytes}, sign),
+              "slice_plain8_rows preserves input signs");
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const size_t row = ids[i];
+            check(same({reinterpret_cast<const uint8_t *>(sliced.data() + scale_off + i * 2), 2},
+                       scales.subspan(row * 2, 2)), "slice_plain8_rows row scale");
+            check(same({reinterpret_cast<const uint8_t *>(sliced.data() + stream_off + i * 256), 256},
+                       streams.subspan(row * 256, 256)), "slice_plain8_rows row stream");
+        }
+        refuses("empty row list", [&] { (void)fitq::slice_plain8_rows({head_raw.data, head_raw.size}, {}); });
+        refuses("out of range", [&] {
+            const uint32_t bad[] = {512};
+            (void)fitq::slice_plain8_rows({head_raw.data, head_raw.size}, bad);
+        });
+        const auto packed_raw = model.tensor("blk.0.attn_qkv.weight");
+        refuses("unrotated-output plain8", [&] { (void)fitq::slice_plain8_rows({packed_raw.data, packed_raw.size}, ids); });
+        refuses("truncated header", [&] { (void)fitq::slice_plain8_rows({head_raw.data, 16}, ids); });
+        refuses("payload length mismatch", [&] { (void)fitq::slice_plain8_rows({head_raw.data, head_raw.size - 1}, ids); });
+    }
     payload(model.tensor("blk.0.attn_qkv.weight"), reader, trunk + "0.linear_attn.in_proj_qkv.weight", 0, 256, 6);
     payload(model.tensor("blk.2.indexer.q_proj.weight"), reader, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", 0, 128, 4);
     payload(model.tensor("blk.2.indexer.k_proj.weight"), reader, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", 128, 64, 4);

@@ -1,10 +1,14 @@
 #include "fitq_codec.hpp"
 #include "fitq_bits.hpp"
+#include "fitq_mat.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
 
 namespace tqllm::fitq {
 namespace {
@@ -278,6 +282,47 @@ void reconstruct_original(const File & file, std::string_view name, size_t first
         }
         std::ranges::copy(scratch, tile.begin()); // sole narrowing, after both fp64 transforms
     }
+}
+
+std::vector<char> slice_plain8_rows(std::span<const char> raw, std::span<const uint32_t> ids) {
+    if (ids.empty()) throw std::runtime_error("FITQ draft head: empty row list");
+    FitqMat hdr{};
+    if (raw.size() < sizeof hdr) throw std::runtime_error("FITQ draft head: truncated header");
+    std::memcpy(&hdr, raw.data(), sizeof hdr);
+    if (hdr.magic != FitqMat{}.magic || hdr.code != kFitqCodePlain8 || hdr.cols == 0 || hdr.rot_out_log2 != 0 ||
+        hdr.out_sign_bytes != 0 || hdr.slot_bytes != 0) {
+        throw std::runtime_error("FITQ draft vocabulary sub-head requires unrotated-output plain8 output.weight");
+    }
+    const uint64_t expected_scales = uint64_t(hdr.rows) * 2;
+    const uint64_t expected_streams = uint64_t(hdr.rows) * hdr.cols;
+    const uint64_t in_scales = sizeof hdr + uint64_t(hdr.sign_bytes);
+    const uint64_t in_streams = fitq_stream_offset(hdr, false);
+    if (hdr.row_scale_bytes != expected_scales || hdr.stream_bytes != expected_streams ||
+        in_streams + hdr.stream_bytes != raw.size()) {
+        throw std::runtime_error("FITQ draft head: payload length mismatch");
+    }
+    for (uint32_t id : ids) {
+        if (id >= hdr.rows) throw std::runtime_error("FITQ draft head: vocabulary id out of range");
+    }
+    const uint64_t out_scale_bytes = uint64_t(ids.size()) * 2;
+    const uint64_t out_stream_bytes = uint64_t(ids.size()) * hdr.cols;
+    if (std::max(out_scale_bytes, out_stream_bytes) > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("FITQ draft head: sliced payload exceeds header limits");
+    }
+    FitqMat sub_hdr = hdr;
+    sub_hdr.rows = uint32_t(ids.size());
+    sub_hdr.row_scale_bytes = uint32_t(out_scale_bytes);
+    sub_hdr.stream_bytes = uint32_t(out_stream_bytes);
+    const uint64_t out_streams = fitq_stream_offset(sub_hdr, false);
+    std::vector<char> sub(size_t(out_streams + out_stream_bytes));
+    std::memcpy(sub.data(), &sub_hdr, sizeof sub_hdr);
+    if (hdr.sign_bytes) std::memcpy(sub.data() + sizeof sub_hdr, raw.data() + sizeof hdr, hdr.sign_bytes);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const size_t row = size_t(ids[i]);
+        std::memcpy(sub.data() + size_t(in_scales) + i * 2, raw.data() + size_t(in_scales) + row * 2, 2);
+        std::memcpy(sub.data() + size_t(out_streams) + i * hdr.cols, raw.data() + size_t(in_streams) + row * hdr.cols, hdr.cols);
+    }
+    return sub;
 }
 
 namespace detail {

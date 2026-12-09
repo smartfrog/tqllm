@@ -43,6 +43,10 @@ void rotate(std::span<double> values, size_t block, Bytes negative, Rotation dir
 // includes every column. Uses fp64 scratch for one output block at a time.
 void reconstruct_original(const File & file, std::string_view name, size_t first_row, std::span<float> rows);
 
+// Extract a subset of rows (in caller order) from an unrotated-output plain8
+// FitqMat payload, e.g. to build a draft-vocabulary sub-head for MTP.
+std::vector<char> slice_plain8_rows(std::span<const char> raw, std::span<const uint32_t> ids);
+
 namespace detail {
 // Shared by the container's full scan and the codec's on-demand checks.
 size_t sign_bytes(size_t count);
