@@ -68,6 +68,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     if (is_gguf) {
         if (is_fitq) {
             f.ggufs = {fitq::fitq_folder(manifest).string()};
+            require(tqllm::has_mma_m16n8(), "FITQ inference requires sm_80 or newer; use the TQ_XS GGUF");
             require(weight_format(GGML_FITQ_PLAIN8) && expert_weight_format(GGML_FITQ_EXPS),
                     "FITQ inference needs dense and expert weight formats");
         } else {

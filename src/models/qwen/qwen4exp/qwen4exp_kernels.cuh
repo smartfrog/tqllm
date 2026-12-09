@@ -119,16 +119,23 @@ void ple_conv(const float * normalized, const float * history, const float * ker
                int channels, int tokens, int kernel_size, int dilation, cudaStream_t);
 void ple_apply(const float * hidden, const float * gated, const float * conv, float * out, int count, cudaStream_t);
 // Packed Q/K/V [tokens][2*kheads*dim + vheads*dim]; state [vheads][value][key].
-// Inputs and recurrent state stay F32. Key heads use GGUF's tiled order (h % kheads).
+// Inputs and state stay F32. GGUF tiles value heads; FITQ keeps the source
+// checkpoint's adjacent groups of value heads per key head.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr int gdn_key_head(int head, int kh, int vh, bool grouped) {
+    return grouped ? head / (vh / kh) : head % kh;
+}
 size_t fn_gdn_workspace_bytes();
 void fn_gdn_release_workspaces();
 void fn_gdn(const float * qkv, const float * alpha, const float * beta, const float * neg_a,
             const float * dt_bias, const float * state, float * next_state, float * out,
-            int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false);
+            int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false, bool grouped = false);
 void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w, float * next_history, float * conv_out,
                   const float * alpha, const float * beta, const float * neg_a, const float * bias,
                   const float * state, float * next_state, float * out,
-                  int kh, int vh, int dim, int n, float eps, cudaStream_t, bool state_f16 = false);
+                  int kh, int vh, int dim, int n, float eps, cudaStream_t, bool state_f16 = false, bool grouped = false);
 struct GdnFusedSeqs {
     static constexpr int kMax = 128;
     int count = 0, off[kMax] = {}, n[kMax] = {};
@@ -141,7 +148,7 @@ struct GdnFusedSeqs {
 };
 void fn_gdn_fused_multi(const float * qkv, const float * conv_w, const float * alpha, const float * beta, const float * neg_a,
                         const float * bias, const GdnFusedSeqs & seqs, float * out,
-                        int kh, int vh, int dim, float eps, cudaStream_t);
+                        int kh, int vh, int dim, float eps, cudaStream_t, bool grouped = false);
 // Decode blocks of several sequences in one launch: rows [off, off + n) of qkv / alpha / beta / out belong to sequence q
 // (contiguous, in order), which reads state[q] and writes next[q]. Per sequence the same per-token math as fn_gdn
 // (bit-identical) for blocks under the chunked-kernel threshold.
@@ -153,7 +160,7 @@ struct GdnSeqs {
     bool f16 = false;
 };
 void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * dt_bias,
-                  const GdnSeqs & seqs, float * out, int kheads, int vheads, int dim, float epsilon, cudaStream_t);
+                  const GdnSeqs & seqs, float * out, int kheads, int vheads, int dim, float epsilon, cudaStream_t, bool grouped = false);
 // Same as fn_gdn, also writing the state after every token to states[t][vheads][value][key] (speculative rollback).
 // Prefills of at least n tokens use the chunked gated-delta kernel (0: never; default 64). Tests.
 void fn_gdn_set_chunk_min(int n);
@@ -222,7 +229,7 @@ void ple_conv_tree(const __half * x, const float * history, const float * kernel
                    int channels, int tokens, int taps, int dilation, cudaStream_t);
 void fn_gdn_tree(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * bias,
                  const float * state, float * out, const int * d_par, float * qk_ws, float * gates_ws,
-                 int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false);
+                 int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false, bool grouped = false);
 bool fn_attention_prep_tree(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight,
                             float * q, __nv_bfloat16 * k_cache_base, __nv_bfloat16 * v_cache_base, int heads, int kvheads, int dim,
                             int tokens, const int * d_pos, const int * d_dep, int max_pos, int rotary, float theta, float epsilon,

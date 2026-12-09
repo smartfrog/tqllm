@@ -1,5 +1,6 @@
 #include "qwen4exp_kernels.cuh"
 #include "qwen35_kernels.cuh"
+#include "device_caps.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -145,7 +146,7 @@ static void attention_test(int heads, int kvheads, int dim, int pos, int n) {
     std::printf("Flash-Next text attention heads=%d kv=%d dim=%d pos=%d n=%d BF16/causal/gate/oracle/graph: PASS\n", heads, kvheads, dim, pos, n);
 }
 
-static void recurrence_test(int kh, int vh, int dim, int n, float input_scale) {
+static void recurrence_test(int kh, int vh, int dim, int n, float input_scale, bool grouped = false) {
     const int channels = (2 * kh + vh) * dim, state_count = vh * dim * dim;
     const float eps = 1e-6f;
     std::vector<float> x(size_t(n) * channels), a(n * vh), b(a.size()), neg(vh), bias(vh), initial(state_count);
@@ -159,9 +160,10 @@ static void recurrence_test(int kh, int vh, int dim, int n, float input_scale) {
     std::vector<double> state(initial.begin(), initial.end()), expected(size_t(n) * vh * dim);
     for (int t = 0; t < n; ++t) for (int h = 0; h < vh; ++h) {
         std::vector<double> q(dim), k(dim); double qq = 0., kk = 0.;
+        const int key = grouped ? h / (vh / kh) : h % kh;
         for (int i = 0; i < dim; ++i) {
-            q[i] = x[size_t(t) * channels + (h % kh) * dim + i];
-            k[i] = x[size_t(t) * channels + kh * dim + (h % kh) * dim + i]; qq += q[i] * q[i]; kk += k[i] * k[i];
+            q[i] = x[size_t(t) * channels + key * dim + i];
+            k[i] = x[size_t(t) * channels + (kh + key) * dim + i]; qq += q[i] * q[i]; kk += k[i] * k[i];
         }
         for (int i = 0; i < dim; ++i) {
             q[i] /= std::max(std::sqrt(qq), double(eps)) * std::sqrt(double(dim));
@@ -182,17 +184,18 @@ static void recurrence_test(int kh, int vh, int dim, int n, float input_scale) {
     Device<float> dx(x.size()), da(a.size()), db(b.size()), dn(vh), dw(vh), ds(state_count), next(state_count), dy(expected.size());
     dx.put(x); da.put(a); db.put(b); dn.put(neg); dw.put(bias); ds.put(initial);
     cudaStream_t stream = cudaStreamPerThread;
-    auto run = [&] { tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, n, eps, stream); };
+    auto run = [&] { tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, n, eps, stream, false, grouped); };
     run(); ck(cudaStreamSynchronize(stream)); const auto got = dy.get(), final = next.get();
     compare(got, expected); compare(final, state);
     // Stateful chunking uses the same sequence state, without recomputing any prefix.
     if (n > 1) {
         const int first = n / 2;
-        tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, first, eps, stream);
+        tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, first, eps, stream, false, grouped);
         tqllm_cuda::fn_gdn(dx.p + size_t(first) * channels, da.p + first * vh, db.p + first * vh, dn.p, dw.p,
-                          next.p, next.p, dy.p + size_t(first) * vh * dim, kh, vh, dim, n - first, eps, stream);
+                          next.p, next.p, dy.p + size_t(first) * vh * dim, kh, vh, dim, n - first, eps, stream, false, grouped);
         ck(cudaStreamSynchronize(stream));
-        require(dy.get() == got && next.get() == final, "chunked recurrence/state differs from one batch");
+        if (n < 64) require(dy.get() == got && next.get() == final, "chunked recurrence/state differs from one batch");
+        else { compare(dy.get(), expected); compare(next.get(), state); }
     }
     cudaGraph_t graph; cudaGraphExec_t exec;
     ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal)); run(); ck(cudaStreamEndCapture(stream, &graph));
@@ -217,7 +220,8 @@ static void recurrence_test(int kh, int vh, int dim, int n, float input_scale) {
     catch (const std::invalid_argument &) { rejected = true; }
     require(rejected, "aliased GDN state/output accepted");
     ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
-    std::printf("Flash-Next GDN kh=%d vh=%d dim=%d n=%d scale=%g oracle/chunk/reset/graph: PASS\n", kh, vh, dim, n, input_scale);
+    std::printf("Flash-Next GDN kh=%d vh=%d dim=%d n=%d scale=%g %s oracle/chunk/reset/graph: PASS\n",
+                kh, vh, dim, n, input_scale, grouped ? "grouped" : "tiled");
 }
 static void shape_overflow_test() {
     Device<float> buffers(4);
@@ -335,9 +339,13 @@ int main(int argc, char ** argv) {
         for (int n : {1, 5, 17}) for (float scale : {0.f, 1e-8f, .4f}) recurrence_test(2, 6, 32, n, scale);
         recurrence_test(4, 12, 256, 5, .4f);
         recurrence_test(16, 48, 128, 5, .4f);
+        if (tqllm::has_mma_m16n8()) {
+            recurrence_test(2, 4, 128, 5, .4f, true);
+            recurrence_test(2, 4, 128, 65, .4f, true);
+        }
         attention_test(4, 2, 128, 0, 5);
         attention_test(24, 2, 256, 37, 5);
         attention_test(4, 2, 256, 2047, 1);
-        std::puts("FLASHNEXT_RECURRENT_ATTENTION_DONE cases=16"); return 0;
+        std::puts("FLASHNEXT_RECURRENT_ATTENTION_DONE"); return 0;
     } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
 }

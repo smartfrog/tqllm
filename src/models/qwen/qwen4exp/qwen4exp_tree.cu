@@ -51,9 +51,9 @@ __global__ void ple_conv_tree_k(const T * x, const float * history, const float 
 
 template <int VPW, int P = 0>
 __global__ void fn_gdn_tree_main_k(const float * qkv, const float * qk, const float * gates, const float * state,
-                                   float * out, const int * d_par, int kh, int vh, int dim, int n, bool state_f16) {
+                                    float * out, const int * d_par, int kh, int vh, int dim, int n, bool state_f16, bool grouped) {
     const int head = blockIdx.x, value0 = (blockIdx.y * 4 + threadIdx.y) * VPW, lane = threadIdx.x;
-    const int key_head = head % kh, channels = (2 * kh + vh) * dim;
+    const int key_head = gdn_key_head(head, kh, vh, grouped), channels = (2 * kh + vh) * dim;
     const int pieces = P > 0 ? P : dim / 32;
     __shared__ int spar[kTreeMaxN];
     __shared__ float S0[4][VPW][P > 0 ? P : 8][32];
@@ -420,7 +420,7 @@ void ple_conv_tree(const __half * x, const float * history, const float * kernel
 
 void fn_gdn_tree(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * bias,
                  const float * state, float * out, const int * d_par, float * qk_ws, float * gates_ws,
-                 int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16) {
+                 int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16, bool grouped) {
     if (kh <= 0 || vh <= 0 || vh % kh || dim < 32 || dim > 256 || dim % 32 || n <= 0 || n > kTreeMaxN ||
         !qkv || !alpha || !beta || !neg_a || !bias || !state || !out || !d_par || !qk_ws || !gates_ws ||
         !std::isfinite(eps) || eps <= 0.f)
@@ -429,11 +429,11 @@ void fn_gdn_tree(const float * qkv, const float * alpha, const float * beta, con
     static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
     const int vpw = tqllm::flashnext::gdn_vpw(tqllm::device_caps().cc, unified, n, false, true);
     if (dim == 128) {
-        if (vpw == 2) fn_gdn_tree_main_k<2, 4><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16);
-        else fn_gdn_tree_main_k<4, 4><<<dim3(vh, dim / 16), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16);
+        if (vpw == 2) fn_gdn_tree_main_k<2, 4><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16, grouped);
+        else fn_gdn_tree_main_k<4, 4><<<dim3(vh, dim / 16), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16, grouped);
     } else {
-        if (vpw == 2) fn_gdn_tree_main_k<2, 0><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16);
-        else fn_gdn_tree_main_k<4, 0><<<dim3(vh, dim / 16), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16);
+        if (vpw == 2) fn_gdn_tree_main_k<2, 0><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16, grouped);
+        else fn_gdn_tree_main_k<4, 0><<<dim3(vh, dim / 16), dim3(32, 4), 0, s>>>(qkv, qk_ws, gates_ws, state, out, d_par, kh, vh, dim, n, state_f16, grouped);
     }
 }
 

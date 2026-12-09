@@ -62,16 +62,18 @@ public:
         std::memcpy(&hdr, raw.data(), sizeof hdr);
         if (hdr.magic != FitqMat{}.magic || hdr.code != code() || hdr.rows != uint32_t(rows) ||
             hdr.cols != uint32_t(cols) || rows <= 0 || cols <= 0 || cols > 8192 ||
-            rows % 16 || cols % 16 || hdr.rot_in_log2 > 12 || hdr.rot_out_log2 > 12 || hdr.slot_bytes)
+            (!plain8() && rows % 16) || cols % 16 || hdr.rot_in_log2 > 12 || hdr.rot_out_log2 > 12 || hdr.slot_bytes)
             invalid();
         const bool sign_in = hdr.rot_in_log2 != 0, sign_out = hdr.rot_out_log2 != 0;
         const uint32_t layout = hdr.rot_in_log2 | (uint32_t(hdr.rot_out_log2) << 8);
         uint64_t elems = 0, tile_bytes = 0;
         if (!gguf_block_layout(type_, elems, tile_bytes)) invalid();
+        const uint64_t weights = uint64_t(rows) * cols;
+        const uint64_t streams = plain8() ? weights : weights / elems * tile_bytes;
         if (cols % block_in(layout) || rows % block_out(layout) || hdr.flags != unsigned(2 * sign_in + sign_out) ||
             hdr.sign_bytes != (sign_in ? (uint64_t(cols) + 31) / 32 * 4 : 0) ||
             hdr.out_sign_bytes != (sign_out ? (uint64_t(rows) + 31) / 32 * 4 : 0) ||
-            hdr.row_scale_bytes != uint64_t(rows) * 2 || hdr.stream_bytes != uint64_t(rows) * cols / elems * tile_bytes ||
+            hdr.row_scale_bytes != uint64_t(rows) * 2 || hdr.stream_bytes != streams ||
             !std::isfinite(hdr.unit) || hdr.unit <= 0 || !std::isfinite(hdr.centre) ||
             hdr.centre < 0 || hdr.centre > 255 || (plain8() && (hdr.unit != 1 || hdr.centre != 128)))
             invalid();

@@ -17,6 +17,13 @@ __device__ __forceinline__ float signed_value(float x, const uint8_t * bits, int
     return (bits[i / 8] >> (i % 8)) & 1 ? -x : x;
 }
 
+// Plain8 slices advance the weight and scale pointers; the sign table is
+// still indexed in the original matrix's rows.
+__device__ __forceinline__ int output_sign_row(const Mat & m, const FitqSlot & h, int row) {
+    const auto * scales = in_signs(h) + h.sign_bytes;
+    return row + int((static_cast<const uint8_t *>(m.aux) - scales) / sizeof(__half));
+}
+
 // Each CTA owns complete rotation blocks. A butterfly writer owns both ends.
 __device__ inline void fwht(float * data, int count, int block) {
     for (int step = 1; step < block; step *= 2) {

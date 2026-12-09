@@ -213,7 +213,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
         }
         tqllm_cuda::fn_gdn_fused(qkv.p, carry ? carry->history->p : history.p, conv_weights, hist_out,
                                  save_spec ? carry->conv_saved->p : (direct ? convolved.p : nullptr), a.p, b.p, neg_a, bias, state_in, state_out,
-                                 out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
+                                  out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads);
         if (carry) { std::swap(carry->history, carry->history2); std::swap(carry->state, carry->state2); }
     } else {
         if (d_par) {
@@ -245,9 +245,11 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             d.off[d.count] = pre->off; d.n[d.count] = n; d.f16 = state_f16; d.state[d.count] = state_in; d.next[d.count] = state_out; ++d.count;
         } else if (d_par && carry) {
             tqllm_cuda::fn_gdn_tree(convolved.p, a.p, b.p, neg_a, bias, state_in, out.p, d_par,
-                                    carry->qk_ws->p, carry->gates_ws->p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
+                                    carry->qk_ws->p, carry->gates_ws->p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr,
+                                    state_f16, checkpoint.gdn_grouped_heads);
         } else
-            tqllm_cuda::fn_gdn(convolved.p, a.p, b.p, neg_a, bias, state_in, state_out, out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
+            tqllm_cuda::fn_gdn(convolved.p, a.p, b.p, neg_a, bias, state_in, state_out, out.p, kh, vh, dim, n,
+                              float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads);
         if (carry) std::swap(carry->state, carry->state2);
     }
     if (fixtures) compare("gdn_recurrent_output" + suffix, out.get(), fixtures->values("attn_output" + suffix), .02);

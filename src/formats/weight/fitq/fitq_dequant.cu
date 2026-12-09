@@ -50,7 +50,7 @@ __global__ void fitq_dequant_output_k(Mat m, int block, float gain, float * fp32
     fwht(x, block, block);
     for (int i = threadIdx.x; i < block; i += blockDim.x) {
         const size_t addr = size_t(row0 + i) * m.cols + col;
-        const float value = signed_value(x[i], out_signs(h), row0 + i);
+        const float value = signed_value(x[i], out_signs(h), output_sign_row(m, h, row0 + i));
         if (half) half[addr] = __float2half_rn(value);
         else fp32[addr] = value;
     }

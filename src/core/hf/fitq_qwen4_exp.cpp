@@ -295,7 +295,8 @@ void FitqView::block(const HfFolder & h, const std::string & s, const std::strin
         v("indexer.q_norm.weight", "self_attn.indexer.q_layernorm");
         v("indexer.k_norm.weight", "self_attn.indexer.k_layernorm");
     } else {
-        // All GDN inputs and outputs use the head order of this one checkpoint.
+        // Keep the checkpoint's grouped value heads. GDN selects the matching
+        // key head at runtime, leaving the FITQ rotations in file order.
         w("attn_qkv.weight", "linear_attn.in_proj_qkv");
         w("attn_gate.weight", "linear_attn.in_proj_z");
         w("ssm_alpha.weight", "linear_attn.in_proj_a");

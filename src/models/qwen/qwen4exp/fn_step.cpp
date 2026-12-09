@@ -1072,7 +1072,7 @@ void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa, 
                 const size_t ch = size_t(r.channels), taps1 = r.history->count / ch;  // (the saved buffers may be sized for a wider step)
                 // rerun the same recurrence for m tokens from the pre-block state (bit-identical to a per-token state)
                 tqllm_cuda::fn_gdn(r.conv_saved->p, r.a_saved->p, r.b_saved->p, r.neg_a, r.bias, r.state2->p, r.state->p,
-                                   r.replay_out->p, r.kh, r.vh, r.dim, m, r.eps, st, r.state_f16);
+                                   r.replay_out->p, r.kh, r.vh, r.dim, m, r.eps, st, r.state_f16, cp.gdn_grouped_heads);
                 for (size_t j = 0; j < taps1; ++j) {  // history = last taps-1 rows of (old history ++ block inputs[0..m))
                     const size_t row = size_t(m) + j;
                     const float * src = row < taps1 ? r.old_history->p + row * ch : r.qkv_saved->p + (row - taps1) * ch;
@@ -1205,7 +1205,7 @@ void DecodeModel::accept_multi(const std::vector<std::pair<DecodeModel *, int>> 
                 seqs.off[seqs.count] = off; seqs.n[seqs.count] = m; seqs.state[seqs.count] = rq.state2->p; seqs.next[seqs.count] = rq.state->p; ++seqs.count; off += m;
             }
             // rerun the same recurrence for m tokens from the pre-block state (bit-identical to fn_gdn per sequence)
-            tqllm_cuda::fn_gdn_multi(cx, ca, cb, r.neg_a, r.bias, seqs, replay_p, r.kh, r.vh, r.dim, r.eps, nullptr);
+            tqllm_cuda::fn_gdn_multi(cx, ca, cb, r.neg_a, r.bias, seqs, replay_p, r.kh, r.vh, r.dim, r.eps, nullptr, d0.cp.gdn_grouped_heads);
         }
         for (const auto & [d, m] : back) if (l < int(d->att.size()) && d->att[size_t(l)].k) d->att[size_t(l)].len = d->spec_pos0 + m;
     }

@@ -313,7 +313,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     const __half * attn_h = nullptr;
     const bool need_cap_attn = cap_next_attn_mix && cap_layers && cap_out && layer > 0 &&
                                std::find(cap_layers->begin(), cap_layers->end(), layer - 1) != cap_layers->end();
-    const bool skip_attn_f32 = hc_rsh && sink && !segs && n > 64 && !capturing && !need_cap_attn &&
+    const bool skip_attn_f32 = !cp.gdn_grouped_heads && hc_rsh && sink && !segs && n > 64 && !capturing && !need_cap_attn &&
                                layer_dump_layer() < 0 && !tqllm::debug_cstr("dump_gdn") &&
                                !tqllm::debug_cstr("dump_attn") && mixh && mixb &&
                                tqllm::flashnext::dense_pool_for(1, cp.run.tune.dense_min, n);
@@ -399,9 +399,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             if (!saves.empty()) tqllm_cuda::scatter_copy(saves.data(), int(saves.size()), nullptr);  // the batch's rollback saves, one launch
             if (fused_multi) tqllm_cuda::fn_gdn_fused_multi(qkvB.p, cp.dense_device(pf + "ssm_conv1d.weight"), aB.p, bB.p,
                                                             cp.dense_device(pf + "ssm_a"), cp.dense_device(pf + "ssm_dt.bias"),
-                                                            fseqs, roB.p, kh, vh, sd, float(cp.epsilon), nullptr);
+                                                            fseqs, roB.p, kh, vh, sd, float(cp.epsilon), nullptr, cp.gdn_grouped_heads);
             else if (one) tqllm_cuda::fn_gdn_multi(convB->p, aB.p, bB.p, cp.dense_device(pf + "ssm_a"), cp.dense_device(pf + "ssm_dt.bias"), seqs,
-                                                    roB.p, kh, vh, sd, float(cp.epsilon), nullptr);
+                                                    roB.p, kh, vh, sd, float(cp.epsilon), nullptr, cp.gdn_grouped_heads);
             uint8_t * gx8 = nullptr, * gsx = nullptr;
             if (cp.batch_fp8_active(n) && sd == 128 && ((vh * sd) % 128) == 0 &&
                 cp.prepare_mxfp8_pre_x(pf + "ssm_out.weight", vh * sd, h, n, &gx8, &gsx)) {

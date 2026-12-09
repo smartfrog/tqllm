@@ -39,7 +39,7 @@ __global__ void fitq_epilogue_k(Mat m, A8Act act, const int * sums, void * out, 
     __syncthreads();
     fwht(rotated, tile, block);
     for (int i = threadIdx.x; i < tile && row0 + i < m.rows; i += blockDim.x) {
-        const float value = block == 1 ? rotated[i] : signed_value(rotated[i], out_signs(h), row0 + i);
+        const float value = block == 1 ? rotated[i] : signed_value(rotated[i], out_signs(h), output_sign_row(m, h, row0 + i));
         if (bf16) static_cast<__nv_bfloat16 *>(out)[base + i] = __float2bfloat16_rn(value);
         else static_cast<float *>(out)[base + i] = value;
     }
