@@ -19,22 +19,32 @@ void check_fitq_load_guard() {
 
 void check_fitq_head_width() {
     const fitq_test::TempFolder root;
-    for (const size_t width : {256, 128, 512}) {
+    constexpr int hidden = 256;
+    for (const size_t width : {hidden, hidden - 1, hidden + 1, 128, 512}) {
         const auto model = root.path / ("fitq-" + std::to_string(width));
         const fitq_test::Qwen4Fixture fixture(model, root.path / ("hf-" + std::to_string(width)), width);
         auto path = model.string();
         char * argv[] = {nullptr, nullptr, path.data()};
-        Checkpoint cp(3, argv);
-        cp.resident = true;
-        if (width == size_t(cp.config.hidden)) {
+        const auto preload = [&] {
+            Checkpoint cp(3, argv);
+            cp.resident = true;
             cp.preload_fitq_mats();
-            const auto & head = cp.head_resident().m;
-            fitq_test::check(head.cols == cp.config.hidden && head.rows == 512, "correct FITQ head did not preload");
+            if (width == hidden) {
+                const auto & head = cp.head_resident().m;
+                fitq_test::check(head.cols == hidden && head.rows == 512, "correct FITQ head did not preload");
+            }
+        };
+        if (width == hidden) {
+            preload();
         } else {
-            fitq_test::refuses("FITQ: invalid cols", [&] { cp.preload_fitq_mats(); });
+            std::string error = "FITQ: invalid cols";
+            if (width % 16)
+                error = "tensors.lm_head.weight.shape: " + error + " (head width " +
+                        std::to_string(width) + " must be a multiple of 16)";
+            fitq_test::refuses(error, preload);
+            std::printf("Head width %zu: %s\n", width, error.c_str());
         }
     }
-    std::puts("FITQ: invalid cols (both narrower and wider head refused)");
 }
 
 void check_fitq_shared_gate(const char * dir, tqllm::MixedExpertCache & cache,

@@ -315,13 +315,18 @@ private:
 
     void matrix(const std::string & name, size_t rows, size_t cols, std::string_view code,
                 int layer, size_t rot_out = 64, bool hf_dense = true, unsigned seed = 0) {
-        const std::string sign = name + ".in_signs";
-        record(sign, "signs", {cols}, layer, {{"bits", std::string(cols / 8, char(1 + seed))}},
-               {{"block", "64"}, {"n", std::to_string(cols)}});
+        // A malformed head width can use identity rotation so alignment is the only shape error.
+        const size_t rot_in = cols % 64 == 0 ? 64 : 1;
         auto fields = code.empty() ? Fields{} : code_fields(code);
-        fields["rot_in"] = "64";
+        fields["rot_in"] = std::to_string(rot_in);
         fields["rot_out"] = std::to_string(rot_out);
-        fields["sign_in"] = quote(sign);
+        fields["sign_in"] = "null";
+        if (rot_in > 1) {
+            const std::string sign = name + ".in_signs";
+            record(sign, "signs", {cols}, layer, {{"bits", std::string(cols / 8, char(1 + seed))}},
+                   {{"block", "64"}, {"n", std::to_string(cols)}});
+            fields["sign_in"] = quote(sign);
+        }
         std::vector<uint16_t> scales(rows);
         for (size_t r = 0; r < rows; ++r) scales[r] = uint16_t(0x3c00 + r);
         Fields parts{{"s_row", raw(scales)}};
@@ -335,7 +340,7 @@ private:
         stream.resize(rows * cols / 256 * tile_bytes);
         for (size_t i = 0; i < stream.size(); ++i) stream[i] = char((i / tile_bytes + seed) % 251);
         record(name, code.empty() ? "plain8" : "packed", {rows, cols}, layer, parts, std::move(fields));
-        if (hf_dense) affine(name.substr(0, name.size() - 7), {rows, cols});
+        if (hf_dense && cols % 32 == 0) affine(name.substr(0, name.size() - 7), {rows, cols});
     }
 
     void table(const std::string & name, size_t rows, size_t cols, bool packed) {

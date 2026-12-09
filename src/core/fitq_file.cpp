@@ -222,7 +222,7 @@ const CodeType & check_code(Record & record, const Json & node, const std::strin
     return *type;
 }
 
-void check_record(Record & record, const Json & node) {
+void check_record(Record & record, const Json & node, bool is_head) {
     const std::string field = "tensors." + record.name;
     const auto & shape = record.shape;
     const auto & kind = record.kind;
@@ -267,7 +267,11 @@ void check_record(Record & record, const Json & node) {
     if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0) refuse(field + ".shape", "expected a positive 2D shape");
     const size_t rows = shape[0], width = shape[1];
     if (matrix) {
-        if (rows % 16 || width % 16) refuse(field + ".shape", "matrix dimensions must be multiples of 16");
+        if (rows % 16 || width % 16) {
+            if (is_head && width % 16)
+                refuse(field + ".shape", "FITQ: invalid cols (head width " + std::to_string(width) + " must be a multiple of 16)");
+            refuse(field + ".shape", "matrix dimensions must be multiples of 16");
+        }
         record.rot_in = block_size(member(node, "rot_in", field), width, field + ".rot_in");
         record.rot_out = block_size(member(node, "rot_out", field), rows, field + ".rot_out");
         const auto & sign = member(node, "sign_in", field);
@@ -368,13 +372,14 @@ File::File(const fs::path & path, OpenOptions options)
     }
 
     const Bytes payload(reinterpret_cast<const uint8_t *>(mapping_->data()) + payload_start, size() - payload_start);
+    const auto & head = names_.at("head");
     size_t end = 0;
     for (const auto & [name, node] : tensors.members) {
         auto record = common_record(name, node, path_, payload_start, payload);
         // Check the expected parts first so a missing or short part is blamed
         // directly, before it causes a layout error on the next part.
         try {
-            check_record(record, node);
+            check_record(record, node, name == head);
         } catch (const UnknownRecord & e) {
             skipped_.emplace(name, e.reason);
         }
