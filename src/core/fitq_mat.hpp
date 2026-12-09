@@ -17,4 +17,12 @@ struct FitqMat {
 using FitqSlot = FitqMat;
 static_assert(sizeof(FitqMat) == 64);
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr uint64_t fitq_stream_offset(const FitqMat & h, bool aligned) {
+    const uint64_t end = sizeof(h) + uint64_t(h.sign_bytes) + h.row_scale_bytes + h.out_sign_bytes;
+    return aligned ? (end + 15) & ~uint64_t(15) : end;
+}
+
 } // namespace tqllm

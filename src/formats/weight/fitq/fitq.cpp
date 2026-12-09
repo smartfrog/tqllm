@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <span>
 #include <utility>
 
 namespace tqllm::formats {
@@ -18,49 +19,58 @@ size_t input_sign_bytes(int cols, uint32_t layout) {
     return block_in(layout) > 1 ? (size_t(cols) + 31) / 32 * 4 : 0;
 }
 
-Mat load_matrix(const WeightFormat & format, uint32_t type, const std::vector<char> & raw,
-                int rows, int cols, const Upload & up) {
+FitqMat checked_header(std::span<const char> raw, uint32_t type, int rows, int cols) {
     const bool expert = type == GGML_FITQ_EXPS;
-    if (!has_mma_m16n8())
-        throw std::runtime_error(std::string(format.name()) + " requires sm_80 or newer; use the TQ_XS GGUF");
-    const auto invalid = [&] { throw std::runtime_error(std::string(format.name()) + ": invalid payload"); };
+    const auto invalid = [](const char * field) { throw std::runtime_error(std::string("FITQ: invalid ") + field); };
     FitqMat hdr;
-    if (raw.size() < sizeof hdr) invalid();
+    if (raw.size() < sizeof hdr) invalid("header size");
     std::memcpy(&hdr, raw.data(), sizeof hdr);
+    if (hdr.magic != FitqMat{}.magic) invalid("magic");
+    if (hdr.code > GGML_FITQ_PLAIN8 - GGML_FITQ_T2) invalid("code");
+    if (!expert && GGML_FITQ_T2 + hdr.code != type) invalid("type/code");
     const bool plain8 = hdr.code == GGML_FITQ_PLAIN8 - GGML_FITQ_T2;
-    if (hdr.magic != FitqMat{}.magic || hdr.rows != uint32_t(rows) || hdr.cols != uint32_t(cols) ||
-        rows <= 0 || cols <= 0 || cols > 8192 || (!plain8 && rows % 16) || cols % 16 ||
-        hdr.rot_in_log2 > 12 || hdr.rot_out_log2 > (expert ? 7 : 12) ||
-        (expert ? plain8 || !hdr.slot_bytes || hdr.slot_bytes != raw.size() || hdr.slot_bytes % 64 :
-                  hdr.slot_bytes || GGML_FITQ_T2 + hdr.code != type))
-        invalid();
+    if (rows <= 0 || hdr.rows != uint32_t(rows) || ((!plain8 || expert) && rows % 16)) invalid("rows");
+    if (cols <= 0 || hdr.cols != uint32_t(cols) || cols > 8192 || cols % 16) invalid("cols");
+    if (hdr.rot_in_log2 > 12 || cols % (1 << hdr.rot_in_log2)) invalid("rot_in_log2");
+    if (hdr.rot_out_log2 > (expert ? 7 : 12) || rows % (1 << hdr.rot_out_log2)) invalid("rot_out_log2");
+    if (expert ? hdr.slot_bytes != raw.size() || hdr.slot_bytes % 64 : hdr.slot_bytes != 0) invalid("slot_bytes");
     const bool sign_in = hdr.rot_in_log2 != 0, sign_out = hdr.rot_out_log2 != 0;
     const uint32_t layout = hdr.rot_in_log2 | (uint32_t(hdr.rot_out_log2) << 8);
     uint64_t elems = 0, tile_bytes = 0;
-    if (hdr.code > GGML_FITQ_PLAIN8 - GGML_FITQ_T2 ||
-        !gguf_block_layout(GGML_FITQ_T2 + hdr.code, elems, tile_bytes)) invalid();
+    if (!gguf_block_layout(GGML_FITQ_T2 + hdr.code, elems, tile_bytes)) invalid("code layout");
     const uint64_t weights = uint64_t(rows) * cols;
     const uint64_t streams = plain8 ? weights : weights / elems * tile_bytes;
-    if (cols % block_in(layout) || rows % block_out(layout) || hdr.flags != unsigned(2 * sign_in + sign_out) ||
-        hdr.sign_bytes != input_sign_bytes(cols, layout) ||
-        hdr.out_sign_bytes != (sign_out ? (uint64_t(rows) + 31) / 32 * 4 : 0) ||
-        hdr.row_scale_bytes != uint64_t(rows) * 2 || hdr.stream_bytes != streams ||
-        !std::isfinite(hdr.unit) || hdr.unit <= 0 || !std::isfinite(hdr.centre) ||
-        hdr.centre < 0 || hdr.centre > 255 || (plain8 && (hdr.unit != 1 || hdr.centre != 128)))
-        invalid();
+    if (hdr.flags != unsigned(2 * sign_in + sign_out)) invalid("flags");
+    if (hdr.sign_bytes != input_sign_bytes(cols, layout)) invalid("sign_bytes");
+    if (hdr.out_sign_bytes != (sign_out ? (uint64_t(rows) + 31) / 32 * 4 : 0)) invalid("out_sign_bytes");
+    if (hdr.row_scale_bytes != uint64_t(rows) * 2) invalid("row_scale_bytes");
+    if (hdr.stream_bytes != streams) invalid("stream_bytes");
+    if (!std::isfinite(hdr.unit) || hdr.unit <= 0 || (plain8 && hdr.unit != 1)) invalid("unit");
+    if (!std::isfinite(hdr.centre) || hdr.centre < 0 || hdr.centre > 255 || (plain8 && hdr.centre != 128)) invalid("centre");
+    const uint64_t end = fitq_stream_offset(hdr, expert) + hdr.stream_bytes;
+    if (expert ? end > raw.size() : end != raw.size()) invalid("stream offset/length");
+    return hdr;
+}
+
+Mat load_matrix(const WeightFormat & format, uint32_t type, const std::vector<char> & raw,
+                int rows, int cols, const Upload & up) {
+    if (!has_mma_m16n8())
+        throw std::runtime_error(std::string(format.name()) + " requires sm_80 or newer; use the TQ_XS GGUF");
+    const auto hdr = checked_header(raw, type, rows, cols);
+    const bool expert = type == GGML_FITQ_EXPS;
     const size_t scales = sizeof hdr + hdr.sign_bytes;
-    const size_t end = scales + hdr.row_scale_bytes + hdr.out_sign_bytes;
-    const size_t stream = (end + 15) & ~size_t(15);
-    if (expert ? stream + hdr.stream_bytes > raw.size() : end + hdr.stream_bytes != raw.size()) invalid();
+    const size_t end = fitq_stream_offset(hdr, false);
+    const size_t stream = fitq_stream_offset(hdr, true);
     const char * src = raw.data() + end;
     std::vector<char> repacked(expert ? raw.size() : stream + hdr.stream_bytes);
     std::memcpy(repacked.data(), raw.data(), end);
     char * dst = repacked.data() + stream;
-    if (plain8) {
+    if (hdr.code == GGML_FITQ_PLAIN8 - GGML_FITQ_T2) {
         std::memcpy(dst, src, hdr.stream_bytes);
     } else {
         // File [output tile][K tile] -> [K tile][output tile].
         const int nt = rows / 16, kt = cols / 16;
+        const size_t tile_bytes = hdr.stream_bytes / (size_t(nt) * kt);
         for (int k = 0; k < kt; ++k)
             for (int r = 0; r < nt; ++r)
                 std::memcpy(dst + (size_t(k) * nt + r) * tile_bytes, src + (size_t(r) * kt + k) * tile_bytes, tile_bytes);
@@ -68,6 +78,7 @@ Mat load_matrix(const WeightFormat & format, uint32_t type, const std::vector<ch
     const auto * device = static_cast<const char *>(up(repacked.data(), repacked.size()));
     if (!device) throw std::runtime_error(std::string(format.name()) + ": upload returned no device storage");
     if (expert) return {device, type, rows, cols, nullptr, &format, nullptr, hdr.slot_bytes};
+    const uint32_t layout = hdr.rot_in_log2 | (uint32_t(hdr.rot_out_log2) << 8);
     return {device + stream, type, rows, cols, device + scales, &format, device, layout};
 }
 
@@ -227,3 +238,11 @@ void register_fitq() {
 }
 
 } // namespace tqllm::formats
+
+namespace tqllm::fitq {
+
+void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols) {
+    (void) formats::checked_header({slot, bytes}, GGML_FITQ_EXPS, rows, cols);
+}
+
+} // namespace tqllm::fitq

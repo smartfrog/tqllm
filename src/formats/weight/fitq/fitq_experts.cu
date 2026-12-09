@@ -14,7 +14,7 @@ __device__ const FitqSlot & slot_header(const Mat & bank, int slot) {
 
 __device__ Mat slot_matrix(const FitqSlot & h) {
     const auto * scales = in_signs(h) + h.sign_bytes;
-    const size_t stream = (sizeof(h) + h.sign_bytes + h.row_scale_bytes + h.out_sign_bytes + 15) & ~size_t(15);
+    const size_t stream = fitq_stream_offset(h, true);
     Mat m;
     m.p = reinterpret_cast<const char *>(&h) + stream;
     m.rows = h.rows;
@@ -130,6 +130,7 @@ __global__ void fitq_expert_project_k(Mat gate, Mat up, ExpertRoutes routes, A8A
         case 4: expert_dot<4, Columns>(m, act, inputs, count, row0, dots); break;
         case 5: expert_dot<5, Columns>(m, act, inputs, count, row0, dots); break;
         case 6: expert_dot<6, Columns>(m, act, inputs, count, row0, dots); break;
+        case 7: expert_dot<7, Columns>(m, act, inputs, count, row0, dots); break;
         default: asm("trap;"); return;
     }
     __syncthreads();

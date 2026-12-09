@@ -23,6 +23,7 @@
 #include "gsq_q2_host.hpp"
 #include "expert_prediction.hpp"
 #include "expert_block_batch.hpp"
+#include "fitq_packed_experts.hpp"
 
 namespace tqllm::flashnext {
 namespace {
@@ -521,7 +522,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         std::fprintf(stderr, "tqllm: packed experts built from the GGUF in memory: %.1f GB in %.0f s\n", f.packed.bytes / 1e9,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } else {
-    f.packed = open_packed(f.experts);
+    auto external = open_packed(f.experts);
+    const auto unmap = [bytes = external.bytes](const char * p) {
+        ::munmap(const_cast<char *>(p), bytes);
+    };
+    const std::unique_ptr<const char, decltype(unmap)> mapping(external.map, unmap);
     // TQLLM_DEBUG=keep_map:FILE (expert pruning): int32 [layers][experts], each expert's index in a compact pack or -1 (pruned); the router
     // masks pruned experts out (rt.keep_mask) and the pack holds only the kept ones (K per layer)
     if (const char * km = tqllm::debug_cstr("keep_map")) {
@@ -535,12 +540,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         size_t kept = 0; for (int32_t v : keep_map) kept += v >= 0;
         std::fprintf(stderr, "tqllm: expert pruning: %zu of %d experts kept (%d per layer in the pack, %.1f %%)\n", kept, c.layers * c.experts, keep_k, 100.0 * kept / (c.layers * c.experts));
     }
-    require(f.packed.layers == c.layers && f.packed.experts == (keep_map.empty() ? c.experts : keep_k), "packed experts do not match the model");
+    require(external.layers == c.layers && external.experts == (keep_map.empty() ? c.experts : keep_k), "packed experts do not match the model");
     // --split layer: only this rank's layers are copied into pinned memory (map + base[l] stays valid for them)
-    if (run.split) { f.packed.lo = int(run.lr.lo); f.packed.hi = int(run.lr.hi); }
-    const auto span = packed_span(f.packed.base, f.packed.block, f.packed.experts, std::max(0, f.packed.lo), std::min(f.packed.layers, f.packed.hi));
-    const size_t file_bytes = f.packed.bytes, held = size_t(span.second - span.first);
+    if (run.split) { external.lo = int(run.lr.lo); external.hi = int(run.lr.hi); }
+    const auto span = packed_span(external.base, external.block, external.experts, std::max(0, external.lo), std::min(external.layers, external.hi));
+    const size_t held = size_t(span.second - span.first);
     char * host = nullptr; ck(cudaMallocHost(reinterpret_cast<void **>(&host), held));
+    std::unique_ptr<char, decltype(&cudaFreeHost)> pinned(host, cudaFreeHost);
     {
         const auto t_load0 = std::chrono::steady_clock::now();
         constexpr size_t kChunk = size_t(32) << 20;
@@ -607,7 +613,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         std::fprintf(stderr, "tqllm: packed experts loaded into pinned memory: %.1f GB in %.1f s (%zu threads)\n",
                      double(held) / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count(), n_threads);
     }
-    ::munmap(const_cast<char *>(f.packed.map), file_bytes); f.packed.map = host - span.first; f.packed.bytes = held;
+    validate_fitq_pack(external, {host, held}, span.first, c.hidden, c.expert_ff, [&](int l, int e) {
+        for (int p = 0; p < 3; ++p)
+            if (checkpoint.expert_type(l, p) == GGML_FITQ_EXPS) return checkpoint.expert_payload(l, e);
+        return std::array<ExpertPayload, 3>{};
+    });
+    external.map = pinned.release() - span.first; external.bytes = held;
+    f.packed = std::move(external);
     }
     require(!f.packed.tiled || tile_banks, "this expert pack is stored tiled (sm_80+ layout); below sm_80 use the GGUF, not the pack");
     if (!f.packed.tiled && tile_banks) {

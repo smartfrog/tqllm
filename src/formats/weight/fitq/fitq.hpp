@@ -52,6 +52,9 @@ void dequantize(const Mat &, __half *, cudaStream_t);
 void matmul_original(const Mat &, const void * input, void * output, bool half_input, bool bf16_output,
                      int tokens, cudaStream_t);
 
+// Validates one already repacked slot, with the checkpoint's projection shape.
+void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols);
+
 // Decode and verify supply slot[a] (-1 skips an assignment). Prefill supplies
 // a list of assignment indices per slot; a tile handles up to 32 entries.
 struct ExpertRoutes {

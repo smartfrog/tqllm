@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -38,8 +39,14 @@ struct PackedExperts {
 // Maps the whole file read-only; the caller unmaps `map` (as the engines do: they may replace it with a pinned copy).
 inline PackedExperts open_packed(const std::string & path) {
     PackedExperts pe;
-    FILE * f = std::fopen(path.c_str(), "rb");
+    const auto close_file = [](FILE * f) { std::fclose(f); };
+    const std::unique_ptr<FILE, decltype(close_file)> file(std::fopen(path.c_str(), "rb"), close_file);
+    FILE * f = file.get();
     packed_detail::need(f != nullptr, "cannot open " + path);
+    packed_detail::need(std::fseek(f, 0, SEEK_END) == 0, "cannot seek " + path);
+    const auto size = std::ftell(f);
+    packed_detail::need(size >= 16 && std::fseek(f, 0, SEEK_SET) == 0, "invalid packed file size");
+    pe.bytes = size_t(size);
     char magic[8];
     int32_t dims[2];
     packed_detail::need(std::fread(magic, 1, 8, f) == 8 &&
@@ -48,19 +55,21 @@ inline PackedExperts open_packed(const std::string & path) {
     pe.tiled = std::memcmp(magic, "TQFNEXPT", 8) == 0;
     pe.layers = dims[0];
     pe.experts = dims[1];
+    packed_detail::need(pe.layers > 0 && pe.experts > 0 && size_t(pe.layers) <= (pe.bytes - 16) / 48, "invalid packed dimensions");
     pe.sizes.resize(size_t(pe.layers));
     for (auto & z : pe.sizes) packed_detail::need(std::fread(z.data(), 8, 6, f) == 6, "packed header truncated");
     uint64_t off = 16 + uint64_t(pe.layers) * 48;
     for (int l = 0; l < pe.layers; ++l) {
         uint64_t b = 0;
-        for (auto v : pe.sizes[size_t(l)]) b += v;
+        for (auto v : pe.sizes[size_t(l)]) {
+            packed_detail::need(v <= pe.bytes - off - b, "piece stride outside packed file");
+            b += v;
+        }
+        packed_detail::need(b <= (pe.bytes - off) / uint64_t(pe.experts), "layer stride outside packed file");
         pe.base.push_back(off);
         pe.block.push_back(b);
         off += b * uint64_t(pe.experts);
     }
-    std::fseek(f, 0, SEEK_END);
-    pe.bytes = size_t(std::ftell(f));
-    std::fclose(f);
     packed_detail::need(pe.bytes == off, "packed file size differs from its header");
     const int fd = ::open(path.c_str(), O_RDONLY);
     packed_detail::need(fd >= 0, "cannot open " + path);
