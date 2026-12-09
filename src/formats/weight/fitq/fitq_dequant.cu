@@ -1,6 +1,8 @@
 #include "fitq_kernels.cuh"
 #include "gguf.hpp"
 
+#include <algorithm>
+
 namespace tqllm::fitq {
 namespace {
 
@@ -17,13 +19,12 @@ __device__ uint32_t decoded(const Mat & m, int row, int col) {
     }
 }
 
-__global__ void fitq_dequant_input_k(Mat m, int block, int chunks, float gain, float * fp32, __half * half) {
+__global__ void fitq_dequant_input_k(Mat m, int block, int tile, int chunks, float gain, float * fp32, __half * half) {
     extern __shared__ float x[];
-    const int row = blockIdx.x / chunks, col0 = (blockIdx.x % chunks) * max(16, block);
-    const int count = min(max(16, block), m.cols - col0);
+    const int row = blockIdx.x / chunks, col0 = (blockIdx.x % chunks) * tile;
     const auto & h = *static_cast<const FitqSlot *>(m.meta);
     const float scale = __half2float(static_cast<const __half *>(m.aux)[row]);
-    for (int i = 4 * threadIdx.x; i < count; i += 4 * blockDim.x) {
+    for (int i = 4 * threadIdx.x; i < tile; i += 4 * blockDim.x) {
         const uint32_t q = decoded(m, row, col0 + i);
         for (int j = 0; j < 4; ++j) {
             const float norm = __fmul_rn(__fsub_rn(float((q >> (8 * j)) & 255), h.centre), h.unit);
@@ -31,8 +32,8 @@ __global__ void fitq_dequant_input_k(Mat m, int block, int chunks, float gain, f
         }
     }
     __syncthreads();
-    fwht(x, count, block);
-    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+    fwht(x, tile, block);
+    for (int i = threadIdx.x; i < tile; i += blockDim.x) {
         const size_t addr = size_t(row) * m.cols + col0 + i;
         const float value = block == 1 ? x[i] : signed_value(x[i], in_signs(h), col0 + i);
         if (half) half[addr] = __float2half_rn(value);
@@ -58,9 +59,9 @@ __global__ void fitq_dequant_output_k(Mat m, int block, float gain, float * fp32
 
 void original(const Mat & m, float * scratch, __half * fp16, cudaStream_t s) {
     const int in = block_in(m.layout), out = block_out(m.layout);
-    const int tile = in > 1 ? in : 16, chunks = m.cols / tile;
+    const int tile = std::max(16, in), chunks = m.cols / tile;
     fitq_dequant_input_k<<<m.rows * chunks, 128, size_t(tile) * sizeof(float), s>>>(
-        m, in, chunks, hadamard_scale(in), scratch, out == 1 ? fp16 : nullptr);
+        m, in, tile, chunks, hadamard_scale(in), scratch, out == 1 ? fp16 : nullptr);
     check_cuda(cudaGetLastError());
     if (out > 1) {
         fitq_dequant_output_k<<<(m.rows / out) * m.cols, 128, size_t(out) * sizeof(float), s>>>(

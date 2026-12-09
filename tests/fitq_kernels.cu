@@ -228,6 +228,42 @@ std::vector<char> synthetic(uint8_t code, int rows, int cols, int rot_in, int ro
     return raw;
 }
 
+void check_small_input_rotations() {
+    constexpr int rows = 32, cols = 64;
+    for (int block : {2, 4, 8}) {
+        const auto raw = synthetic(7, rows, cols, block, 1);
+        const Payload p({raw.data(), raw.size()});
+        const Dense d(GGML_FITQ_PLAIN8, raw, rows, cols);
+        std::vector<uint8_t> signs(cols);
+        unpack_signs(p.signs, signs);
+        std::vector<float> original(rows * cols);
+        for (int r = 0; r < rows; ++r) {
+            std::vector<double> row(cols);
+            for (int c = 0; c < cols; ++c) row[c] = (p.streams[r * cols + c] - 128) * f16(p.scales, r);
+            rotate(row, block, signs, Rotation::inverse);
+            std::copy(row.begin(), row.end(), original.begin() + r * cols);
+        }
+        check_dequant(d.mat, original, "plain8 rot_in=" + std::to_string(block));
+
+        // A small launch can return correct values despite undersizing its
+        // dynamic shared memory. Inspect the requested size as well.
+        Device<__half> out(rows * cols);
+        cudaGraph_t graph;
+        check_cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        d.format.dequant_h(d.mat, out.get(), cudaStreamPerThread);
+        check_cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        size_t count = 0;
+        check_cuda(cudaGraphGetNodes(graph, nullptr, &count));
+        check(count == 1, "expected one input dequant kernel when rot_out=1");
+        cudaGraphNode_t node;
+        check_cuda(cudaGraphGetNodes(graph, &node, &count));
+        cudaKernelNodeParams params{};
+        check_cuda(cudaGraphKernelNodeGetParams(node, &params));
+        check_cuda(cudaGraphDestroy(graph));
+        check(params.sharedMemBytes >= 16 * sizeof(float), "input dequant launch must reserve at least 16 floats");
+    }
+}
+
 void synthetic_check() {
     for (uint8_t code = 0; code < 8; ++code) {
         constexpr int rows = 128, cols = 1024;
@@ -360,6 +396,7 @@ void check_fitq_layer(const char *);
 int main(int argc, char ** argv) try {
     tqllm::skip_test_without_mma("FITQ dense kernels");
     check(argc <= 2, "usage: test-fitq-kernels [oracle-directory]");
+    check_small_input_rotations();
     check_rings();
     synthetic_check();
     if (const char * model = std::getenv("FITQ_MODEL_DIR"); model && *model) {
