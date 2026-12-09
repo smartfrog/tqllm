@@ -548,20 +548,28 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             for(int p=0;p<3;++p)s.validate(payloads[i][p],layer,p,bank);
             incoming.emplace_back(missing[i],std::move(payloads[i]));
         }
-    } else for(int id:missing) {
+    } else for(size_t i=0;i<missing.size();++i) {
+        const int id=missing[i];
+        if ((bank || i > 0) && s.prepacked && !s.staged_misses && s.prepacked(layer, id) != nullptr) {
+            incoming.emplace_back(id, std::array<ExpertPayload, 3>{});
+            continue;
+        }
         auto payload=s.source(layer,id);
         for(int p=0;p<3;++p)s.validate(payload[p],layer,p,bank);
         incoming.emplace_back(id,std::move(payload));
     }
     if (!bank) {
         const auto & first = incoming.front().second;
-        for (const auto & [id, payload] : incoming) for (int p = 0; p < 3; ++p) {
-            if (payload[p].type != first[p].type) throw std::invalid_argument("mixed cache: types vary within a layer projection");
-            size_t slot = 0;
-            if (first[p].bytes.size != payload[p].bytes.size &&
-                expert_weight_format(first[p].type)->expert_slot_layout(first[p].type, p == 2 ? s.hidden : s.ff,
-                    p == 2 ? s.ff : s.hidden, first[p].bytes.size, slot))
-                throw std::invalid_argument("mixed cache: slot size varies within a layer projection");
+        for (const auto & [id, payload] : incoming) {
+            if (!payload[0].bytes.data) continue;
+            for (int p = 0; p < 3; ++p) {
+                if (payload[p].type != first[p].type) throw std::invalid_argument("mixed cache: types vary within a layer projection");
+                size_t slot = 0;
+                if (first[p].bytes.size != payload[p].bytes.size &&
+                    expert_weight_format(first[p].type)->expert_slot_layout(first[p].type, p == 2 ? s.hidden : s.ff,
+                        p == 2 ? s.ff : s.hidden, first[p].bytes.size, slot))
+                    throw std::invalid_argument("mixed cache: slot size varies within a layer projection");
+            }
         }
         s.active = -1;
         auto created = s.create(layer, first, capacity); bank = created.get(); s.banks.emplace(layer, std::move(created)); ++s.counters.bank_builds;
