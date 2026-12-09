@@ -68,19 +68,29 @@ std::vector<float> layer0_residual(const Checkpoint & cp, std::span<const float>
     const std::string prefix = "blk.0.";
     const auto gamma = dense_vector(cp, prefix + "hc_attn_norm.weight", width);
     std::vector<float> norm(width), mixed(h), gated(vh * d);
+    // Keep the HC mixer's FP32 rounding points before BF16 and A8 conversion.
+    // A single FP64 expression can put the corrected gamma on the other side
+    // of a rounding boundary even when the projections themselves agree.
     for (int s = 0; s < streams; ++s) {
         const auto x = residual.subspan(s * h, h);
-        const double inv = 1.0 / std::sqrt(dot(x, x) / h + cp.epsilon);
-        for (int j = 0; j < h; ++j) norm[s * h + j] = float(x[j] * inv * gamma[s * h + j]);
+        const float inv = 1.f / std::sqrt(float(dot(x, x) / h) + float(cp.epsilon));
+        for (int j = 0; j < h; ++j) norm[s * h + j] = (x[j] * inv) * gamma[s * h + j];
     }
     auto low = dense_cpu(cp, prefix + "hc_attn_down.weight", norm);
-    for (auto & x : low) x = float(x / streams * sigmoid(x / streams));
+    for (auto & x : low) {
+        const float v = x / streams;
+        x = v / (1.f + std::exp(-v));
+    }
     const auto read_gate = dense_cpu(cp, prefix + "hc_attn_up.weight", low);
     const auto inject = dense_cpu(cp, prefix + "hc_attn_inject.weight", norm);
     for (int j = 0; j < h; ++j) {
-        double sum = 0;
-        for (int s = 0; s < streams; ++s) sum += norm[s * h + j] * sigmoid(read_gate[s * h + j]);
-        mixed[j] = float(sum / streams);
+        float sum = 0;
+        for (int s = 0; s < streams; ++s) {
+            const int i = s * h + j;
+            const float gate = 1.f / (1.f + std::exp(-read_gate[i]));
+            sum += norm[i] * gate;
+        }
+        mixed[j] = sum / streams;
     }
     auto qkv = dense_cpu(cp, prefix + "attn_qkv.weight", mixed);
     const auto z = dense_cpu(cp, prefix + "attn_gate.weight", mixed);
