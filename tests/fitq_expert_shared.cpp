@@ -5,6 +5,8 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 
 void check_fitq_load_guard() {
     const fitq_test::TempFolder root;
@@ -45,6 +47,62 @@ void check_fitq_head_width() {
             std::printf("Head width %zu: %s\n", width, error.c_str());
         }
     }
+
+    // Verify load_folder_mtp, MTP gate-input preload, FITQ draft_head slicing/argmax, and park/unpark Meta repointing.
+    const auto mtp_model = root.path / ("fitq-" + std::to_string(hidden));
+    const auto vocab_path = root.path / "draft_vocab.txt";
+    const std::vector<int> draft_ids{511, 0, 17, 5, 255, 3, 128, 42, 9};
+    {
+        std::ofstream out(vocab_path);
+        out << "llama-mtp-vocab-v1 512 " << draft_ids.size() << "\n";
+        for (int id : draft_ids) out << id << "\n";
+    }
+    setenv("TQFN_DRAFT_VOCAB", vocab_path.c_str(), 1);
+    auto path = mtp_model.string();
+    char * argv[] = {nullptr, nullptr, path.data()};
+    Checkpoint cp(3, argv, /*load_folder_mtp=*/true);
+    cp.resident = true;
+    fitq_test::check(cp.has_mtp, "FITQ load_folder_mtp did not expose MTP block");
+    cp.preload_fitq_mats();
+    cp.preload_fitq_gate_inputs();
+    fitq_test::check(!cp.fitq_gate_input(cp.config.layers).meta, "synthetic fixture experts use distinct signs");
+
+    std::vector<float> h_in(hidden);
+    for (int i = 0; i < hidden; ++i) h_in[i] = float((i % 19) - 9) * 0.125f;
+    ::Device<float> d_in(hidden);
+    d_in.put(h_in);
+    const auto full_logits = cp.head_logits_device(d_in.p, 1);
+    fitq_test::check(full_logits.size() == 512, "FITQ head_logits_device row count");
+    int expected_draft = draft_ids[0];
+    float best_logit = full_logits[draft_ids[0]];
+    for (int id : draft_ids) {
+        if (full_logits[id] > best_logit) {
+            best_logit = full_logits[id];
+            expected_draft = id;
+        }
+    }
+    float conf_before = 0.f;
+    const int got_draft = cp.draft_head_argmax_device(d_in.p, 1, &conf_before);
+    fitq_test::check(got_draft == expected_draft && conf_before > 0.f && conf_before <= 1.f,
+                     "FITQ draft_head_argmax_device disagrees with full head");
+    ::Device<__half> d_hin(hidden);
+    ::Device<float> d_logits(draft_ids.size());
+    ::Device<uint32_t> d_pack(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
+    cp.draft_head_argmax_into(d_in.p, 1, d_hin.p, d_logits.p, d_pack.p);
+    const auto pack_host = d_pack.get();
+    fitq_test::check(int(pack_host[0]) == expected_draft, "FITQ draft_head_argmax_into dmap mismatch");
+
+    // Parking and unparking FITQ heads must repoint Mat::meta alongside p and aux.
+    const size_t parked = cp.park_heads();
+    fitq_test::check(parked > 0, "FITQ park_heads freed zero bytes");
+    cp.unpark_heads();
+    const auto logits_after = cp.head_logits_device(d_in.p, 1);
+    fitq_test::check(logits_after == full_logits, "FITQ head_logits_device changed after park/unpark");
+    float conf_after = 0.f;
+    const int draft_after = cp.draft_head_argmax_device(d_in.p, 1, &conf_after);
+    fitq_test::check(draft_after == expected_draft && conf_after == conf_before,
+                     "FITQ draft_head_argmax_device changed after park/unpark");
+    std::puts("FITQ MTP preload, draft_head argmax and park/unpark meta repoint passed");
 }
 
 void check_fitq_shared_gate(const char * dir, tqllm::MixedExpertCache & cache,
@@ -52,10 +110,12 @@ void check_fitq_shared_gate(const char * dir, tqllm::MixedExpertCache & cache,
     using namespace fitq_reference;
     std::string source(dir);
     char * argv[] = {nullptr, nullptr, source.data()};
-    Checkpoint cp(3, argv);
+    Checkpoint cp(3, argv, /*load_folder_mtp=*/true);
     cp.preload_fitq_gate_inputs();
     const Mat signs = cp.fitq_gate_input(0);
     check(signs.meta && signs.cols == h, "L0 shared gate signs were not preloaded");
+    const Mat mtp_signs = cp.fitq_gate_input(cp.config.layers);
+    check(cp.has_mtp && mtp_signs.meta && mtp_signs.cols == h, "MTP layer shared gate signs were not preloaded");
     const std::string a8 = "a8__moe_l0_experts_0_160__";
     const auto bits = read<uint16_t>(golden / (a8 + "shared.x.bf16.bin"));
     std::vector<float> input(bits.size());

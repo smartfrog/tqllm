@@ -4,7 +4,7 @@
 #include "decode_rules.hpp"
 #include "device_caps.hpp"
 #include "fitq.hpp"
-#include "fitq_file.hpp"
+#include "fitq_codec.hpp"
 #include "fn_runtime.hpp"
 #include "fp8_gemm.cuh"
 #include "volta_gemv.hpp"
@@ -152,12 +152,13 @@ public:
               fresh.push_back(buf->p); r.mem.push_back(std::move(buf));
           } }
         auto repoint = [&](const void * q) -> const void * {
-            const char * c = static_cast<const char *>(q);
-            for (size_t i = 0; i < pk.old.size(); ++i) if (c >= pk.old[i] && c < pk.old[i] + pk.bytes[i]) return fresh[i] + (c - pk.old[i]);
+            const auto addr = reinterpret_cast<uintptr_t>(q);
+            for (size_t i = 0; q && i < pk.old.size(); ++i)
+                if (const auto b = reinterpret_cast<uintptr_t>(pk.old[i]); addr >= b && addr - b < pk.bytes[i]) return fresh[i] + (addr - b);
             return q;
         };
         require(!r.m.fmt->parts(), "park: composite heads are not supported");
-        r.m.p = repoint(r.m.p); r.m.aux = repoint(r.m.aux);
+        r.m.p = repoint(r.m.p); r.m.aux = repoint(r.m.aux); r.m.meta = repoint(r.m.meta);
         for (char * h : pk.host) ck(cudaFreeHost(h));
         parked_.erase(it);
     }
@@ -297,7 +298,7 @@ public:
         }
         ple_dev_iq4nl_ = nullptr;
     }
-    Checkpoint(int argc, char ** argv) {
+    Checkpoint(int argc, char ** argv, bool load_folder_mtp = false) {
         std::set<int> parts; int expected = 0;
         std::vector<Bf16ViewGroup> bf16_groups;
         GgufDialect dialect = GgufDialect::Native;
@@ -352,7 +353,7 @@ public:
             // a Hugging Face folder holds the MTP block too: as the trunk it leaves blk.<layers>.* to --mtp
             const std::string mtp_prefix = "blk." + std::to_string(config.layers) + ".";
             for (const auto & [name, tensor] : metadata.tensors) {
-                if (file->folder() && name.rfind(mtp_prefix, 0) == 0) continue;
+                if (file->folder() && !load_folder_mtp && name.rfind(mtp_prefix, 0) == 0) continue;
                 require(owners_.emplace(name, files_.size()).second, "duplicate tensor " + name);
             }
             files_.push_back(std::move(file));
@@ -1383,31 +1384,29 @@ public:
         if (!r->m.fmt) {
             PersistentAlloc keep;
             const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
-            const auto * format = weight_format(t.type);
-            require(!format || !format->has_a8(), "FITQ draft vocabulary sub-head is not supported");
-            const auto raw = f.tensor("output.weight"); const size_t row_bytes = raw.size / size_t(t.ne[1]);
-            std::vector<char> sub(ids->size() * row_bytes);
+            const auto * format = weight_format(t.type); const auto raw = f.tensor("output.weight");
             std::vector<uint32_t> uids(ids->size());
             for (size_t i = 0; i < ids->size(); ++i) {
                 require((*ids)[i] >= 0 && uint64_t((*ids)[i]) < t.ne[1], "draft vocabulary id out of range");
-                std::memcpy(sub.data() + i * row_bytes, raw.data + size_t((*ids)[i]) * row_bytes, row_bytes);
                 uids[i] = uint32_t((*ids)[i]);
             }
+            uint32_t type = t.type;
+            std::vector<char> sub;
+            if (format && format->has_a8()) {
+                sub = tqllm::fitq::slice_plain8_rows({raw.data, raw.size}, uids);
+            } else {
+                const size_t row_bytes = raw.size / size_t(t.ne[1]); sub.resize(ids->size() * row_bytes);
+                for (size_t i = 0; i < ids->size(); ++i) std::memcpy(sub.data() + i * row_bytes, raw.data + size_t((*ids)[i]) * row_bytes, row_bytes);
+                if (tqllm::flashnext::draft_head_as_q4_0(t.type) && config.hidden % 32 == 0) {
+                    const size_t H = size_t(config.hidden), q_row = H / 32 * 18; std::vector<char> q4(ids->size() * q_row); std::vector<float> row(H);
+                    for (size_t i = 0; i < ids->size(); ++i) { tqllm::dequantize_host(t.type, sub.data() + i * row_bytes, row.data(), int64_t(H)); tqllm::quantize_q4_0_host(row.data(), q4.data() + i * q_row, int64_t(H)); }
+                    sub = std::move(q4); type = 2;
+                }
+            }
             Upload upload = [&](const void * data, size_t bytes) {
-                auto buffer = std::make_unique<Device<char>>(bytes);
-                ck(cudaMemcpy(buffer->p, data, bytes, cudaMemcpyHostToDevice));
+                auto buffer = std::make_unique<Device<char>>(bytes); ck(cudaMemcpy(buffer->p, data, bytes, cudaMemcpyHostToDevice));
                 const void * ptr = buffer->p; r->mem.push_back(std::move(buffer)); return ptr;
             };
-            uint32_t type = t.type;
-            if (tqllm::flashnext::draft_head_as_q4_0(t.type) && config.hidden % 32 == 0) {
-                const size_t H = size_t(config.hidden), q_row = H / 32 * 18;
-                std::vector<char> q4(ids->size() * q_row); std::vector<float> row(H);
-                for (size_t i = 0; i < ids->size(); ++i) {
-                    tqllm::dequantize_host(t.type, sub.data() + i * row_bytes, row.data(), int64_t(H));
-                    tqllm::quantize_q4_0_host(row.data(), q4.data() + i * q_row, int64_t(H));
-                }
-                sub = std::move(q4); type = 2;
-            }
             r->m = weight_format(type)->load(sub, int(ids->size()), config.hidden, upload, nullptr);
             tqllm::tile_dense(r->m);
             if (!draft_vocab_dev_) {
@@ -1756,9 +1755,10 @@ public:
             const fitq::OutMode mode = output_h ? fitq::OutMode::F16FromBf16 : fitq::OutMode::BF16AsF32;
             const A8Act * sa = (a8_src_ == input && a8_tokens_ == tokens && a8_cols_ == cols && a8_in_signs_ &&
                                 slot->a8_rot_in == a8_rot_in_ && slot->a8_in_signs == *a8_in_signs_) ? &a8_act_ : nullptr;
-            const size_t wsb = fitq::dense_workspace_bytes(m, tokens, sa != nullptr); Device<char> ws(wsb ? wsb : 1);
-            fitq::project_a8_dense(m, input, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output),
-                                   mode, tokens, s, wsb ? ws.p : nullptr, sa);
+            const size_t wsb = fitq::dense_workspace_bytes(m, tokens, sa != nullptr);
+            const bool arena_ws = wsb && (!s || (g_arena && !g_persistent && g_arena->used + ((wsb + 255) & ~size_t(255)) <= g_arena->size));
+            std::unique_ptr<Device<char>> ws = arena_ws ? std::make_unique<Device<char>>(wsb) : nullptr;
+            fitq::project_a8_dense(m, input, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output), mode, tokens, s, ws ? ws->p : nullptr, sa);
             if (!resident) ck(cudaStreamSynchronize(s));
             return;
         }

@@ -118,8 +118,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             checkpoint.project(prefix + "attn_qkv_gate.weight", input.p, qkvg_buf->p, c.hidden, channels + vh * dim, 1);
             if (!branch) checkpoint.project(prefix + "ssm_beta_alpha.weight", input.p, ba_buf->p, c.hidden, 2 * vh, 1);
         } else {
-            const FnSharedA8 shared_a8(checkpoint, prefix + "attn_qkv.weight", prefix + "attn_gate.weight",
-                                       input.p, c.hidden, channels, vh * dim, n);
+            const FnSharedA8 shared_a8(checkpoint, prefix, "attn_qkv.weight", "attn_gate.weight", input.p, n, branch != nullptr);
             if (branch) {
                 const Checkpoint::OnStream on(checkpoint, branch->fork());
                 checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
@@ -356,6 +355,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     // a one-sequence decode step on device maps (tl_side): the k and v projections on the side branch beside the q projection
     // and its norm / rope, joined before the k norm (same projections of the same input)
     SideBranch * const branch = tl_side && carry && !pre && !fixtures ? &SideBranch::get() : nullptr;
+    // Share A8 activation across q/k/v and QSA indexer q/k when they use the same input signs (FITQ MTP layer).
+    const FnSharedA8 shared_a8_attn(checkpoint, prefix, "attn_q.weight", "attn_k.weight", !pre ? input.p : nullptr, n);
     if (!pre) {
         const Checkpoint::SharedInput shared_in(checkpoint, input.p, size_t(n) * c.hidden, const_cast<__half *>(input_h));
         // BF16 q / k / v weights read the caller's BF16 image: a layer-major mixer may leave the F32 rows unwritten

@@ -1,6 +1,8 @@
 #include "fitq.hpp"
+#include "fitq_codec.hpp"
 #include "fitq_codes.cuh"
 #include "fitq_reference.hpp"
+#include "qwen4exp_kernels.cuh"
 
 #include <array>
 #include <cstdio>
@@ -291,6 +293,60 @@ void synthetic_check() {
         const Dense d(GGML_FITQ_T2 + code, raw, rows, cols);
         auto q = stored_rows(r, p.streams, 0, rows);
         check_dense(d, p, q, names[code], fixed_inputs(cols, 32), 32);
+    }
+    for (int rot : {2048, 4096}) {
+        constexpr int rows = 128;
+        constexpr uint8_t code = 4;  // t4 with MTP-width input rotation
+        const auto raw = synthetic(code, rows, rot, rot, 128);
+        const Payload p({raw.data(), raw.size()});
+        Record r;
+        r.kind = "packed";
+        r.code = names[code];
+        r.shape = {rows, size_t(rot)};
+        const Dense d(GGML_FITQ_T4, raw, rows, rot);
+        auto q = stored_rows(r, p.streams, 0, rows);
+        check_dense(d, p, q, "t4 rot_in=" + std::to_string(rot), fixed_inputs(rot, 5), 5);
+    }
+    {
+        // Plain8 draft-vocab sub-head (rot_in=2048, rot_out=1): sliced permuted rows must match full head bit-for-bit.
+        constexpr int rows = 64, cols = 2048;
+        const auto full_raw = synthetic(7, rows, cols, cols, 1);
+        const std::vector<uint32_t> ids{63, 0, 17, 5, 42, 31, 1, 58, 9, 24, 13, 39, 62};
+        const auto sub_raw = slice_plain8_rows(full_raw, ids);
+        const Dense full_d(GGML_FITQ_PLAIN8, full_raw, rows, cols);
+        const Dense sub_d(GGML_FITQ_PLAIN8, sub_raw, int(ids.size()), cols);
+        const auto x = fixed_inputs(cols, 1);
+        Device<float> in(x.size()), y_full(rows), y_sub(ids.size());
+        in.put(x);
+        full_d.format.matvec_a8_f32(full_d.mat, in.get(), y_full.get(), 1, nullptr);
+        sub_d.format.matvec_a8_f32(sub_d.mat, in.get(), y_sub.get(), 1, nullptr);
+        const auto got_full = y_full.read(rows), got_sub = y_sub.read(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            check(got_sub[i] == got_full[ids[i]], "sliced plain8 draft head logit differs from full head");
+        }
+    }
+    for (int h_dim : {256, 259}) {
+        constexpr int hc = 4, n = 3;
+        const auto src_h = fixed_inputs(h_dim, n);
+        std::vector<float> dst_h(size_t(n) * hc * h_dim);
+        for (size_t i = 0; i < dst_h.size(); ++i) dst_h[i] = float((int(i % 29) - 14)) * 0.25f;
+        std::vector<float> expected = dst_h;
+        for (int tok = 0; tok < n; ++tok)
+            for (int s = 0; s < hc; ++s)
+                for (int c = 0; c < h_dim; ++c)
+                    expected[(size_t(tok) * hc + s) * h_dim + c] += src_h[size_t(tok) * h_dim + c];
+        Device<float> d_src(src_h.size()), d_dst(dst_h.size());
+        d_src.put(src_h);
+        d_dst.put(dst_h);
+        tqllm_cuda::fn_add_broadcast_f32(d_src.get(), d_dst.get(), h_dim, hc, n, nullptr);
+        const auto got = d_dst.read(dst_h.size());
+        for (size_t i = 0; i < got.size(); ++i) {
+            check(got[i] == expected[i], "fn_add_broadcast_f32 mismatch at h=" + std::to_string(h_dim));
+        }
+        bool threw = false;
+        try { tqllm_cuda::fn_add_broadcast_f32(nullptr, d_dst.get(), h_dim, hc, n, nullptr); }
+        catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "fn_add_broadcast_f32 must reject null pointer");
     }
     const auto raw = synthetic(7, 16, 16, 1, 1);
     const Dense d(GGML_FITQ_PLAIN8, raw, 16, 16);

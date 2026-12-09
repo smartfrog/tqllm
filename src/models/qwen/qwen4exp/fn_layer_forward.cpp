@@ -373,8 +373,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             Device<float> qkvB(size_t(n) * channels), zB(size_t(n) * vh * sd), aB(size_t(n) * vh), bB(aB.count), roB(zB.count), gB(zB.count);
             {
                 const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, const_cast<__half *>(attn_h));
-                const FnSharedA8 shared_a8(cp, pf + "attn_qkv.weight", pf + "attn_gate.weight",
-                                           mixed.p, h, channels, vh * sd, n);
+                const FnSharedA8 shared_a8(cp, pf, "attn_qkv.weight", "attn_gate.weight", mixed.p, n);
                 if (!cp.project_k6h_pair(pf + "attn_qkv.weight", pf + "attn_gate.weight", mixed.p, qkvB.p, zB.p, h, channels, vh * sd, n) &&
                     !cp.project_u4h_pair(pf + "attn_qkv.weight", pf + "attn_gate.weight", mixed.p, qkvB.p, zB.p, h, channels, vh * sd, n)) {
                     cp.project(pf + "attn_qkv.weight", mixed.p, qkvB.p, h, channels, n);
@@ -477,6 +476,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     auto shared_expert = [&](__half * have = nullptr, float * out = nullptr, cudaStream_t st = nullptr) {
         const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, have);
         const Checkpoint::OnStream on(cp, st);
+        const FnSharedA8 shared_a8_sh(cp, prefix, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", mixed.p, n);
         const bool sh = decode_half_input(cp, prefix + "ffn_down_shexp.weight", n, nullptr);
         Device<__half> saH(sh ? sa.count : 1);
         if (!cp.project_i8h_swiglu(prefix + "ffn_gate_shexp.weight", prefix + "ffn_up_shexp.weight",

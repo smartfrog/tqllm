@@ -22,8 +22,9 @@ inline void Checkpoint::preload_fitq_mats() const {
 inline void Checkpoint::preload_fitq_gate_inputs() const {
     if (!gdn_grouped_heads || !fitq_gate_inputs_.empty()) return;
     PersistentAlloc keep;
-    std::vector<FitqGateInput> inputs(config.layers);
-    for (int l = 0; l < config.layers; ++l) {
+    const size_t nlayers = static_cast<size_t>(config.layers + (has_mtp ? 1 : 0));
+    std::vector<FitqGateInput> inputs(nlayers);
+    for (size_t l = 0; l < nlayers; ++l) {
         const auto prefix = "blk." + std::to_string(l) + ".";
         const auto & kv = file(prefix + expert_suffixes[0]).file().kv;
         const auto found = kv.find("tqllm.fitq." + prefix + "gate_input");
@@ -49,18 +50,27 @@ struct FnSharedA8 {
     const Checkpoint & cp;
     std::unique_ptr<Device<char>> buf;
     bool set = false;
-    FnSharedA8(const Checkpoint & c, const std::string & na, const std::string & nb,
-               const float * x, int cols, int rows_a, int rows_b, int tokens) : cp(c) {
-        if (!c.resident || !x || tokens <= 0 || !c.has_tensor(na) || !c.has_tensor(nb)) return;
-        const auto * fa = tqllm::weight_format(c.file(na).file().tensors.at(na).type);
-        const auto * fb = tqllm::weight_format(c.file(nb).file().tensors.at(nb).type);
+    FnSharedA8(const Checkpoint & c, const std::string & prefix, const char * sa, const char * sb,
+               const float * x, int tokens, bool side = false) : cp(c) {
+        if (!c.resident || !c.gdn_grouped_heads || !x || tokens <= 0) return;
+        const std::string na = prefix + sa, nb = prefix + sb;
+        if (!c.has_tensor(na) || !c.has_tensor(nb)) return;
+        const auto & ta = c.file(na).file().tensors.at(na);
+        const auto & tb = c.file(nb).file().tensors.at(nb);
+        if (ta.ne.size() != 2 || tb.ne.size() != 2 || ta.ne[0] != tb.ne[0]) return;
+        const auto * fa = tqllm::weight_format(ta.type);
+        const auto * fb = tqllm::weight_format(tb.type);
         if (!fa || !fb || !fa->has_a8() || !fb->has_a8()) return;
+        const int cols = int(ta.ne[0]), rows_a = int(ta.ne[1]), rows_b = int(tb.ne[1]);
+        const size_t bytes = tqllm::fitq::expert_a8_bytes(cols, tokens, false);
+        const size_t aligned = (std::max<size_t>(bytes, 1) + 255) & ~size_t(255);
+        if ((c.stream_ || side) && (!g_arena || g_persistent || g_arena->used + aligned > g_arena->size)) return;
         auto & ra = c.resident_[na]; if (!ra) ra = std::make_unique<Checkpoint::Resident>();
         auto & rb = c.resident_[nb]; if (!rb) rb = std::make_unique<Checkpoint::Resident>();
         c.load_native(*ra, na, rows_a, cols);
         c.load_native(*rb, nb, rows_b, cols);
         if (ra->a8_rot_in == 0 || ra->a8_rot_in != rb->a8_rot_in || ra->a8_in_signs != rb->a8_in_signs) return;
-        buf = std::make_unique<Device<char>>(tqllm::fitq::expert_a8_bytes(cols, tokens, false));
+        buf = std::make_unique<Device<char>>(bytes);
         const tqllm::A8Act act = tqllm::fitq::expert_a8_view(buf->p, cols, tokens);
         ra->m.fmt->act_a8(ra->m, x, tokens, cols, act, c.stream_);
         c.a8_src_ = x; c.a8_tokens_ = tokens; c.a8_cols_ = cols;
