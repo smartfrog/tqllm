@@ -176,4 +176,35 @@ void check_fitq_shared_gate(const char * dir, tqllm::MixedExpertCache & cache,
     check(changed_integer > 0 && changed_output > 0, "zeroed L0 shared signs must fail the golden comparison");
     std::printf("L0 zeroed shared signs rejected by oracle: %zu integer dots, %zu FP32 rows differ\n",
                 changed_integer, changed_output);
+
+    // Reload clean L0 signs and verify fused ff=512 (rot_in=512) MoE + dedup matches the 3-step BF16 path bit-for-bit.
+    Checkpoint cp2(3, argv);
+    cp2.preload_fitq_gate_inputs();
+    const FnGateA8 clean_shared(cp2.fitq_gate_input(0), x.p, 1);
+    const auto s0 = cache.prepare(0, {0, 160});
+    constexpr int DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
+    std::vector<int> h_dedup(2 * DS, -1);
+    for (int i = 0; i < 2; ++i) {
+        h_dedup[i * DS] = s0[i]; h_dedup[i * DS + 1] = 1;
+        h_dedup[i * DS + 2] = 0; h_dedup[i * DS + 2 + DC] = i;
+    }
+    ::Device<int> d_dedup(h_dedup.size());
+    d_dedup.put(h_dedup);
+    ::Device<__nv_bfloat16> ref_g(2 * inner), ref_u(2 * inner), ref_ed(2 * h), fused_ed(2 * h);
+    ::Device<__half> ref_ax(2 * inner);
+    const tqllm::fitq::ExpertRoutes flat_r{slots.p, nullptr, nullptr, 1, 2};
+    const tqllm::fitq::ExpertRoutes dedup_r{slots.p, nullptr, nullptr, 1, 2, 0, 0, d_dedup.p, 2};
+    tqllm::fitq::expert_gateup_a8(cache.gate(), cache.up(), inner, x.p, flat_r, {ref_g.p}, {ref_u.p}, true, nullptr, nullptr, clean_shared.act);
+    tqllm_cuda::fn_swiglu_bf16_h_slots(ref_g.p, ref_u.p, ref_ax.p, slots.p, 2, inner, nullptr);
+    tqllm::fitq::expert_down_a8(cache.down(), h, ref_ax.p, flat_r, {ref_ed.p}, true, nullptr);
+    const auto exp_ed = ref_ed.get();
+    for (const auto & r : {flat_r, dedup_r}) {
+        ck(cudaMemset(fused_ed.p, 0xff, fused_ed.count * sizeof(__nv_bfloat16)));
+        check(fn_moe_a8(cache.gate(), cache.up(), cache.down(), x.p, r, inner, clean_shared.act, fused_ed.p),
+              "fn_moe_a8 returned false");
+        const auto got_ed = fused_ed.get();
+        check(std::memcmp(got_ed.data(), exp_ed.data(), exp_ed.size() * sizeof(__nv_bfloat16)) == 0,
+              "L0 fused ff=512 MoE output differs from 3-step reference");
+    }
+    std::puts("L0 fused ff=512 MoE (flat + dedup) matches 3-step BF16 reference bit-for-bit");
 }

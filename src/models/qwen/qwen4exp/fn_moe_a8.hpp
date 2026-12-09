@@ -100,7 +100,20 @@ inline bool fn_moe_a8(const tqllm::Mat & g, const tqllm::Mat & u, const tqllm::M
                       __half * ax = nullptr) {
     if (g.type != tqllm::GGML_FITQ_EXPS) return false;
     if (u.type != g.type || d.type != g.type) throw std::logic_error("FITQ: mixed expert bank formats");
+    static_assert(tqllm_cuda::kDedupCols == 8 && tqllm_cuda::kDedupStride == 18, "FITQ dedup layout must match moe_dedup_maps");
     ArenaMark mark;
+    const size_t gate_bytes = shared.q ? 0 : tqllm::fitq::expert_a8_bytes(g.cols, routes.size(), true);
+    const size_t down_bytes = tqllm::fitq::expert_a8_bytes(d.cols, routes.size(), false);
+    const bool fused_decode = !eg && !routes.counts && ff > 0 && (ff % 128) == 0 && ff <= 1024;
+    Device<char> a8(fused_decode ? (gate_bytes + down_bytes) : std::max(gate_bytes, down_bytes));
+    const size_t ex_gu = tqllm::fitq::expert_extra_bytes(ff, g.cols, routes, true);
+    const size_t ex_dn = tqllm::fitq::expert_extra_bytes(g.cols, d.cols, routes, false);
+    Device<char> extra(std::max(ex_gu, ex_dn));
+    if (fused_decode) {
+        tqllm::fitq::expert_moe_a8_fused(g, u, d, ff, g.cols, input, routes, ed, nullptr,
+                                         gate_bytes ? a8.p : nullptr, a8.p + gate_bytes, shared, extra.p);
+        return true;
+    }
     const size_t count = size_t(routes.size()) * ff;
     std::unique_ptr<Device<__nv_bfloat16>> own_g, own_u;
     std::unique_ptr<Device<__half>> own_ax;
@@ -112,11 +125,6 @@ inline bool fn_moe_a8(const tqllm::Mat & g, const tqllm::Mat & u, const tqllm::M
         eu = own_u->p;
         ax = own_ax->p;
     }
-    const size_t gate_bytes = shared.q ? 0 : tqllm::fitq::expert_a8_bytes(g.cols, routes.size(), true);
-    Device<char> a8(std::max(gate_bytes, tqllm::fitq::expert_a8_bytes(d.cols, routes.size(), false)));
-    const size_t ex_gu = tqllm::fitq::expert_extra_bytes(ff, g.cols, routes, true);
-    const size_t ex_dn = tqllm::fitq::expert_extra_bytes(g.cols, d.cols, routes, false);
-    Device<char> extra(std::max(ex_gu, ex_dn));
     tqllm::fitq::expert_gateup_a8(g, u, ff, input, routes, {eg}, {eu}, true, nullptr, a8.p, shared, extra.p);
     if (routes.counts)
         tqllm_cuda::fn_swiglu_bf16_h_groups(eg, eu, ax, routes.counts, routes.assignments, routes.slot_count,

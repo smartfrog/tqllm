@@ -773,14 +773,16 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             expert_caps(mg), expert_caps(mu), expert_caps(md),
             mg.fmt == mu.fmt, n, h, c.expert_ff, !use_grouped_gemm && !use_fp16_grouped, false
         });
-        const bool dedup_gu = ep.dedup_gu, dedup_dn = ep.dedup_dn;
+        const bool fitq_dedup = mg.type == tqllm::GGML_FITQ_EXPS && n > 1 && A <= 1024;
+        const bool dedup_gu = ep.dedup_gu || fitq_dedup, dedup_dn = ep.dedup_dn;
         std::unique_ptr<Device<int>> maps;
         int * slots_p = fused_slots ? fused_slots->p : nullptr, * gu = nullptr, * dn = nullptr;
         if (!fused_slots) {
-            const size_t map_cols = (dedup_gu || dedup_dn) ? (1 + 2 * size_t(DS)) : 1;
+            const size_t map_cols = (dedup_gu || dedup_dn) ? (1 + (dedup_gu ? size_t(DS) : 0) + (dedup_dn ? size_t(DS) : 0)) : 1;
             maps = std::make_unique<Device<int>>(size_t(A) * map_cols);
             slots_p = maps->p;
-            if (dedup_gu || dedup_dn) { gu = maps->p + A; dn = gu + size_t(A) * DS; }
+            if (dedup_gu) gu = maps->p + A;
+            if (dedup_dn) dn = maps->p + A + (dedup_gu ? size_t(A) * DS : 0);
             if (trunk) tqllm_cuda::moe_tail_skip(routed.p, weights.p, n, c.topk, tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)),
                                                  tqllm::flashnext::kTailSkipRenorm, nullptr);
             if (!topk_later || !tqllm_cuda::moe_topk_dedup(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, full_slots, slots_p,
@@ -790,7 +792,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             }
         }
         Device<__nv_bfloat16> ed(size_t(A) * h);
-        if (fn_moe_a8(mg, mu, md, mixed.p, {slots_p, nullptr, nullptr, n, c.topk}, c.expert_ff, gate_a8.act, ed.p)) {
+        if (fn_moe_a8(mg, mu, md, mixed.p, {slots_p, nullptr, nullptr, n, c.topk, 0, 0, fitq_dedup ? gu : nullptr, fitq_dedup ? A : 0},
+                      c.expert_ff, gate_a8.act, ed.p)) {
             // FITQ consumes the same device slot map as the other resident paths.
         } else if (use_grouped_gemm) {
             const int nslots = cache.slots(layer);

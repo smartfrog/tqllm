@@ -2,6 +2,7 @@
 #include "fitq_fixture.hpp"
 #include "fitq_packed_experts.hpp"
 #include "fitq_reference.hpp"
+#include "qwen4exp_kernels.cuh"
 
 #include <array>
 #include <cstdio>
@@ -177,6 +178,48 @@ void check_bank() {
     products(cache, wide);
     check(same(eg.get(A * ff), expected[0]) && same(eu.get(A * ff), expected[1]) &&
           same(ed.get(A * hidden), expected[2]), "FITQ 32-column tiles differ from decode");
+    {
+        constexpr int DC = 8, DS = 18;
+        std::vector<int> dedup_host(size_t(A) * DS, -1);
+        std::vector<int> open_at(experts, -1);
+        int ng = 0;
+        for (int a = 0; a < A; ++a) {
+            const int sl = slots[a];
+            int & at = open_at[sl];
+            if (at < 0 || dedup_host[size_t(at) * DS + 1] == DC) {
+                at = ng++;
+                dedup_host[size_t(at) * DS] = sl;
+                dedup_host[size_t(at) * DS + 1] = 0;
+            }
+            int * e = dedup_host.data() + size_t(at) * DS;
+            const int col = e[1]++;
+            e[2 + col] = a / experts;
+            e[2 + DC + col] = a;
+        }
+        Device<int> dev_dedup(dedup_host.size());
+        dev_dedup.put(dedup_host);
+        const ExpertRoutes dedup_routes{dev_slots.p, nullptr, nullptr, n, experts, 0, 0, dev_dedup.p, A};
+        poison();
+        products(cache, dedup_routes);
+        check(same(eg.get(A * ff), expected[0]) && same(eu.get(A * ff), expected[1]) &&
+              same(ed.get(A * hidden), expected[2]), "FITQ dedup decode differs from flat decode");
+
+        // Verify fused gate/up epilogue + SwiGLU + down A8 matches the 3-kernel path bit-for-bit.
+        Device<__nv_bfloat16> ref_g(A * ff), ref_u(A * ff), ref_ed(A * hidden), fused_ed(A * hidden);
+        Device<__half> ref_ax(A * ff);
+        expert_gateup_a8(cache.gate(), cache.up(), ff, dx.p, flat, {ref_g.p}, {ref_u.p}, true, nullptr);
+        tqllm_cuda::fn_swiglu_bf16_h_slots(ref_g.p, ref_u.p, ref_ax.p, dev_slots.p, A, ff, nullptr);
+        expert_down_a8(cache.down(), hidden, ref_ax.p, flat, {ref_ed.p}, true, nullptr);
+        const auto expected_bf16 = ref_ed.get(A * hidden);
+        for (const auto & r : {flat, dedup_routes}) {
+            check_cuda(cudaMemset(fused_ed.p, 0xff, A * hidden * sizeof(__nv_bfloat16)));
+            expert_moe_a8_fused(cache.gate(), cache.up(), cache.down(), ff, hidden, dx.p, r, fused_ed.p,
+                                nullptr, nullptr, nullptr, {}, nullptr);
+            const auto got = fused_ed.get(A * hidden);
+            check(std::memcmp(got.data(), expected_bf16.data(), got.size() * sizeof(__nv_bfloat16)) == 0,
+                  "FITQ fused MoE decode differs from 3-step reference");
+        }
+    }
     {
         Device<char> scratch(expert_a8_bytes(hidden, A, true));
         cudaGraph_t graph = nullptr;

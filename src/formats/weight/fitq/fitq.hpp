@@ -75,6 +75,8 @@ struct ExpertRoutes {
     const int * assignments = nullptr;
     int tokens = 0, topk = 0;
     int slot_count = 0, list_stride = 0;
+    const int * dedup = nullptr;
+    int dedup_groups = 0;
     int size() const { return tokens * topk; }
 };
 
@@ -92,6 +94,9 @@ void expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, c
 void expert_down_a8(const Mat & d, int rows, const __half * x, const ExpertRoutes & routes,
                     ExpertOutput ed, bool bf16, cudaStream_t s, void * workspace = nullptr,
                     void * extra_workspace = nullptr);
+void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, int hidden, const float * x,
+                         const ExpertRoutes & routes, __nv_bfloat16 * ed, cudaStream_t s, void * gate_ws,
+                         void * down_ws, A8Act shared, void * extra_ws);
 void expert_project_h(const Mat & m, int rows, const __half * x, const ExpertRoutes & routes,
                       __nv_bfloat16 * y, bool per_assignment, cudaStream_t s);
 
