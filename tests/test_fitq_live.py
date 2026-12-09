@@ -29,13 +29,29 @@ def chat(port, prompt, max_tokens):
     return reply["choices"][0]["message"]["content"], reply["usage"]["prompt_tokens"]
 
 
-def run(server, model, log, *, graphs, long_prompt=False):
+def server_args(server, model):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    return [server, "--model", str(model), "--host", "127.0.0.1", "--port", str(port),
+            "--context", "4096", "--np", "1", "--prompt-cache", "off"], port
+
+
+def reject_mtp(server, model):
+    args, _ = server_args(server, model)
+    message = "FITQ does not support --mtp yet"
+    try:
+        result = subprocess.run(args + ["--mtp", "--exact", "off"], timeout=120,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    except subprocess.TimeoutExpired as error:
+        raise AssertionError(f"tqserve did not refuse --mtp at load:\n{error.stdout!r}") from error
+    assert result.returncode != 0 and message in result.stdout, result.stdout
+    print(message)
+
+
+def run(server, model, log, *, graphs, long_prompt=False):
+    args, port = server_args(server, model)
     env = dict(os.environ, TQLLM_DEBUG="graphs" if graphs else "graphs:eager")
-    args = [server, "--model", str(model), "--host", "127.0.0.1", "--port", str(port),
-            "--context", "4096", "--np", "1", "--prompt-cache", "off"]
     with log.open("w") as out, subprocess.Popen(args, env=env, stdout=out, stderr=out) as proc:
         try:
             deadline = time.monotonic() + 300
@@ -75,6 +91,9 @@ def main():
     if not model:
         print("FITQ_MODEL_DIR is unset; skipping live FITQ inference")
         return 77
+    if sys.argv[2:] == ["--reject-mtp"]:
+        reject_mtp(sys.argv[1], model)
+        return 0
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         try:
