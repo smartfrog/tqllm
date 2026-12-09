@@ -27,6 +27,14 @@ struct Mat {
     int rows = 0, cols = 0;
     const void * aux = nullptr;           // per-format side data (scales)
     const WeightFormat * fmt = nullptr;   // null: dense BF16, handled by the engine (cuBLAS)
+    const void * meta = nullptr;          // optional device header, shared by row slices
+    uint32_t layout = 0;                  // optional format-specific host launch information
+};
+
+struct A8Act {
+    int8_t * q;    // [tokens][cols padded to 32]
+    float * amax;  // [tokens], over the whole vector
+    int * sum;     // [tokens][ceil(cols / 128)]
 };
 
 // Uploads host bytes to device memory owned by the engine; returns the device pointer.
@@ -47,6 +55,11 @@ struct WeightFormat {
     // y[n][rows] = W x[n] for n <= max_matvec_cols(); x in basis().
     virtual void matvec(const Mat &, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t) const = 0;
     virtual void matvec_f32(const Mat &, const __half * x, float * y, int n, cudaStream_t) const;
+    virtual bool has_a8() const { return false; }
+    virtual void act_a8(const Mat &, const float *, int tokens, int cols, A8Act, cudaStream_t) const;
+    virtual void matvec_a8(const Mat &, const float *, __nv_bfloat16 *, int, cudaStream_t) const;
+    virtual void matvec_a8_f32(const Mat &, const float *, float *, int, cudaStream_t) const;
+    virtual bool gemm_a8_f32(const Mat &, const float *, float *, int, cudaStream_t) const { return false; }
     // Output rows ldy apart (y [n][ldy], first m.rows written); false: not supported (callers copy instead).
     virtual bool matvec_ld(const Mat &, const __half *, __nv_bfloat16 *, int, int, cudaStream_t) const { return false; }
     virtual bool has_matvec_ld() const { return false; }

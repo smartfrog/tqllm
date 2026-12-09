@@ -91,6 +91,7 @@ if(WIN32)
 else()
   set(TQLLM_OS_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/core/platform/os_posix.cpp)
 endif()
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/fitq)
 # host sources that many host-only tests and tools compile in (GGUF / HF readers, dequant, the Flash-Next config):
 # built once each and linked as objects (build budget, AGENTS.md rule 12)
 set(TQLLM_FITQ_SOURCES src/core/fitq_file.cpp src/core/fitq_json.cpp src/core/fitq_codec.cpp src/core/fitq_sha256.cpp src/core/hf/fitq_qwen4_exp.cpp)
@@ -1492,6 +1493,8 @@ if(BUILD_TESTING)
   target_include_directories(test-fitq-view PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME fitq-view COMMAND test-fitq-view)
   set_tests_properties(fitq-view PROPERTIES LABELS cpu)
+  add_executable(test-fitq-rules tests/fitq_rules.cpp)
+  add_test(NAME fitq-rules COMMAND test-fitq-rules)
   # C1 arch-detection plumbing (str()/has()/shape_string) - host-only, same pattern: compile
   # src/core/gguf.cpp straight in so it does not depend on the tqllm library's CUDA translation units.
   add_executable(test-gguf-arch tests/gguf_arch.cpp $<TARGET_OBJECTS:tqllm-gguf-host>)

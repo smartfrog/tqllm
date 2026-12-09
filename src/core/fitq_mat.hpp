@@ -1,0 +1,20 @@
+#pragma once
+
+#include <cstdint>
+
+namespace tqllm {
+
+// Host payload header. Parts follow in order: input sign bits, FP16 row
+// scales, output sign bits, streams. All fields are little-endian.
+struct FitqMat {
+    uint32_t magic = 0x51544946;  // "FITQ"
+    uint8_t code = 0, rot_in_log2 = 0, rot_out_log2 = 0, flags = 0;
+    uint32_t rows = 0, cols = 0;  // the LM head has more than 65535 rows
+    uint32_t sign_bytes = 0, row_scale_bytes = 0, out_sign_bytes = 0, stream_bytes = 0, slot_bytes = 0;
+    float unit = 1, centre = 128;
+    uint32_t reserved[5]{};
+};
+using FitqSlot = FitqMat;
+static_assert(sizeof(FitqMat) == 64);
+
+} // namespace tqllm
