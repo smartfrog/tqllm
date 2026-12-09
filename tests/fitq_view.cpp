@@ -2,13 +2,15 @@
 #include "gguf_mapped.hpp"
 #include "hf_arch.hpp"
 #include "qwen4exp.hpp"
+#include "tokenizer_path.hpp"
+#include "tqllm/tokenizer.hpp"
 
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <span>
 
 namespace {
 
@@ -178,8 +180,71 @@ void check_sidecars(const fs::path & dir) {
     }
 }
 
+void check_default_tokenizer(const fs::path & dir, const fs::path & broken) {
+    Tokenizer tokenizer;
+    for (const auto & source : {dir, dir / "model.fitq"}) {
+        tokenizer.load(tokenizer_for(source.string(), ""));
+        check(tokenizer.encode("a") == std::vector<uint32_t>{0}, "default FITQ tokenizer");
+    }
+
+    fs::copy(dir, broken, fs::copy_options::recursive);
+    check(fs::remove(broken / "config.json"), "remove FITQ config for tokenizer refusal");
+    for (const auto & source : {broken, broken / "model.fitq"}) {
+        refuses("meta.source_files.config.json: missing or not a regular file",
+                [&] { tokenizer.load(tokenizer_for(source.string(), "")); });
+    }
+}
+
+void check_real_payloads(const MappedGguf & model, const fitq::File & reader) {
+    const auto & head = reader.record(reader.names().at("head"));
+    payload(model.tensor("output.weight"), reader, head.name, 0, head.shape[0], 7);
+
+    const auto prefix = trunk + "0." + reader.names().at("experts") + ".";
+    const std::string bank = "blk.0.ffn_gate_exps.weight";
+    size_t max_bytes = 0;
+    for (size_t e = 0; e < 256; ++e) {
+        const auto & r = reader.record(prefix + std::to_string(e) + ".gate_up");
+        size_t bytes = sizeof(FitqMat) + reader.record(r.sign_in.value()).part("bits").size();
+        for (const auto & [_, part] : r.parts) bytes += part.size() / 2;
+        max_bytes = std::max(max_bytes, bytes);
+    }
+    const auto slot = (max_bytes + 63) & ~size_t(63);
+    check(model.file().tensors.at(bank).bytes == 256 * slot, "real gate bank stride");
+    const auto & gate_up = reader.record(prefix + "0.gate_up");
+    const auto [gate, owner] = model.expert_owned(bank, 0);
+    check(bool(owner), "real gate slice ownership");
+    payload(gate, reader, gate_up.name, 0, gate_up.shape[0] / 2, 4, slot);
+}
+
+void check_real_ple_rows(const MappedGguf & model, const fitq::File & reader) {
+    constexpr size_t width = 128, shard_rows = 1250028, high_row = 1250024;
+    constexpr std::pair<size_t, size_t> samples[] = {
+        {0, 0}, {0, 1}, {0, shard_rows - 1}, {1, 0}, {127, 0}, {127, shard_rows - 1}, {127, high_row},
+    };
+    auto shard = [&](size_t i) -> const fitq::Record & {
+        return reader.record(trunk + "1.ple.ple_embedding.ngram_embedding.shard_" + std::to_string(i) + ".weight");
+    };
+    std::vector<uint64_t> rows;
+    for (const auto & [i, row] : samples) rows.push_back(i * shard_rows + row);
+    const auto values = model.gather_rows("per_layer_token_embd.weight", rows);
+    check(values.size() == rows.size() * width, "real n-gram gather size");
+    const std::span<const float> gathered(values);
+    std::vector<float> expected(width);
+    for (size_t i = 0; i < std::size(samples); ++i) {
+        const auto [index, row] = samples[i];
+        const auto & r = shard(index);
+        check(r.shape == std::vector<size_t>{shard_rows, width}, r.name + ": real n-gram shard shape");
+        fitq::decode_row(r, row, expected);
+        check(std::ranges::equal(gathered.subspan(i * width, width), expected),
+              r.name + ": real n-gram row " + std::to_string(row) + " differs from source");
+    }
+    fitq::decode_row(shard(0), high_row, expected);
+    check(!std::ranges::equal(gathered.last(width), expected), "real n-gram high row must reject shard zero");
+}
+
 void real_check(const char * dir) {
     const MappedGguf model(dir);
+    const fitq::File reader(dir);
     const auto & f = model.file();
     const auto cfg = qwen4exp_config(f);
     check(cfg.layers == 40 && cfg.experts == 256 && cfg.ple_layers == std::vector<int>{1}, "real checkpoint config");
@@ -199,9 +264,8 @@ void real_check(const char * dir) {
     check(f.tensors.at("token_embd.weight").ne == Shape{2048, 248320}, "real token embedding shape");
     const auto & table = f.tensors.at("per_layer_token_embd.weight");
     check(table.ne == Shape{128, 160003584} && table.gather, "real n-gram table shape");
-    const auto rows = model.gather_rows("per_layer_token_embd.weight", {1250027, 1250028, table.ne[1] - 1});
-    check(rows.size() == 384 && std::ranges::all_of(rows, [](float v) { return std::isfinite(v); }),
-          "real n-gram rows across shards");
+    check_real_payloads(model, reader);
+    check_real_ple_rows(model, reader);
     std::cout << "real FITQ: " << f.tensors.size()
               << " tensors; 123 gate/up/down banks; dense, PLE layer 1, embeddings, LM head and MTP names checked\n";
 }
@@ -216,6 +280,7 @@ int main() try {
     const MappedGguf model(fitq_dir.string()), hf(hf_dir.string());
     compare_views(model, hf);
     check_payloads(model, reader);
+    check_default_tokenizer(fitq_dir, temp.path / "missing-config");
     check_paths(fitq_dir);
     check_sidecars(fitq_dir);
     if (const char * dir = std::getenv("FITQ_MODEL_DIR"); dir && *dir) real_check(dir);
