@@ -24,17 +24,76 @@ __device__ __forceinline__ int output_sign_row(const Mat & m, const FitqSlot & h
     return row + int((static_cast<const uint8_t *>(m.aux) - scales) / sizeof(__half));
 }
 
-// Each CTA owns complete rotation blocks. A butterfly writer owns both ends.
-__device__ inline void fwht(float * data, int count, int block) {
-    for (int step = 1; step < block; step *= 2) {
+// Bit-exact warp-register FWHT for block == 128 (zero branches, zero smem, zero barriers).
+__device__ __forceinline__ void fwht_warp_128(float & v0, float & v1, float & v2, float & v3, int lane) {
+    float a0 = __fadd_rn(v0, v1), a1 = __fsub_rn(v0, v1);
+    float a2 = __fadd_rn(v2, v3), a3 = __fsub_rn(v2, v3);
+    v0 = __fadd_rn(a0, a2); v2 = __fsub_rn(a0, a2);
+    v1 = __fadd_rn(a1, a3); v3 = __fsub_rn(a1, a3);
+    #pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const float p0 = __shfl_xor_sync(0xffffffffu, v0, m);
+        const float p1 = __shfl_xor_sync(0xffffffffu, v1, m);
+        const float p2 = __shfl_xor_sync(0xffffffffu, v2, m);
+        const float p3 = __shfl_xor_sync(0xffffffffu, v3, m);
+        const bool hi = (lane & m) != 0;
+        v0 = hi ? __fsub_rn(p0, v0) : __fadd_rn(v0, p0);
+        v1 = hi ? __fsub_rn(p1, v1) : __fadd_rn(v1, p1);
+        v2 = hi ? __fsub_rn(p2, v2) : __fadd_rn(v2, p2);
+        v3 = hi ? __fsub_rn(p3, v3) : __fadd_rn(v3, p3);
+    }
+}
+
+// Bit-exact warp-register FWHT for power-of-two block sizes up to 128.
+// Lane l holds elements 4*l + 0..3 of a 128-element segment.
+// Uses the exact Sylvester radix-2 order (step = 1, 2, 4, 8, 16, 32, 64) with __fadd_rn / __fsub_rn.
+__device__ __forceinline__ void fwht_warp_le128(float & v0, float & v1, float & v2, float & v3, int lane, int block) {
+    if (block == 128) {
+        fwht_warp_128(v0, v1, v2, v3, lane);
+        return;
+    }
+    if (block >= 2) {
+        const float a0 = __fadd_rn(v0, v1), a1 = __fsub_rn(v0, v1);
+        const float a2 = __fadd_rn(v2, v3), a3 = __fsub_rn(v2, v3);
+        v0 = a0; v1 = a1; v2 = a2; v3 = a3;
+    }
+    if (block >= 4) {
+        const float a0 = __fadd_rn(v0, v2), a2 = __fsub_rn(v0, v2);
+        const float a1 = __fadd_rn(v1, v3), a3 = __fsub_rn(v1, v3);
+        v0 = a0; v1 = a1; v2 = a2; v3 = a3;
+    }
+    #pragma unroll
+    for (int m = 1; m < 16; m <<= 1) {
+        if (block >= (m << 3)) {
+            const float p0 = __shfl_xor_sync(0xffffffffu, v0, m);
+            const float p1 = __shfl_xor_sync(0xffffffffu, v1, m);
+            const float p2 = __shfl_xor_sync(0xffffffffu, v2, m);
+            const float p3 = __shfl_xor_sync(0xffffffffu, v3, m);
+            const bool hi = (lane & m) != 0;
+            v0 = hi ? __fsub_rn(p0, v0) : __fadd_rn(v0, p0);
+            v1 = hi ? __fsub_rn(p1, v1) : __fadd_rn(v1, p1);
+            v2 = hi ? __fsub_rn(p2, v2) : __fadd_rn(v2, p2);
+            v3 = hi ? __fsub_rn(p3, v3) : __fadd_rn(v3, p3);
+        }
+    }
+}
+
+// Each CTA owns complete rotation blocks. Bitwise indexing avoids runtime integer division.
+__device__ inline void fwht_from(float * data, int count, int block, int start_step) {
+    for (int step = start_step; step < block; step <<= 1) {
+        const int mask = step - 1;
         for (int pair = threadIdx.x; pair < count / 2; pair += blockDim.x) {
-            const int a = (pair / step) * 2 * step + pair % step;
+            const int a = ((pair & ~mask) << 1) | (pair & mask);
             const float x = data[a], y = data[a + step];
             data[a] = __fadd_rn(x, y);
             data[a + step] = __fsub_rn(x, y);
         }
         __syncthreads();
     }
+}
+
+__device__ inline void fwht(float * data, int count, int block) {
+    fwht_from(data, count, block, 1);
 }
 
 template<int Code>

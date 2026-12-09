@@ -45,6 +45,31 @@ inline void Checkpoint::preload_fitq_gate_inputs() const {
     fitq_gate_inputs_ = std::move(inputs);
 }
 
+struct FnSharedA8 {
+    const Checkpoint & cp;
+    std::unique_ptr<Device<char>> buf;
+    bool set = false;
+    FnSharedA8(const Checkpoint & c, const std::string & na, const std::string & nb,
+               const float * x, int cols, int rows_a, int rows_b, int tokens) : cp(c) {
+        if (!c.resident || !x || tokens <= 0 || !c.has_tensor(na) || !c.has_tensor(nb)) return;
+        const auto * fa = tqllm::weight_format(c.file(na).file().tensors.at(na).type);
+        const auto * fb = tqllm::weight_format(c.file(nb).file().tensors.at(nb).type);
+        if (!fa || !fb || !fa->has_a8() || !fb->has_a8()) return;
+        auto & ra = c.resident_[na]; if (!ra) ra = std::make_unique<Checkpoint::Resident>();
+        auto & rb = c.resident_[nb]; if (!rb) rb = std::make_unique<Checkpoint::Resident>();
+        c.load_native(*ra, na, rows_a, cols);
+        c.load_native(*rb, nb, rows_b, cols);
+        if (ra->a8_rot_in == 0 || ra->a8_rot_in != rb->a8_rot_in || ra->a8_in_signs != rb->a8_in_signs) return;
+        buf = std::make_unique<Device<char>>(tqllm::fitq::expert_a8_bytes(cols, tokens, false));
+        const tqllm::A8Act act = tqllm::fitq::expert_a8_view(buf->p, cols, tokens);
+        ra->m.fmt->act_a8(ra->m, x, tokens, cols, act, c.stream_);
+        c.a8_src_ = x; c.a8_tokens_ = tokens; c.a8_cols_ = cols;
+        c.a8_rot_in_ = ra->a8_rot_in; c.a8_in_signs_ = &ra->a8_in_signs; c.a8_act_ = act;
+        set = true;
+    }
+    ~FnSharedA8() { if (set) { cp.a8_src_ = nullptr; cp.a8_in_signs_ = nullptr; cp.a8_act_ = {}; } }
+};
+
 struct FnGateA8 {
     std::unique_ptr<Device<char>> storage;
     tqllm::A8Act act{};
@@ -79,12 +104,15 @@ inline bool fn_moe_a8(const tqllm::Mat & g, const tqllm::Mat & u, const tqllm::M
     }
     const size_t gate_bytes = shared.q ? 0 : tqllm::fitq::expert_a8_bytes(g.cols, routes.size(), true);
     Device<char> a8(std::max(gate_bytes, tqllm::fitq::expert_a8_bytes(d.cols, routes.size(), false)));
-    tqllm::fitq::expert_gateup_a8(g, u, ff, input, routes, {eg}, {eu}, true, nullptr, a8.p, shared);
+    const size_t ex_gu = tqllm::fitq::expert_extra_bytes(ff, g.cols, routes, true);
+    const size_t ex_dn = tqllm::fitq::expert_extra_bytes(g.cols, d.cols, routes, false);
+    Device<char> extra(std::max(ex_gu, ex_dn));
+    tqllm::fitq::expert_gateup_a8(g, u, ff, input, routes, {eg}, {eu}, true, nullptr, a8.p, shared, extra.p);
     if (routes.counts)
         tqllm_cuda::fn_swiglu_bf16_h_groups(eg, eu, ax, routes.counts, routes.assignments, routes.slot_count,
                                           routes.list_stride, ff, nullptr);
     else
         tqllm_cuda::fn_swiglu_bf16_h_slots(eg, eu, ax, routes.slots, routes.size(), ff, nullptr);
-    tqllm::fitq::expert_down_a8(d, g.cols, ax, routes, {ed}, true, nullptr, a8.p);
+    tqllm::fitq::expert_down_a8(d, g.cols, ax, routes, {ed}, true, nullptr, a8.p, extra.p);
     return true;
 }

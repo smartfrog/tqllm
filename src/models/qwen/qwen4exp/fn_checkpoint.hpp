@@ -117,7 +117,11 @@ public:
         for(const auto & f:files_)if(!f->discard_pages())ok=false;
         return ok;
     }
-    struct Resident { Mat m; std::vector<std::unique_ptr<Device<char>>> mem; std::unique_ptr<Device<float>> dense; };
+    friend struct FnSharedA8;
+    struct Resident {
+        Mat m; std::vector<std::unique_ptr<Device<char>>> mem; std::unique_ptr<Device<float>> dense;
+        uint32_t a8_rot_in = 0; std::vector<char> a8_in_signs;
+    };
     mutable std::map<std::string, std::unique_ptr<Resident>> resident_;
     // Parking: a resident matrix's device buffers copied to pinned host memory and freed, put back (byte for byte, kernels
     // tuned by shape) before its next use. Small cards park the LM heads through a layer-outer prefill.
@@ -264,6 +268,8 @@ public:
         OnStream(const Checkpoint & c, cudaStream_t s) : cp(c), prev(c.stream_) { c.stream_ = s; }
         ~OnStream() { cp.stream_ = prev; }
     };
+    mutable const float * a8_src_ = nullptr; mutable int a8_tokens_ = 0, a8_cols_ = 0;
+    mutable uint32_t a8_rot_in_ = 0; mutable const std::vector<char> * a8_in_signs_ = nullptr; mutable A8Act a8_act_{};
     struct SharedInput {
         const Checkpoint & cp; std::unique_ptr<Device<__half>> buf; bool set = false;
         // have: x already converted to FP16 by the caller (same conversion), reused instead of converting again
@@ -629,6 +635,12 @@ public:
         };
         const auto raw = f.tensor(name);
         slot.m = format->load(std::vector<char>(raw.data, raw.data + raw.size), rows, cols, upload, nullptr);
+        if (format->has_a8() && raw.size >= sizeof(FitqMat)) {
+            FitqMat hdr; std::memcpy(&hdr, raw.data, sizeof hdr); slot.a8_rot_in = hdr.rot_in_log2;
+            if (hdr.sign_bytes && raw.size >= sizeof(FitqMat) + hdr.sign_bytes)
+                slot.a8_in_signs.assign(raw.data + sizeof(FitqMat), raw.data + sizeof(FitqMat) + hdr.sign_bytes);
+            else slot.a8_in_signs.clear();
+        }
         auto ends_with = [&](const char * suf) {
             const size_t n = std::strlen(suf);
             return name.size() >= n && name.compare(name.size() - n, n, suf) == 0;
@@ -951,16 +963,16 @@ public:
         const size_t h = m.cols, v = m.rows;
         if (m.fmt->has_a8()) {
             if constexpr (std::is_same_v<T, float>) {
-                for (int b = 0; b < count; b += step)
-                    m.fmt->matvec_a8_f32(m, rows + size_t(b) * h, logits + size_t(b) * v, std::min(step, count - b), s);
+                const size_t wsb = fitq::dense_workspace_bytes(m, count, false); Device<char> ws(wsb ? wsb : 1);
+                fitq::project_a8_dense(m, rows, logits, fitq::OutMode::F32, count, s, wsb ? ws.p : nullptr, nullptr);
             } else {
-                fitq::Scratch converted(size_t(std::min(count, step)) * h * sizeof(float), s);
-                for (int b = 0; b < count; b += step) {
-                    const int n = std::min(step, count - b);
-                    tqllm_cuda::wide_unpack(rows + size_t(b) * h, converted.as<float>(), int64_t(n) * h, s);
-                    m.fmt->matvec_a8_f32(m, converted.as<float>(), logits + size_t(b) * v, n, s);
+                const int chunk = std::min(count, step); Device<float> conv(size_t(chunk) * h);
+                const size_t wsb = fitq::dense_workspace_bytes(m, chunk, false); Device<char> ws(wsb ? wsb : 1);
+                for (int b = 0; b < count; b += chunk) {
+                    const int n = std::min(chunk, count - b);
+                    tqllm_cuda::wide_unpack(rows + size_t(b) * h, conv.p, int64_t(n) * h, s);
+                    fitq::project_a8_dense(m, conv.p, logits + size_t(b) * v, fitq::OutMode::F32, n, s, wsb ? ws.p : nullptr, nullptr);
                 }
-                converted.release();
             }
             return;
         }
@@ -1740,27 +1752,13 @@ public:
             Resident local; Resident * slot = &local;
             if (resident) { auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>(); slot = r.get(); }
             load_native(*slot, name, rows, cols);
-            const auto & m = slot->m;
-            const int tile = fitq::prefill_tile(tokens), chunk = std::min(tile, tokens);
-            const size_t elems = size_t(rows) * chunk;
-            const auto s = stream_;
-            const size_t fp_bytes = tile > 8 && output_h ? elems * sizeof(float) : 0;
-            fitq::Scratch scratch(fp_bytes + elems * sizeof(__nv_bfloat16), s);
-            auto * bf = reinterpret_cast<__nv_bfloat16 *>(scratch.as<char>() + fp_bytes);
-            for (int b = 0; b < tokens; b += chunk) {
-                const int n = std::min(chunk, tokens - b);
-                const auto * x = input + size_t(b) * cols;
-                float * y = output_h ? scratch.as<float>() : output + size_t(b) * rows;
-                if (tile == 8) {
-                    m.fmt->matvec_a8(m, x, bf, n, s);
-                } else {
-                    require(m.fmt->gemm_a8_f32(m, x, y, n, s), "A8 prefill unsupported: " + name);
-                    tqllm_cuda::wide_pack(y, bf, int64_t(n) * rows, s);
-                }
-                if (output_h) tqllm_cuda::bf16_to_h(bf, output_h + size_t(b) * rows, n * rows, s);
-                else tqllm_cuda::wide_unpack(bf, y, int64_t(n) * rows, s);
-            }
-            scratch.release();
+            const auto & m = slot->m; const auto s = stream_;
+            const fitq::OutMode mode = output_h ? fitq::OutMode::F16FromBf16 : fitq::OutMode::BF16AsF32;
+            const A8Act * sa = (a8_src_ == input && a8_tokens_ == tokens && a8_cols_ == cols && a8_in_signs_ &&
+                                slot->a8_rot_in == a8_rot_in_ && slot->a8_in_signs == *a8_in_signs_) ? &a8_act_ : nullptr;
+            const size_t wsb = fitq::dense_workspace_bytes(m, tokens, sa != nullptr); Device<char> ws(wsb ? wsb : 1);
+            fitq::project_a8_dense(m, input, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output),
+                                   mode, tokens, s, wsb ? ws.p : nullptr, sa);
             if (!resident) ck(cudaStreamSynchronize(s));
             return;
         }

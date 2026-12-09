@@ -3,6 +3,7 @@
 #include "debug.hpp"
 #include "core/device_caps.hpp"
 #include "fn_state.hpp"
+#include "fn_moe_a8.hpp"
 #include "experts/moe_kernels.cuh"
 #include "attn_volta.cuh"
 #include "attn_route.hpp"
@@ -117,6 +118,8 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             checkpoint.project(prefix + "attn_qkv_gate.weight", input.p, qkvg_buf->p, c.hidden, channels + vh * dim, 1);
             if (!branch) checkpoint.project(prefix + "ssm_beta_alpha.weight", input.p, ba_buf->p, c.hidden, 2 * vh, 1);
         } else {
+            const FnSharedA8 shared_a8(checkpoint, prefix + "attn_qkv.weight", prefix + "attn_gate.weight",
+                                       input.p, c.hidden, channels, vh * dim, n);
             if (branch) {
                 const Checkpoint::OnStream on(checkpoint, branch->fork());
                 checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);

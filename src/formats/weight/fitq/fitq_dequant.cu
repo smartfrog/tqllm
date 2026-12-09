@@ -73,7 +73,7 @@ void original(const Mat & m, float * scratch, __half * fp16, cudaStream_t s) {
 // Standard WeightFormat callers consume the FP16 image. The FITQ A16 case
 // (rot_in == 1) instead uses the original weight's BF16 high/low split.
 template<bool Half>
-__global__ void fitq_original_dot_k(Mat m, const void * weight, const void * in, void * out, bool bf16) {
+__global__ void fitq_original_dot_k(Mat m, const void * weight, const void * in, void * out, OutMode mode) {
     const int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32, token = blockIdx.y;
     if (row >= m.rows) return;
     const size_t w0 = size_t(row) * m.cols, x0 = size_t(token) * m.cols;
@@ -98,7 +98,9 @@ __global__ void fitq_original_dot_k(Mat m, const void * weight, const void * in,
     if (lane == 0) {
         const size_t index = size_t(token) * m.rows + row;
         const float value = __fadd_rn(hi_sum, lo_sum);
-        if (bf16) static_cast<__nv_bfloat16 *>(out)[index] = __float2bfloat16_rn(value);
+        if (mode == OutMode::BF16) static_cast<__nv_bfloat16 *>(out)[index] = __float2bfloat16_rn(value);
+        else if (mode == OutMode::BF16AsF32) static_cast<float *>(out)[index] = __bfloat162float(__float2bfloat16_rn(value));
+        else if (mode == OutMode::F16FromBf16) static_cast<__half *>(out)[index] = __float2half(__bfloat162float(__float2bfloat16_rn(value)));
         else static_cast<float *>(out)[index] = value;
     }
 }
@@ -115,15 +117,15 @@ void dequantize(const Mat & m, __half * out, cudaStream_t s) {
     }
 }
 
-void matmul_original(const Mat & m, const void * in, void * out, bool half_input, bool bf16, int tokens, cudaStream_t s) {
+void matmul_original(const Mat & m, const void * in, void * out, bool half_input, OutMode mode, int tokens, cudaStream_t s) {
     const dim3 grid((m.rows + 3) / 4, tokens);
     Scratch weight(size_t(m.rows) * m.cols * (half_input ? sizeof(__half) : sizeof(float)), s);
     if (half_input) {
         dequantize(m, weight.as<__half>(), s);
-        fitq_original_dot_k<true><<<grid, 128, 0, s>>>(m, weight.as<__half>(), in, out, bf16);
+        fitq_original_dot_k<true><<<grid, 128, 0, s>>>(m, weight.as<__half>(), in, out, mode);
     } else {
         original(m, weight.as<float>(), nullptr, s);
-        fitq_original_dot_k<false><<<grid, 128, 0, s>>>(m, weight.as<float>(), in, out, bf16);
+        fitq_original_dot_k<false><<<grid, 128, 0, s>>>(m, weight.as<float>(), in, out, mode);
     }
     check_cuda(cudaGetLastError());
     weight.release();

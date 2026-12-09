@@ -13,7 +13,6 @@ using namespace fitq;
 
 constexpr const char * names[] = {"FITQ T2", "FITQ T2P5", "FITQ T3", "FITQ T3P5",
                                   "FITQ T4", "FITQ T5", "FITQ T6", "FITQ PLAIN8"};
-constexpr Mma mmas[] = {mma_t2, mma_t2p5, mma_t3, mma_t3p5, mma_t4, mma_t5, mma_t6, mma_p8};
 
 size_t input_sign_bytes(int cols, uint32_t layout) {
     return block_in(layout) > 1 ? (size_t(cols) + 31) / 32 * 4 : 0;
@@ -119,9 +118,9 @@ class FitqFormat final : public WeightFormat {
     // A row view advances p and aux but keeps the parent header. Recover the
     // enclosing rotation blocks from its scale offset. The parent's row
     // count is a multiple of the block size, so a valid slice stays in bounds.
-    std::pair<Mat, int> output_blocks(Mat m) const {
+    static std::pair<Mat, int> output_blocks_of(Mat m) {
         const int block = block_out(m.layout);
-        if (!plain8() || block == 1) return {m, 0};
+        if (m.type != GGML_FITQ_PLAIN8 || block == 1) return {m, 0};
         const auto scales = reinterpret_cast<uintptr_t>(m.meta) + sizeof(FitqMat) + input_sign_bytes(m.cols, m.layout);
         const int first = int((reinterpret_cast<uintptr_t>(m.aux) - scales) / sizeof(__half) % block);
         m.p = static_cast<const char *>(m.p) - size_t(first) * m.cols;
@@ -131,39 +130,15 @@ class FitqFormat final : public WeightFormat {
     }
 
     template<class T>
-    void multiply(const Mat & m, const float * x, T * y, int n, int tile, cudaStream_t s) const {
-        const int cap = std::min(tile, n);
-        constexpr bool bf16 = sizeof(T) == sizeof(__nv_bfloat16);
-        if (block_in(m.layout) == 1) {
-            for (int b = 0; b < n; b += cap)
-                matmul_original(m, x + size_t(b) * m.cols, y + size_t(b) * m.rows, false, bf16, std::min(cap, n - b), s);
-            return;
-        }
-        const int splits = split_k(m.cols, m.rows, n);
-        const size_t q_bytes = size_t(cap) * act_stride(m.cols);
-        const size_t sum_count = size_t(cap) * sum_stride(m.cols);
-        Scratch scratch(q_bytes + cap * sizeof(float) + (sum_count + size_t(cap) * m.rows * splits) * sizeof(int), s);
-        const A8Act act{scratch.as<int8_t>(), reinterpret_cast<float *>(scratch.as<int8_t>() + q_bytes),
-                        reinterpret_cast<int *>(scratch.as<int8_t>() + q_bytes + cap * sizeof(float))};
-        auto * accum = act.sum + sum_count;
-        for (int b = 0; b < n; b += cap) {
-            const int count = std::min(cap, n - b);
-            activate(m, x + size_t(b) * m.cols, count, act, s);
-            mmas[code()](m, act, count, tile, splits, accum, s);
-            epilogue(m, act, accum, y + size_t(b) * m.rows, bf16, count, splits, s);
-        }
-        scratch.release();
-    }
-
-    template<class T>
     void multiply(const Mat & m, const __half * x, T * y, int n, int, cudaStream_t s) const {
-        matmul_original(m, x, y, true, sizeof(T) == sizeof(__nv_bfloat16), n, s);
+        const OutMode mode = sizeof(T) == sizeof(__nv_bfloat16) ? OutMode::BF16 : OutMode::F32;
+        matmul_original(m, x, y, true, mode, n, s);
     }
 
-    template<class X, class Y>
-    void project(const Mat & m, const X * x, Y * y, int n, int tile, cudaStream_t s) const {
+    template<class Y>
+    void project_half(const Mat & m, const __half * x, Y * y, int n, int tile, cudaStream_t s) const {
         if (n <= 0) return;
-        const auto [blocks, first] = output_blocks(m);
+        const auto [blocks, first] = output_blocks_of(m);
         if (!first && blocks.rows == m.rows) {
             multiply(m, x, y, n, tile, s);
             return;
@@ -200,17 +175,17 @@ public:
         if (n) activate(m, x, n, out, s);
     }
     void matvec_a8(const Mat & m, const float * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
-        project(m, x, y, n, 8, s);
+        project_a8_dense(m, x, y, OutMode::BF16, n, s);
     }
     void matvec_a8_f32(const Mat & m, const float * x, float * y, int n, cudaStream_t s) const override {
-        project(m, x, y, n, 8, s);
+        project_a8_dense(m, x, y, OutMode::F32, n, s);
     }
     bool gemm_a8_f32(const Mat & m, const float * x, float * y, int n, cudaStream_t s) const override {
-        project(m, x, y, n, 32, s);
+        project_a8_dense(m, x, y, OutMode::F32, n, s);
         return true;
     }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
-        const auto [blocks, first] = output_blocks(m);
+        const auto [blocks, first] = output_blocks_of(m);
         if (!first && blocks.rows == m.rows) {
             dequantize(m, out, s);
             return;
@@ -222,10 +197,10 @@ public:
         scratch.release();
     }
     void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
-        project(m, x, y, n, 8, s);
+        project_half(m, x, y, n, 8, s);
     }
     void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override {
-        project(m, x, y, n, 8, s);
+        project_half(m, x, y, n, 8, s);
     }
 };
 
@@ -238,6 +213,184 @@ void register_fitq() {
 }
 
 } // namespace tqllm::formats
+
+namespace tqllm::fitq {
+namespace {
+
+constexpr size_t align16(size_t n) { return (n + 15u) & ~size_t(15); }
+
+size_t input_sign_bytes_dense(int cols, uint32_t layout) {
+    return block_in(layout) > 1 ? (size_t(cols) + 31) / 32 * 4 : 0;
+}
+
+std::pair<Mat, int> output_blocks_dense(Mat m) {
+    const int block = block_out(m.layout);
+    if (m.type != GGML_FITQ_PLAIN8 || block == 1) return {m, 0};
+    const auto scales = reinterpret_cast<uintptr_t>(m.meta) + sizeof(FitqMat) + input_sign_bytes_dense(m.cols, m.layout);
+    const int first = int((reinterpret_cast<uintptr_t>(m.aux) - scales) / sizeof(__half) % block);
+    m.p = static_cast<const char *>(m.p) - size_t(first) * m.cols;
+    m.aux = static_cast<const __half *>(m.aux) - first;
+    m.rows = (first + m.rows + block - 1) / block * block;
+    return {m, first};
+}
+
+constexpr Mma kMmas[] = {mma_t2, mma_t2p5, mma_t3, mma_t3p5, mma_t4, mma_t5, mma_t6, mma_p8};
+
+bool use_i8_cublas(const Mat & m, int n) {
+    return block_in(m.layout) > 1 && n >= 64 && (m.rows & 3) == 0 && (m.cols & 3) == 0 &&
+           size_t(m.rows) * size_t(m.cols) <= (64ULL << 20);
+}
+
+int i8_chunk_size(int rows, int n) {
+    const size_t max_tok = (64ULL << 20) / std::max<size_t>(1, size_t(rows) * sizeof(int));
+    return std::min(n, std::max(64, int(max_tok)));
+}
+
+size_t act_buf_bytes(int cols, int cap) {
+    return align16(size_t(cap) * act_stride(cols) + size_t(cap) * sizeof(float) +
+                   size_t(cap) * sum_stride(cols) * sizeof(int));
+}
+
+A8Act make_act_view(char * base, int cols, int cap) {
+    const size_t q_bytes = size_t(cap) * act_stride(cols);
+    return {reinterpret_cast<int8_t *>(base),
+            reinterpret_cast<float *>(base + q_bytes),
+            reinterpret_cast<int *>(base + q_bytes + size_t(cap) * sizeof(float))};
+}
+
+A8Act slice_act(const A8Act & a, int cols, int off) {
+    return {a.q + size_t(off) * act_stride(cols), a.amax + off, a.sum + size_t(off) * sum_stride(cols)};
+}
+
+void multiply_dense(const Mat & m, const float * x, void * y, OutMode mode, int n, cudaStream_t s,
+                    void * workspace, const A8Act * shared_act) {
+    const size_t out_elem = (mode == OutMode::F32 || mode == OutMode::BF16AsF32) ? sizeof(float) : sizeof(__nv_bfloat16);
+    auto * y_bytes = static_cast<char *>(y);
+    if (block_in(m.layout) == 1) {
+        const int cap = std::min(n <= 8 ? 8 : 32, n);
+        for (int b = 0; b < n; b += cap)
+            matmul_original(m, x + size_t(b) * m.cols, y_bytes + size_t(b) * m.rows * out_elem,
+                            false, mode, std::min(cap, n - b), s);
+        return;
+    }
+
+    const size_t need = dense_workspace_bytes(m, n, shared_act != nullptr);
+    std::unique_ptr<Scratch> owned;
+    char * ws = static_cast<char *>(workspace);
+    if (!ws && need) {
+        owned = std::make_unique<Scratch>(need, s);
+        ws = owned->as<char>();
+    }
+
+    if (use_i8_cublas(m, n)) {
+        const int cap = i8_chunk_size(m.rows, n);
+        size_t off = 0;
+        auto * w8 = reinterpret_cast<int8_t *>(ws + off);
+        off += align16(size_t(m.rows) * size_t(m.cols));
+        void * lt_ws = ws + off;
+        off += kLtWsBytes;
+        A8Act local_act{};
+        if (!shared_act) {
+            local_act = make_act_view(ws + off, m.cols, cap);
+            off += act_buf_bytes(m.cols, cap);
+        }
+        auto * accum = reinterpret_cast<int *>(ws + off);
+        dequant_s8(m, w8, s);
+        const int ldx = act_stride(m.cols);
+        const size_t code = m.type - GGML_FITQ_T2;
+        for (int b = 0; b < n; b += cap) {
+            const int count = std::min(cap, n - b);
+            A8Act act = shared_act ? slice_act(*shared_act, m.cols, b) : local_act;
+            if (!shared_act) activate(m, x + size_t(b) * m.cols, count, act, s);
+            if (!gemm_i8_cublas(w8, act.q, m.rows, m.cols, ldx, count, accum, lt_ws, kLtWsBytes, s)) {
+                kMmas[code](m, act, count, 32, 1, accum, s);
+            }
+            epilogue_mode(m, act, accum, y_bytes + size_t(b) * m.rows * out_elem, mode, count, 1, s);
+        }
+        if (owned) owned->release();
+        return;
+    }
+
+    const bool plain8 = m.type == GGML_FITQ_PLAIN8;
+    const bool use_p8_gemv = plain8 && n <= 8 && (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0 && (m.cols & 15) == 0;
+    const bool fused_p8 = use_p8_gemv && block_out(m.layout) == 1;
+    const int tile = n <= 8 ? 8 : 32;
+    const int cap = std::min(tile, n);
+    const int splits = use_p8_gemv ? 1 : split_k(m.cols, m.rows, n);
+    size_t off = 0;
+    A8Act local_act{};
+    if (!shared_act) {
+        local_act = make_act_view(ws + off, m.cols, cap);
+        off += act_buf_bytes(m.cols, cap);
+    }
+    auto * accum = fused_p8 ? nullptr : reinterpret_cast<int *>(ws + off);
+    const size_t code = m.type - GGML_FITQ_T2;
+
+    if (use_p8_gemv) {
+        A8Act act = shared_act ? *shared_act : local_act;
+        if (!shared_act) activate(m, x, n, act, s);
+        p8_gemv(m, act, n, accum, y, mode, fused_p8, s);
+        if (!fused_p8) epilogue_mode(m, act, accum, y, mode, n, 1, s);
+    } else {
+        for (int b = 0; b < n; b += cap) {
+            const int count = std::min(cap, n - b);
+            A8Act act = shared_act ? slice_act(*shared_act, m.cols, b) : local_act;
+            if (!shared_act) activate(m, x + size_t(b) * m.cols, count, act, s);
+            kMmas[code](m, act, count, tile, splits, accum, s);
+            epilogue_mode(m, act, accum, y_bytes + size_t(b) * m.rows * out_elem, mode, count, splits, s);
+        }
+    }
+    if (owned) owned->release();
+}
+
+} // namespace
+
+size_t dense_workspace_bytes(const Mat & m, int n, bool has_shared_act) {
+    if (n <= 0 || block_in(m.layout) == 1) return 0;
+    const auto [blocks, first] = output_blocks_dense(m);
+    if (first || blocks.rows != m.rows) return 0;
+    if (use_i8_cublas(m, n)) {
+        const int cap = i8_chunk_size(m.rows, n);
+        return align16(size_t(m.rows) * size_t(m.cols)) + kLtWsBytes +
+               (has_shared_act ? 0 : act_buf_bytes(m.cols, cap)) +
+               align16(size_t(cap) * size_t(m.rows) * sizeof(int));
+    }
+    const bool plain8 = m.type == GGML_FITQ_PLAIN8;
+    const bool use_p8_gemv = plain8 && n <= 8 && (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0 && (m.cols & 15) == 0;
+    const bool fused_p8 = use_p8_gemv && block_out(m.layout) == 1;
+    const int tile = n <= 8 ? 8 : 32;
+    const int cap = std::min(tile, n);
+    const int splits = use_p8_gemv ? 1 : split_k(m.cols, m.rows, n);
+    return (has_shared_act ? 0 : act_buf_bytes(m.cols, cap)) +
+           (fused_p8 ? 0 : align16(size_t(cap) * size_t(m.rows) * size_t(splits) * sizeof(int)));
+}
+
+void project_a8_dense(const Mat & m, const float * x, void * y, OutMode mode, int n, cudaStream_t s,
+                      void * workspace, const A8Act * shared_act) {
+    if (n <= 0) return;
+    const auto [blocks, first] = output_blocks_dense(m);
+    if (!first && blocks.rows == m.rows) {
+        multiply_dense(m, x, y, mode, n, s, workspace, shared_act);
+        return;
+    }
+    const size_t out_elem = (mode == OutMode::F32 || mode == OutMode::BF16AsF32) ? sizeof(float) : sizeof(__nv_bfloat16);
+    const int chunk = std::min(n <= 8 ? 8 : 32, n);
+    const size_t dst_bytes = size_t(m.rows) * out_elem, src_bytes = size_t(blocks.rows) * out_elem;
+    Scratch scratch(size_t(chunk) * src_bytes, s);
+    char * tmp = scratch.as<char>();
+    auto * y_bytes = static_cast<char *>(y);
+    for (int b = 0; b < n; b += chunk) {
+        const int count = std::min(chunk, n - b);
+        A8Act sub{};
+        if (shared_act) sub = slice_act(*shared_act, m.cols, b);
+        multiply_dense(blocks, x + size_t(b) * m.cols, tmp, mode, count, s, nullptr, shared_act ? &sub : nullptr);
+        check_cuda(cudaMemcpy2DAsync(y_bytes + size_t(b) * dst_bytes, dst_bytes, tmp + size_t(first) * out_elem, src_bytes,
+                                     dst_bytes, count, cudaMemcpyDeviceToDevice, s));
+    }
+    scratch.release();
+}
+
+} // namespace tqllm::fitq
 
 namespace tqllm::fitq {
 

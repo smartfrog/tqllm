@@ -34,6 +34,8 @@ public:
     }
 };
 
+enum class OutMode : uint8_t { F32, BF16, BF16AsF32, F16FromBf16 };
+
 using Mma = void (*)(const Mat &, A8Act, int, int, int, int *, cudaStream_t);
 #define TQLLM_FITQ_MMA(code) void mma_##code(const Mat &, A8Act, int tokens, int tile, int splits, int *, cudaStream_t)
 TQLLM_FITQ_MMA(t2);
@@ -46,10 +48,20 @@ TQLLM_FITQ_MMA(t6);
 TQLLM_FITQ_MMA(p8);
 #undef TQLLM_FITQ_MMA
 
+constexpr size_t kLtWsBytes = size_t(4) << 20;
+
+void p8_gemv(const Mat &, A8Act, int tokens, int * accum, void * out, OutMode mode, bool fused_epilogue, cudaStream_t);
+void dequant_s8(const Mat &, int8_t * dst, cudaStream_t);
+bool gemm_i8_cublas(const int8_t * w8, const int8_t * xq, int rows, int cols, int ldx, int tokens,
+                    int * accum, void * ws, size_t ws_bytes, cudaStream_t);
+size_t dense_workspace_bytes(const Mat &, int tokens, bool has_shared_act = false);
+void project_a8_dense(const Mat &, const float * x, void * y, OutMode mode, int tokens, cudaStream_t,
+                      void * workspace = nullptr, const A8Act * shared_act = nullptr);
 void activate(const Mat &, const float *, int tokens, A8Act, cudaStream_t);
 void epilogue(const Mat &, A8Act, const int *, void *, bool bf16, int tokens, int splits, cudaStream_t);
+void epilogue_mode(const Mat &, A8Act, const int *, void *, OutMode mode, int tokens, int splits, cudaStream_t);
 void dequantize(const Mat &, __half *, cudaStream_t);
-void matmul_original(const Mat &, const void * input, void * output, bool half_input, bool bf16_output,
+void matmul_original(const Mat &, const void * input, void * output, bool half_input, OutMode mode,
                      int tokens, cudaStream_t);
 
 // Validates one already repacked slot, with the checkpoint's projection shape.
@@ -72,12 +84,14 @@ struct ExpertOutput {
 };
 
 size_t expert_a8_bytes(int cols, int assignments, bool paired);
+size_t expert_extra_bytes(int rows, int cols, const ExpertRoutes & routes, bool paired);
 A8Act expert_a8_view(void * workspace, int cols, int rows);
 void expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const ExpertRoutes & routes,
                       ExpertOutput eg, ExpertOutput eu, bool bf16, cudaStream_t s, void * workspace = nullptr,
-                      A8Act shared = {});
+                      A8Act shared = {}, void * extra_workspace = nullptr);
 void expert_down_a8(const Mat & d, int rows, const __half * x, const ExpertRoutes & routes,
-                    ExpertOutput ed, bool bf16, cudaStream_t s, void * workspace = nullptr);
+                    ExpertOutput ed, bool bf16, cudaStream_t s, void * workspace = nullptr,
+                    void * extra_workspace = nullptr);
 void expert_project_h(const Mat & m, int rows, const __half * x, const ExpertRoutes & routes,
                       __nv_bfloat16 * y, bool per_assignment, cudaStream_t s);
 

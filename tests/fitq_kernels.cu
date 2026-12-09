@@ -172,6 +172,21 @@ void check_dense(const Dense & d, const Payload & p, std::span<const uint8_t> q,
             const auto wide = out.read(size_t(n) * m.rows);
             check(std::equal(wide.begin(), wide.end(), one.begin()), name + ": width-dependent result");
         }
+        if (widths >= 32) {
+            const int big = 65;
+            std::vector<float> x65(size_t(big) * m.cols);
+            for (int i = 0; i < big; ++i)
+                std::copy_n(x.data() + size_t(i % widths) * m.cols, m.cols, x65.data() + size_t(i) * m.cols);
+            Device<float> in65(x65.size()), out65(size_t(big) * m.rows);
+            in65.put(x65);
+            check(d.format.gemm_a8_f32(m, in65.get(), out65.get(), big, nullptr), name + " GEMM-65 dispatch");
+            const auto wide65 = out65.read(size_t(big) * m.rows);
+            for (int i = 0; i < big; ++i) {
+                const auto got = std::span(wide65).subspan(size_t(i) * m.rows, m.rows);
+                const auto exp = std::span(one).subspan(size_t(i % widths) * m.rows, m.rows);
+                check(std::equal(got.begin(), got.end(), exp.begin()), name + ": width-65 int8 GEMM differs");
+            }
+        }
         const auto last = x.subspan(size_t(widths - 1) * m.cols, m.cols);
         auto ref = reference(p, q, activate_cpu(last, 1 << p.hdr.rot_in_log2, p.signs), m.rows, m.cols, neg);
         require_relative(std::span(one).last(m.rows), ref, 7e-7, name + " GEMM", &gemm_rel);

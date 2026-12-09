@@ -373,6 +373,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             Device<float> qkvB(size_t(n) * channels), zB(size_t(n) * vh * sd), aB(size_t(n) * vh), bB(aB.count), roB(zB.count), gB(zB.count);
             {
                 const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, const_cast<__half *>(attn_h));
+                const FnSharedA8 shared_a8(cp, pf + "attn_qkv.weight", pf + "attn_gate.weight",
+                                           mixed.p, h, channels, vh * sd, n);
                 if (!cp.project_k6h_pair(pf + "attn_qkv.weight", pf + "attn_gate.weight", mixed.p, qkvB.p, zB.p, h, channels, vh * sd, n) &&
                     !cp.project_u4h_pair(pf + "attn_qkv.weight", pf + "attn_gate.weight", mixed.p, qkvB.p, zB.p, h, channels, vh * sd, n)) {
                     cp.project(pf + "attn_qkv.weight", mixed.p, qkvB.p, h, channels, n);

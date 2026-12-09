@@ -6,13 +6,13 @@
 namespace tqllm::fitq {
 namespace {
 
-constexpr int expert_tile = 32, row_tile = 128;
+constexpr int expert_tile = 64, ep_chunk = 32, row_tile = 128;
 
-__device__ const FitqSlot & slot_header(const Mat & bank, int slot) {
+__device__ __forceinline__ const FitqSlot & slot_header(const Mat & bank, int slot) {
     return *reinterpret_cast<const FitqSlot *>(static_cast<const char *>(bank.p) + size_t(slot) * bank.layout);
 }
 
-__device__ Mat slot_matrix(const FitqSlot & h) {
+__device__ __forceinline__ Mat slot_matrix(const FitqSlot & h) {
     const auto * scales = in_signs(h) + h.sign_bytes;
     const size_t stream = fitq_stream_offset(h, true);
     Mat m;
@@ -23,174 +23,567 @@ __device__ Mat slot_matrix(const FitqSlot & h) {
     return m;
 }
 
-__device__ float rotation_gain(int log2) {
+__device__ __forceinline__ float rotation_gain(int log2) {
     // Multiplying by a power of two preserves the rounded sqrt(1/2) exactly.
     return ldexpf(log2 % 2 ? 0.7071067811865475f : 1.f, -(log2 / 2));
 }
 
-template<class T>
-__global__ void fitq_expert_act_k(Mat gate, Mat up, const T * input, ExpertRoutes routes, bool per_assignment,
-                                  A8Act gate_act, A8Act up_act) {
-    extern __shared__ float x[];
-    __shared__ float maxima[8];
-    int assignment = blockIdx.x, slot;
-    if (routes.counts) {
-        slot = blockIdx.y;
-        if (assignment >= routes.counts[slot]) return;
-        assignment = routes.assignments[size_t(slot) * routes.list_stride + assignment];
-    } else {
-        slot = routes.slots[assignment];
-        if (slot < 0) return;
+int decode_splits(int rows, int cols, int assignments, int projections) {
+    return (cols >= 1024 && assignments * ((rows + 31) / 32) * projections <= 512) ? 2 : 1;
+}
+
+int max_grouped_tiles(const ExpertRoutes & routes) {
+    return (routes.size() + expert_tile - 1) / expert_tile + routes.slot_count;
+}
+
+// Compact active tiles and active (assignment, slot) pairs for grouped prefill.
+// Avoids launching up to ~90% empty CTAs when one hot expert inflates list_stride.
+__global__ void fitq_build_tiles_k(ExpertRoutes routes, int2 * tiles, int * tile_count,
+                                   int2 * active_assigns, int * active_count) {
+    const int slot = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (slot >= routes.slot_count) return;
+    const int n = routes.counts[slot];
+    if (n <= 0) return;
+    const int nt = (n + expert_tile - 1) / expert_tile;
+    const int base_tile = atomicAdd(tile_count, nt);
+    for (int i = 0; i < nt; ++i) tiles[base_tile + i] = make_int2(slot, i * expert_tile);
+    if (active_assigns) {
+        const int base_a = atomicAdd(active_count, n);
+        const int * src = routes.assignments + size_t(slot) * routes.list_stride;
+        for (int i = 0; i < n; ++i) active_assigns[base_a + i] = make_int2(src[i], slot);
     }
+}
+
+template<class T>
+__global__ void fitq_expert_act_flat_k(Mat gate, Mat up, const T * input, ExpertRoutes routes, bool per_assignment,
+                                       A8Act gate_act, A8Act up_act) {
+    extern __shared__ __align__(16) float x[];
+    __shared__ float maxima[8];
+    const int assignment = int(blockIdx.x);
+    const int slot = routes.slots[assignment];
+    if (slot < 0) return;
     const auto & h = slot_header(blockIdx.z ? up : gate, slot);
     const int row = per_assignment ? assignment : assignment / routes.topk;
     activate_row(input + size_t(row) * gate.cols, gate.cols, in_signs(h), 1 << h.rot_in_log2,
                  rotation_gain(h.rot_in_log2), blockIdx.z ? up_act : gate_act, assignment, x, maxima);
 }
 
-// Each warp produces a 16-row stripe. The packed weight registers are reused
-// for all the MMA columns in the tile before advancing in K.
-template<int Code, int Columns>
-__device__ __noinline__ void expert_dot(const Mat & m, A8Act act, const int * assignments, int count,
-                                        int row0, int * dots) {
-    const int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
-    const int words = act_stride(m.cols) / 4;
-    const auto * x = reinterpret_cast<const uint32_t *>(act.q);
-    for (int rb = row0 + 16 * (threadIdx.x / 32); rb < min(row0 + row_tile, m.rows); rb += 64) {
-        const int row = rb + g;
-        int sums[Columns / 8][4] = {};
-        for (int col = 4 * t; col < words * 4; col += 32) {
-            const uint32_t a0 = signed_weight4<Code>(m, row, col);
-            const uint32_t a1 = signed_weight4<Code>(m, row + 8, col);
-            const uint32_t a2 = signed_weight4<Code>(m, row, col + 16);
-            const uint32_t a3 = signed_weight4<Code>(m, row + 8, col + 16);
-            #pragma unroll
-            for (int j = 0; j < Columns / 8; ++j) {
-                const int c = j * 8 + g;
-                const size_t at = size_t(assignments[c]) * words + col / 4;
-                const uint32_t b0 = c < count ? x[at] : 0;
-                const uint32_t b1 = c < count ? x[at + 4] : 0;
-                tqllm_dev::mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
+template<class T>
+__global__ void fitq_expert_act_compact_k(Mat gate, Mat up, const T * input, const int2 * active_assigns,
+                                          const int * active_count, int topk, bool per_assignment,
+                                          A8Act gate_act, A8Act up_act) {
+    extern __shared__ __align__(16) float x[];
+    __shared__ float maxima[8];
+    const int idx = int(blockIdx.x);
+    if (idx >= *active_count) return;
+    const int2 pair = active_assigns[idx];
+    const int assignment = pair.x, slot = pair.y;
+    const auto & h = slot_header(blockIdx.z ? up : gate, slot);
+    const int row = per_assignment ? assignment : assignment / topk;
+    activate_row(input + size_t(row) * gate.cols, gate.cols, in_signs(h), 1 << h.rot_in_log2,
+                 rotation_gain(h.rot_in_log2), blockIdx.z ? up_act : gate_act, assignment, x, maxima);
+}
+
+// ---- Flat decode path (routes.counts == nullptr, 1 assignment per x-block) ----
+// 256 threads = 2 row-tiles (32 rows) x 4 K-warps; grid splits K when SM occupancy needs it.
+// Uses WarpTileDecoder<Code> + __dp4a (2 int accumulators per lane, 0 spills, 100% coalesced).
+template<int Code>
+__device__ __forceinline__ void decode_dot_warp(const Mat & m, const uint32_t * __restrict__ x_row,
+                                                int row0, int k0, int k1, uint32_t kp, uint32_t lane,
+                                                int & acc_lo, int & acc_hi) {
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    if constexpr (Code == 7) {
+        const auto * w = static_cast<const uint32_t *>(m.p);
+        const size_t w_stride = size_t(m.cols) >> 2;
+        const int r0 = row0 + int(g), r1 = r0 + 8;
+        for (int k = k0 + int(kp); k < k1; k += 4) {
+            const int col = (k << 5) + int(4u * t);
+            const size_t c4 = size_t(col) >> 2;
+            const uint32_t x0 = __ldg(x_row + c4);
+            const uint32_t x1 = __ldg(x_row + c4 + 4);
+            if (col < m.cols) {
+                acc_lo = __dp4a(int(__ldg(w + size_t(r0) * w_stride + c4) ^ 0x80808080u), int(x0), acc_lo);
+                acc_hi = __dp4a(int(__ldg(w + size_t(r1) * w_stride + c4) ^ 0x80808080u), int(x0), acc_hi);
+            }
+            if (col + 16 < m.cols) {
+                acc_lo = __dp4a(int(__ldg(w + size_t(r0) * w_stride + c4 + 4) ^ 0x80808080u), int(x1), acc_lo);
+                acc_hi = __dp4a(int(__ldg(w + size_t(r1) * w_stride + c4 + 4) ^ 0x80808080u), int(x1), acc_hi);
             }
         }
-        #pragma unroll
-        for (int j = 0; j < Columns / 8; ++j) {
-            const int c = j * 8 + 2 * t;
-            int * dest = dots + c * row_tile + row - row0;
-            if (c < count) { dest[0] = sums[j][0]; dest[8] = sums[j][2]; }
-            if (c + 1 < count) { dest[row_tile] = sums[j][1]; dest[row_tile + 8] = sums[j][3]; }
+    } else {
+        const WarpTileDecoder<Code> dec(lane);
+        const uint32_t nt = uint32_t(m.rows) >> 4;
+        const uint32_t kt_total = uint32_t(m.cols) >> 4;
+        constexpr uint32_t tw = uint32_t(tile_words<Code>);
+        const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
+        const size_t k_tile_stride = size_t(nt) * tw;
+        const uint32_t row_tile = uint32_t(row0) >> 4;
+        const bool aligned_k = (m.cols & 31) == 0;
+
+        const int total_k = k1 - k0;
+        const int full_k = total_k >> 2;
+        for (int it = 0; it < full_k; ++it) {
+            const int k = k0 + (it << 2) + int(kp);
+            const uint32_t kt0 = uint32_t(k) << 1;
+            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
+            uint32_t a0, a1, a2, a3;
+            dec.decode_tile(tile0, lane, a0, a1);
+            const bool has_hi = aligned_k || (kt0 + 1u < kt_total);
+            dec.decode_tile(has_hi ? (tile0 + k_tile_stride) : tile0, lane, a2, a3);
+            if (!has_hi) { a2 = 0u; a3 = 0u; }
+            const size_t c4 = size_t(k << 3) + t;
+            const uint32_t x0 = __ldg(x_row + c4);
+            const uint32_t x1 = __ldg(x_row + c4 + 4);
+            acc_lo = __dp4a(int(a0), int(x0), acc_lo);
+            acc_lo = __dp4a(int(a2), int(x1), acc_lo);
+            acc_hi = __dp4a(int(a1), int(x0), acc_hi);
+            acc_hi = __dp4a(int(a3), int(x1), acc_hi);
+        }
+        if (total_k & 3) {
+            const int k = k0 + (full_k << 2) + int(kp);
+            const bool ok = k < k1;
+            const int sk = ok ? k : k0;
+            const uint32_t kt0 = uint32_t(sk) << 1;
+            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
+            uint32_t a0, a1, a2, a3;
+            dec.decode_tile(tile0, lane, a0, a1);
+            const bool has_hi = aligned_k || (kt0 + 1u < kt_total);
+            dec.decode_tile(has_hi ? (tile0 + k_tile_stride) : tile0, lane, a2, a3);
+            if (!has_hi) { a2 = 0u; a3 = 0u; }
+            if (ok) {
+                const size_t c4 = size_t(sk << 3) + t;
+                const uint32_t x0 = __ldg(x_row + c4);
+                const uint32_t x1 = __ldg(x_row + c4 + 4);
+                acc_lo = __dp4a(int(a0), int(x0), acc_lo);
+                acc_lo = __dp4a(int(a2), int(x1), acc_lo);
+                acc_hi = __dp4a(int(a1), int(x0), acc_hi);
+                acc_hi = __dp4a(int(a3), int(x1), acc_hi);
+            }
         }
     }
 }
 
-template<int Columns>
-__global__ void fitq_expert_project_k(Mat gate, Mat up, ExpertRoutes routes, A8Act gate_act, A8Act up_act,
-                                      ExpertOutput gate_out, ExpertOutput up_out, bool bf16, bool shared) {
-    constexpr bool grouped = Columns == expert_tile;
-    int slot, count, first;
-    if constexpr (grouped) {
-        const int tiles = (routes.list_stride + expert_tile - 1) / expert_tile;
-        slot = blockIdx.x / tiles;
-        first = (blockIdx.x % tiles) * expert_tile;
-        count = min(expert_tile, routes.counts[slot] - first);
-        if (count <= 0) return;
-    } else {
-        first = blockIdx.x;
-        slot = routes.slots[first];
-        if (slot < 0) return;
-        count = 1;
+__global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
+    Mat gate, Mat up, ExpertRoutes routes, A8Act gate_act, A8Act up_act,
+    int * __restrict__ dots_buf, int splits, bool shared) {
+    const int assign = int(blockIdx.x);
+    const int slot = routes.slots[assign];
+    if (slot < 0) return;
+
+    const int proj = int(blockIdx.z) / splits;
+    const int split = int(blockIdx.z) % splits;
+    const auto & h = slot_header(proj ? up : gate, slot);
+    const auto m = slot_matrix(h);
+    const auto act = proj ? up_act : gate_act;
+
+    const uint32_t lane = uint32_t(threadIdx.x) & 31u;
+    const uint32_t warp = uint32_t(threadIdx.x) >> 5;
+    const uint32_t rt = warp >> 2, kp = warp & 3u;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+
+    const int row0 = int(blockIdx.y) * 32 + int(rt) * 16;
+    const int safe_row0 = min(row0, m.rows - 16);
+    const int words = act_stride(m.cols) >> 2;
+    const int steps = words >> 3;
+    const int k0 = steps * split / splits;
+    const int k1 = steps * (split + 1) / splits;
+    const int x_idx = shared ? (assign / routes.topk) : assign;
+    const uint32_t * x_row = reinterpret_cast<const uint32_t *>(act.q) + size_t(x_idx) * words;
+
+    int acc_lo = 0, acc_hi = 0;
+    switch (h.code) {
+        case 0: decode_dot_warp<0>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 1: decode_dot_warp<1>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 2: decode_dot_warp<2>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 3: decode_dot_warp<3>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 4: decode_dot_warp<4>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 5: decode_dot_warp<5>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 6: decode_dot_warp<6>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 7: decode_dot_warp<7>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        default: asm("trap;"); return;
     }
+
+    // Sum the 4 t-lanes within each 8-row group
+    acc_lo += __shfl_xor_sync(0xffffffffu, acc_lo, 1);
+    acc_lo += __shfl_xor_sync(0xffffffffu, acc_lo, 2);
+    acc_hi += __shfl_xor_sync(0xffffffffu, acc_hi, 1);
+    acc_hi += __shfl_xor_sync(0xffffffffu, acc_hi, 2);
+
+    // Reduce across the 4 K-warps via tiny shared memory (512 bytes)
+    __shared__ int red[2][4][16];
+    if (t == 0u) {
+        red[rt][kp][g] = acc_lo;
+        red[rt][kp][g + 8u] = acc_hi;
+    }
+    __syncthreads();
+
+    if (kp == 0u && row0 < m.rows && lane < 16u) {
+        const int sum = red[rt][0][lane] + red[rt][1][lane] + red[rt][2][lane] + red[rt][3][lane];
+        const size_t total_a = size_t(routes.tokens) * size_t(routes.topk);
+        const size_t stride_proj = size_t(splits) * total_a * m.rows;
+        const size_t stride_split = total_a * m.rows;
+        dots_buf[size_t(proj) * stride_proj + size_t(split) * stride_split + size_t(assign) * m.rows + row0 + int(lane)] = sum;
+    }
+}
+
+// Register-shuffle epilogue for flat decode: 1 warp = 128 rows (1 complete output rotation block).
+// Zero shared memory, zero CTA barriers.
+__global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
+    Mat gate, Mat up, ExpertRoutes routes, A8Act gate_act, A8Act up_act,
+    const int * __restrict__ dots_buf, ExpertOutput gate_out, ExpertOutput up_out,
+    int splits, bool bf16, bool shared) {
+    const int assign = int(blockIdx.x);
+    const int slot = routes.slots[assign];
+    if (slot < 0) return;
+
+    const int proj = int(blockIdx.z);
+    const auto & h = slot_header(proj ? up : gate, slot);
+    const auto m = slot_matrix(h);
+    const auto act = proj ? up_act : gate_act;
+    const auto out = proj ? up_out : gate_out;
+    const int row0 = int(blockIdx.y) * row_tile;
+    if (row0 >= m.rows) return;
+
+    const int lane = threadIdx.x & 31;
+    const int x_idx = shared ? (assign / routes.topk) : assign;
+    int total = 0;
+    if (h.code != 7) {
+        const int ns = sum_stride(m.cols);
+        const int * sptr = act.sum + size_t(x_idx) * ns;
+        for (int i = lane; i < ns; i += 32) total += __ldg(sptr + i);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) total += __shfl_xor_sync(0xffffffffu, total, off);
+    }
+
+    const float step = __fdiv_rn(__ldg(act.amax + x_idx), 127.f);
+    const int block = 1 << h.rot_out_log2;
+    const float gain = rotation_gain(h.rot_out_log2);
+    const auto * scale = static_cast<const __half *>(m.aux);
+    const size_t total_a = size_t(routes.tokens) * size_t(routes.topk);
+    const size_t stride_proj = size_t(splits) * total_a * m.rows;
+    const size_t stride_split = total_a * m.rows;
+    const size_t base_dots = size_t(proj) * stride_proj + size_t(assign) * m.rows;
+    const int r0 = row0 + (lane << 2);
+
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+    if (r0 + 3 < m.rows) {
+        int acc[4] = {0, 0, 0, 0};
+        for (int z = 0; z < splits; ++z) {
+            const int4 a4 = *reinterpret_cast<const int4 *>(dots_buf + base_dots + size_t(z) * stride_split + r0);
+            acc[0] += a4.x; acc[1] += a4.y; acc[2] += a4.z; acc[3] += a4.w;
+        }
+        if (out.dots) {
+            *reinterpret_cast<int4 *>(out.dots + size_t(assign) * m.rows + r0) =
+                make_int4(acc[0], acc[1], acc[2], acc[3]);
+        }
+        const uint2 sc2 = *reinterpret_cast<const uint2 *>(scale + r0);
+        const __half2 h0 = *reinterpret_cast<const __half2 *>(&sc2.x);
+        const __half2 h1 = *reinterpret_cast<const __half2 *>(&sc2.y);
+        const float sc[4] = {__low2float(h0), __high2float(h0), __low2float(h1), __high2float(h1)};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(scaled_dot(h, acc[i], total, step, sc[i]), gain);
+    }
+
+    if (block > 1) fwht_warp_le128(v[0], v[1], v[2], v[3], lane, block);
+
+    if (r0 + 3 < m.rows) {
+        const uint8_t * signs = out_signs(h);
+        if (block > 1) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = signed_value(v[i], signs, r0 + i);
+        }
+        const size_t dst = size_t(assign) * m.rows + r0;
+        if (bf16) {
+            __nv_bfloat162 b0(__float2bfloat16_rn(v[0]), __float2bfloat16_rn(v[1]));
+            __nv_bfloat162 b1(__float2bfloat16_rn(v[2]), __float2bfloat16_rn(v[3]));
+            uint2 u;
+            u.x = *reinterpret_cast<const uint32_t *>(&b0);
+            u.y = *reinterpret_cast<const uint32_t *>(&b1);
+            *reinterpret_cast<uint2 *>(static_cast<__nv_bfloat16 *>(out.values) + dst) = u;
+        } else {
+            *reinterpret_cast<float4 *>(static_cast<float *>(out.values) + dst) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+    }
+}
+
+// ---- Grouped prefill path (routes.counts != nullptr, compact 64-column tiles) ----
+// 256 threads (8 warps) = 128 output rows (1 warp per 16-row tile, single pass over K).
+// Only 16 KB smem (reused across the two 32-column epilogue halves); register-shuffle FWHT-128.
+template<int Code>
+__device__ __forceinline__ void grouped_mma_warp(const Mat & m, A8Act act, const int * inputs, int count,
+                                                 int rb, uint32_t lane, int (&sums)[expert_tile / 8][4]) {
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const int words = act_stride(m.cols) >> 2;
+    const int steps = words >> 3;
+    const auto * x = reinterpret_cast<const uint32_t *>(act.q);
+
+    // Precompute input row base pointers for all 8 column groups (each lane g owns 1 column per group)
+    const uint32_t * x_col[expert_tile / 8];
+    #pragma unroll
+    for (int j = 0; j < expert_tile / 8; ++j) {
+        const int c = j * 8 + int(g);
+        x_col[j] = c < count ? (x + size_t(inputs[c]) * words + t) : nullptr;
+    }
+
+    if constexpr (Code == 7) {
+        const auto * w = static_cast<const uint32_t *>(m.p);
+        const size_t w_stride = size_t(m.cols) >> 2;
+        const int row = rb + int(g);
+        for (int k = 0; k < steps; ++k) {
+            const int col = (k << 5) + int(4u * t);
+            const size_t c4 = size_t(col) >> 2;
+            const uint32_t a0 = col < m.cols ? (__ldg(w + size_t(row) * w_stride + c4) ^ 0x80808080u) : 0u;
+            const uint32_t a1 = col < m.cols ? (__ldg(w + size_t(row + 8) * w_stride + c4) ^ 0x80808080u) : 0u;
+            const uint32_t a2 = col + 16 < m.cols ? (__ldg(w + size_t(row) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
+            const uint32_t a3 = col + 16 < m.cols ? (__ldg(w + size_t(row + 8) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
+            #pragma unroll
+            for (int j = 0; j < expert_tile / 8; ++j) {
+                const uint32_t b0 = x_col[j] ? __ldg(x_col[j] + (k << 3)) : 0u;
+                const uint32_t b1 = x_col[j] ? __ldg(x_col[j] + (k << 3) + 4) : 0u;
+                tqllm_dev::mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
+            }
+        }
+    } else {
+        const WarpTileDecoder<Code> dec(lane);
+        const uint32_t nt = uint32_t(m.rows) >> 4;
+        const uint32_t kt_total = uint32_t(m.cols) >> 4;
+        constexpr uint32_t tw = uint32_t(tile_words<Code>);
+        const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
+        const size_t k_tile_stride = size_t(nt) * tw;
+        const uint32_t row_tile = uint32_t(rb) >> 4;
+        const bool aligned_k = (m.cols & 31) == 0;
+
+        for (int k = 0; k < steps; ++k) {
+            const uint32_t kt0 = uint32_t(k) << 1;
+            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
+            uint32_t a0, a1, a2, a3;
+            dec.decode_tile(tile0, lane, a0, a1);
+            const bool has_hi = aligned_k || (kt0 + 1u < kt_total);
+            dec.decode_tile(has_hi ? (tile0 + k_tile_stride) : tile0, lane, a2, a3);
+            if (!has_hi) { a2 = 0u; a3 = 0u; }
+            #pragma unroll
+            for (int j = 0; j < expert_tile / 8; ++j) {
+                const uint32_t b0 = x_col[j] ? __ldg(x_col[j] + (k << 3)) : 0u;
+                const uint32_t b1 = x_col[j] ? __ldg(x_col[j] + (k << 3) + 4) : 0u;
+                tqllm_dev::mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) fitq_expert_prefill_k(
+    Mat gate, Mat up, ExpertRoutes routes, const int2 * __restrict__ tiles, const int * __restrict__ tile_count,
+    A8Act gate_act, A8Act up_act, ExpertOutput gate_out, ExpertOutput up_out, bool bf16, bool shared) {
+    const int tile_idx = int(blockIdx.x);
+    if (tile_idx >= *tile_count) return;
+    const int2 tile = tiles[tile_idx];
+    const int slot = tile.x, first = tile.y;
+    const int count = min(expert_tile, routes.counts[slot] - first);
+    if (count <= 0) return;
+
     const auto & h = slot_header(blockIdx.z ? up : gate, slot);
     const auto m = slot_matrix(h);
     const auto act = blockIdx.z ? up_act : gate_act;
     const auto out = blockIdx.z ? up_out : gate_out;
-    const int row0 = blockIdx.y * row_tile, row = row0 + threadIdx.x;
-    __shared__ int assignments[Columns], inputs[Columns], totals[Columns], dots[Columns * row_tile];
-    __shared__ float steps[Columns], rotated[Columns * row_tile];
-    if (threadIdx.x < Columns) {
-        const int c = threadIdx.x;
+    const int row0 = int(blockIdx.y) * row_tile;
+    if (row0 >= m.rows) return;
+
+    __shared__ int assignments[expert_tile], inputs[expert_tile], totals[expert_tile];
+    __shared__ float steps[expert_tile];
+    __shared__ int dots_sm[ep_chunk * row_tile];  // 16 KB (reused across the 2 halves of 32 columns)
+
+    if (threadIdx.x < expert_tile) {
+        const int c = int(threadIdx.x);
         int a = 0, x = 0;
         if (c < count) {
-            a = grouped ? routes.assignments[size_t(slot) * routes.list_stride + first + c] : first;
+            a = routes.assignments[size_t(slot) * routes.list_stride + first + c];
             x = shared ? a / routes.topk : a;
             int total = 0;
-            for (int i = 0; i < sum_stride(m.cols); ++i) total += act.sum[size_t(x) * sum_stride(m.cols) + i];
+            if (h.code != 7) {
+                const int ns = sum_stride(m.cols);
+                const int * sptr = act.sum + size_t(x) * ns;
+                for (int i = 0; i < ns; ++i) total += __ldg(sptr + i);
+            }
             totals[c] = total;
-            steps[c] = __fdiv_rn(act.amax[x], 127.f);
+            steps[c] = __fdiv_rn(__ldg(act.amax + x), 127.f);
         }
         assignments[c] = a;
         inputs[c] = x;
     }
     __syncthreads();
+
+    const uint32_t lane = uint32_t(threadIdx.x) & 31u;
+    const uint32_t warp = uint32_t(threadIdx.x) >> 5;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const int rb = row0 + int(warp) * 16;
+
+    const int safe_rb = min(rb, m.rows - 16);
+    int sums[expert_tile / 8][4] = {};
     switch (h.code) {
-        case 0: expert_dot<0, Columns>(m, act, inputs, count, row0, dots); break;
-        case 1: expert_dot<1, Columns>(m, act, inputs, count, row0, dots); break;
-        case 2: expert_dot<2, Columns>(m, act, inputs, count, row0, dots); break;
-        case 3: expert_dot<3, Columns>(m, act, inputs, count, row0, dots); break;
-        case 4: expert_dot<4, Columns>(m, act, inputs, count, row0, dots); break;
-        case 5: expert_dot<5, Columns>(m, act, inputs, count, row0, dots); break;
-        case 6: expert_dot<6, Columns>(m, act, inputs, count, row0, dots); break;
-        case 7: expert_dot<7, Columns>(m, act, inputs, count, row0, dots); break;
+        case 0: grouped_mma_warp<0>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 1: grouped_mma_warp<1>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 2: grouped_mma_warp<2>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 3: grouped_mma_warp<3>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 4: grouped_mma_warp<4>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 5: grouped_mma_warp<5>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 6: grouped_mma_warp<6>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 7: grouped_mma_warp<7>(m, act, inputs, count, safe_rb, lane, sums); break;
         default: asm("trap;"); return;
     }
-    __syncthreads();
 
     const int block = 1 << h.rot_out_log2;
     const float gain = rotation_gain(h.rot_out_log2);
-    const float scale = row < m.rows ? __half2float(static_cast<const __half *>(m.aux)[row]) : 0;
-    for (int c = 0; c < count; ++c) {
-        const int i = c * row_tile + threadIdx.x;
-        float y = 0;
-        if (row < m.rows) {
-            const int dot = dots[i];
-            if (out.dots) out.dots[size_t(assignments[c]) * m.rows + row] = dot;
-            y = __fmul_rn(scaled_dot(h, dot, totals[c], steps[c], scale), gain);
-        }
-        rotated[i] = y;
+    const auto * scale = static_cast<const __half *>(m.aux);
+    const uint8_t * signs = out_signs(h);
+    const int r0 = row0 + (int(lane) << 2);
+    float sc[4] = {0.f, 0.f, 0.f, 0.f};
+    if (r0 + 3 < m.rows) {
+        const uint2 sc2 = *reinterpret_cast<const uint2 *>(scale + r0);
+        const __half2 h0 = *reinterpret_cast<const __half2 *>(&sc2.x);
+        const __half2 h1 = *reinterpret_cast<const __half2 *>(&sc2.y);
+        sc[0] = __low2float(h0); sc[1] = __high2float(h0);
+        sc[2] = __low2float(h1); sc[3] = __high2float(h1);
     }
-    __syncthreads();
-    fwht(rotated, count * row_tile, block);
-    if (row >= m.rows) return;
-    for (int c = 0; c < count; ++c) {
-        const float y = rotated[c * row_tile + threadIdx.x];
-        const float value = block == 1 ? y : signed_value(y, out_signs(h), row);
-        const size_t i = size_t(assignments[c]) * m.rows + row;
-        if (bf16) static_cast<__nv_bfloat16 *>(out.values)[i] = __float2bfloat16_rn(value);
-        else static_cast<float *>(out.values)[i] = value;
+
+    // Epilogue in halves of 32 columns, reusing dots_sm (16 KB) with register-shuffle FWHT-128.
+    #pragma unroll
+    for (int half = 0; half < expert_tile / ep_chunk; ++half) {
+        const int c_off = half * ep_chunk;
+        const int c_lim = min(ep_chunk, count - c_off);
+        if (c_lim <= 0) break;
+        if (half > 0) __syncthreads();
+        if (rb < m.rows) {
+            #pragma unroll
+            for (int j = 0; j < ep_chunk / 8; ++j) {
+                const int c = j * 8 + int(2u * t);
+                const int local_r = int(warp) * 16 + int(g);
+                int * dest = dots_sm + c * row_tile + local_r;
+                if (c < c_lim) { dest[0] = sums[half * (ep_chunk / 8) + j][0]; dest[8] = sums[half * (ep_chunk / 8) + j][2]; }
+                if (c + 1 < c_lim) { dest[row_tile] = sums[half * (ep_chunk / 8) + j][1]; dest[row_tile + 8] = sums[half * (ep_chunk / 8) + j][3]; }
+            }
+        }
+        __syncthreads();
+
+        const int c_iters = (c_lim + 7) >> 3;
+        for (int it = 0; it < c_iters; ++it) {
+            const int c = (it << 3) + int(warp);
+            const bool c_ok = c < c_lim;
+            const int safe_c = c_ok ? c : 0;
+            const int cg = c_off + safe_c;
+            const int assign = assignments[cg];
+            const int total = totals[cg];
+            const float step = steps[cg];
+            float v[4] = {0.f, 0.f, 0.f, 0.f};
+            if (r0 + 3 < m.rows) {
+                const int4 d4 = *reinterpret_cast<const int4 *>(dots_sm + safe_c * row_tile + (int(lane) << 2));
+                if (c_ok && out.dots) *reinterpret_cast<int4 *>(out.dots + size_t(assign) * m.rows + r0) = d4;
+                v[0] = __fmul_rn(scaled_dot(h, d4.x, total, step, sc[0]), gain);
+                v[1] = __fmul_rn(scaled_dot(h, d4.y, total, step, sc[1]), gain);
+                v[2] = __fmul_rn(scaled_dot(h, d4.z, total, step, sc[2]), gain);
+                v[3] = __fmul_rn(scaled_dot(h, d4.w, total, step, sc[3]), gain);
+            }
+            if (block > 1) fwht_warp_le128(v[0], v[1], v[2], v[3], int(lane), block);
+            if (c_ok && r0 + 3 < m.rows) {
+                if (block > 1) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) v[i] = signed_value(v[i], signs, r0 + i);
+                }
+                const size_t dst = size_t(assign) * m.rows + r0;
+                if (bf16) {
+                    __nv_bfloat162 b0(__float2bfloat16_rn(v[0]), __float2bfloat16_rn(v[1]));
+                    __nv_bfloat162 b1(__float2bfloat16_rn(v[2]), __float2bfloat16_rn(v[3]));
+                    uint2 u;
+                    u.x = *reinterpret_cast<const uint32_t *>(&b0);
+                    u.y = *reinterpret_cast<const uint32_t *>(&b1);
+                    *reinterpret_cast<uint2 *>(static_cast<__nv_bfloat16 *>(out.values) + dst) = u;
+                } else {
+                    *reinterpret_cast<float4 *>(static_cast<float *>(out.values) + dst) = make_float4(v[0], v[1], v[2], v[3]);
+                }
+            }
+        }
     }
 }
 
 template<class T>
 void project(const Mat & gate, const Mat & up, int rows, const T * input, const ExpertRoutes & routes,
-             ExpertOutput eg, ExpertOutput eu, bool bf16, bool per_assignment, cudaStream_t s, void * workspace, A8Act shared) {
+             ExpertOutput eg, ExpertOutput eu, bool bf16, bool per_assignment, cudaStream_t s,
+             void * workspace, A8Act shared, void * extra_workspace) {
     if (routes.size() <= 0 || (routes.counts && routes.list_stride <= 0)) return;
     const int projections = up.p ? 2 : 1;
     const int a = routes.size(), cols = gate.cols;
-    std::optional<Scratch> storage;
+    std::optional<Scratch> act_storage, extra_storage;
     auto g = shared, u = shared;
-    if (!shared.q) {
-        const size_t act_bytes = expert_a8_bytes(cols, a, false);
-        if (!workspace) workspace = storage.emplace(projections * act_bytes, s).as<int8_t>();
-        g = expert_a8_view(workspace, cols, a);
-        if (up.p) u = expert_a8_view(static_cast<char *>(workspace) + act_bytes, cols, a);
-        const dim3 act_grid(routes.counts ? routes.list_stride : a, routes.counts ? routes.slot_count : 1, projections);
-        fitq_expert_act_k<<<act_grid, 256, size_t(cols) * sizeof(float), s>>>(gate, up, input, routes, per_assignment, g, u);
+
+    if (routes.counts) {
+        const size_t need_extra = expert_extra_bytes(rows, cols, routes, up.p != nullptr);
+        void * ex = extra_workspace ? extra_workspace : extra_storage.emplace(need_extra, s).as<char>();
+        const int mt = max_grouped_tiles(routes);
+        auto * counts_dev = static_cast<int *>(ex);
+        auto * tiles_dev = reinterpret_cast<int2 *>(static_cast<char *>(ex) + 16);
+        const size_t assign_off = (16 + size_t(mt) * sizeof(int2) + 15u) & ~size_t(15);
+        auto * active_dev = !shared.q ? reinterpret_cast<int2 *>(static_cast<char *>(ex) + assign_off) : nullptr;
+        check_cuda(cudaMemsetAsync(counts_dev, 0, 2 * sizeof(int), s));
+        fitq_build_tiles_k<<<(routes.slot_count + 255) / 256, 256, 0, s>>>(
+            routes, tiles_dev, counts_dev, active_dev, counts_dev + 1);
+        check_cuda(cudaGetLastError());
+
+        if (!shared.q) {
+            const size_t act_bytes = expert_a8_bytes(cols, a, false);
+            if (!workspace) workspace = act_storage.emplace(projections * act_bytes, s).as<int8_t>();
+            g = expert_a8_view(workspace, cols, a);
+            if (up.p) u = expert_a8_view(static_cast<char *>(workspace) + act_bytes, cols, a);
+            fitq_expert_act_compact_k<<<dim3(a, 1, projections), 256, size_t(cols) * sizeof(float), s>>>(
+                gate, up, input, active_dev, counts_dev + 1, routes.topk, per_assignment, g, u);
+            check_cuda(cudaGetLastError());
+        }
+        const dim3 grid(mt, (rows + row_tile - 1) / row_tile, projections);
+        fitq_expert_prefill_k<<<grid, 256, 0, s>>>(
+            gate, up, routes, tiles_dev, counts_dev, g, u, eg, eu, bf16, shared.q != nullptr);
+        check_cuda(cudaGetLastError());
+    } else {
+        if (!shared.q) {
+            const size_t act_bytes = expert_a8_bytes(cols, a, false);
+            if (!workspace) workspace = act_storage.emplace(projections * act_bytes, s).as<int8_t>();
+            g = expert_a8_view(workspace, cols, a);
+            if (up.p) u = expert_a8_view(static_cast<char *>(workspace) + act_bytes, cols, a);
+            fitq_expert_act_flat_k<<<dim3(a, 1, projections), 256, size_t(cols) * sizeof(float), s>>>(
+                gate, up, input, routes, per_assignment, g, u);
+            check_cuda(cudaGetLastError());
+        }
+        const int splits = decode_splits(rows, cols, a, projections);
+        const size_t dots_bytes = size_t(projections) * splits * a * rows * sizeof(int);
+        int * dots_buf = extra_workspace ? static_cast<int *>(extra_workspace)
+                                         : extra_storage.emplace(dots_bytes, s).as<int>();
+        const dim3 dot_grid(a, (rows + 31) / 32, projections * splits);
+        fitq_expert_dot_decode_k<<<dot_grid, 256, 0, s>>>(
+            gate, up, routes, g, u, dots_buf, splits, shared.q != nullptr);
+        check_cuda(cudaGetLastError());
+        const dim3 ep_grid(a, (rows + row_tile - 1) / row_tile, projections);
+        fitq_expert_epilogue_decode_k<<<ep_grid, 32, 0, s>>>(
+            gate, up, routes, g, u, dots_buf, eg, eu, splits, bf16, shared.q != nullptr);
         check_cuda(cudaGetLastError());
     }
-    const int tiles = routes.counts ? routes.slot_count * ((routes.list_stride + expert_tile - 1) / expert_tile) : a;
-    const dim3 grid(tiles, (rows + row_tile - 1) / row_tile, projections);
-    if (routes.counts)
-        fitq_expert_project_k<expert_tile><<<grid, row_tile, 0, s>>>(gate, up, routes, g, u, eg, eu, bf16, shared.q != nullptr);
-    else
-        fitq_expert_project_k<8><<<grid, row_tile, 0, s>>>(gate, up, routes, g, u, eg, eu, bf16, shared.q != nullptr);
-    check_cuda(cudaGetLastError());
-    if (storage) storage->release();
+
+    if (extra_storage) extra_storage->release();
+    if (act_storage) act_storage->release();
 }
 
 } // namespace
 
 size_t expert_a8_bytes(int cols, int assignments, bool paired) {
     return size_t(assignments) * (act_stride(cols) + sizeof(float) + sum_stride(cols) * sizeof(int)) * (paired ? 2 : 1);
+}
+
+size_t expert_extra_bytes(int rows, int cols, const ExpertRoutes & routes, bool paired) {
+    if (routes.size() <= 0) return 0;
+    const int projections = paired ? 2 : 1;
+    if (routes.counts) {
+        const int mt = max_grouped_tiles(routes);
+        const size_t assign_off = (16 + size_t(mt) * sizeof(int2) + 15u) & ~size_t(15);
+        return assign_off + size_t(routes.size()) * sizeof(int2);
+    }
+    const int splits = decode_splits(rows, cols, routes.size(), projections);
+    return size_t(projections) * splits * routes.size() * rows * sizeof(int);
 }
 
 A8Act expert_a8_view(void * workspace, int cols, int rows) {
@@ -200,18 +593,19 @@ A8Act expert_a8_view(void * workspace, int cols, int rows) {
 }
 
 void expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const ExpertRoutes & routes,
-                      ExpertOutput eg, ExpertOutput eu, bool bf16, cudaStream_t s, void * workspace, A8Act shared) {
-    project(g, u, rows, x, routes, eg, eu, bf16, false, s, workspace, shared);
+                      ExpertOutput eg, ExpertOutput eu, bool bf16, cudaStream_t s, void * workspace, A8Act shared,
+                      void * extra_workspace) {
+    project(g, u, rows, x, routes, eg, eu, bf16, false, s, workspace, shared, extra_workspace);
 }
 
 void expert_down_a8(const Mat & d, int rows, const __half * x, const ExpertRoutes & routes,
-                    ExpertOutput ed, bool bf16, cudaStream_t s, void * workspace) {
-    project(d, {}, rows, x, routes, ed, {}, bf16, true, s, workspace, {});
+                    ExpertOutput ed, bool bf16, cudaStream_t s, void * workspace, void * extra_workspace) {
+    project(d, {}, rows, x, routes, ed, {}, bf16, true, s, workspace, {}, extra_workspace);
 }
 
 void expert_project_h(const Mat & m, int rows, const __half * x, const ExpertRoutes & routes,
                       __nv_bfloat16 * y, bool per_assignment, cudaStream_t s) {
-    project(m, {}, rows, x, routes, {y}, {}, true, per_assignment, s, nullptr, {});
+    project(m, {}, rows, x, routes, {y}, {}, true, per_assignment, s, nullptr, {}, nullptr);
 }
 
 } // namespace tqllm::fitq
