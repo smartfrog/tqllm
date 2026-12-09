@@ -14,14 +14,96 @@ constexpr const char * names[] = {"FITQ T2", "FITQ T2P5", "FITQ T3", "FITQ T3P5"
                                   "FITQ T4", "FITQ T5", "FITQ T6", "FITQ PLAIN8"};
 constexpr Mma mmas[] = {mma_t2, mma_t2p5, mma_t3, mma_t3p5, mma_t4, mma_t5, mma_t6, mma_p8};
 
+size_t input_sign_bytes(int cols, uint32_t layout) {
+    return block_in(layout) > 1 ? (size_t(cols) + 31) / 32 * 4 : 0;
+}
+
+Mat load_matrix(const WeightFormat & format, uint32_t type, const std::vector<char> & raw,
+                int rows, int cols, const Upload & up) {
+    const bool expert = type == GGML_FITQ_EXPS;
+    if (!has_mma_m16n8())
+        throw std::runtime_error(std::string(format.name()) + " requires sm_80 or newer; use the TQ_XS GGUF");
+    const auto invalid = [&] { throw std::runtime_error(std::string(format.name()) + ": invalid payload"); };
+    FitqMat hdr;
+    if (raw.size() < sizeof hdr) invalid();
+    std::memcpy(&hdr, raw.data(), sizeof hdr);
+    const bool plain8 = hdr.code == GGML_FITQ_PLAIN8 - GGML_FITQ_T2;
+    if (hdr.magic != FitqMat{}.magic || hdr.rows != uint32_t(rows) || hdr.cols != uint32_t(cols) ||
+        rows <= 0 || cols <= 0 || cols > 8192 || (!plain8 && rows % 16) || cols % 16 ||
+        hdr.rot_in_log2 > 12 || hdr.rot_out_log2 > (expert ? 7 : 12) ||
+        (expert ? plain8 || !hdr.slot_bytes || hdr.slot_bytes != raw.size() || hdr.slot_bytes % 64 :
+                  hdr.slot_bytes || GGML_FITQ_T2 + hdr.code != type))
+        invalid();
+    const bool sign_in = hdr.rot_in_log2 != 0, sign_out = hdr.rot_out_log2 != 0;
+    const uint32_t layout = hdr.rot_in_log2 | (uint32_t(hdr.rot_out_log2) << 8);
+    uint64_t elems = 0, tile_bytes = 0;
+    if (hdr.code > GGML_FITQ_PLAIN8 - GGML_FITQ_T2 ||
+        !gguf_block_layout(GGML_FITQ_T2 + hdr.code, elems, tile_bytes)) invalid();
+    const uint64_t weights = uint64_t(rows) * cols;
+    const uint64_t streams = plain8 ? weights : weights / elems * tile_bytes;
+    if (cols % block_in(layout) || rows % block_out(layout) || hdr.flags != unsigned(2 * sign_in + sign_out) ||
+        hdr.sign_bytes != input_sign_bytes(cols, layout) ||
+        hdr.out_sign_bytes != (sign_out ? (uint64_t(rows) + 31) / 32 * 4 : 0) ||
+        hdr.row_scale_bytes != uint64_t(rows) * 2 || hdr.stream_bytes != streams ||
+        !std::isfinite(hdr.unit) || hdr.unit <= 0 || !std::isfinite(hdr.centre) ||
+        hdr.centre < 0 || hdr.centre > 255 || (plain8 && (hdr.unit != 1 || hdr.centre != 128)))
+        invalid();
+    const size_t scales = sizeof hdr + hdr.sign_bytes;
+    const size_t end = scales + hdr.row_scale_bytes + hdr.out_sign_bytes;
+    const size_t stream = (end + 15) & ~size_t(15);
+    if (expert ? stream + hdr.stream_bytes > raw.size() : end + hdr.stream_bytes != raw.size()) invalid();
+    const char * src = raw.data() + end;
+    std::vector<char> repacked(expert ? raw.size() : stream + hdr.stream_bytes);
+    std::memcpy(repacked.data(), raw.data(), end);
+    char * dst = repacked.data() + stream;
+    if (plain8) {
+        std::memcpy(dst, src, hdr.stream_bytes);
+    } else {
+        // File [output tile][K tile] -> [K tile][output tile].
+        const int nt = rows / 16, kt = cols / 16;
+        for (int k = 0; k < kt; ++k)
+            for (int r = 0; r < nt; ++r)
+                std::memcpy(dst + (size_t(k) * nt + r) * tile_bytes, src + (size_t(r) * kt + k) * tile_bytes, tile_bytes);
+    }
+    const auto * device = static_cast<const char *>(up(repacked.data(), repacked.size()));
+    if (!device) throw std::runtime_error(std::string(format.name()) + ": upload returned no device storage");
+    if (expert) return {device, type, rows, cols, nullptr, &format, nullptr, hdr.slot_bytes};
+    return {device + stream, type, rows, cols, device + scales, &format, device, layout};
+}
+
+class FitqExperts final : public WeightFormat {
+public:
+    const char * name() const override { return "FITQ experts"; }
+    Basis basis() const override { return Basis::Plain; }
+    bool has_expert_matvec() const override { return has_mma_m16n8(); }
+    int max_exact_cols() const override { return 32; }
+    int max_batch_cols() const override { return 32; }
+
+    bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t & slot) const override {
+        if (type != GGML_FITQ_EXPS || rows <= 0 || rows % 16 || cols <= 0 || cols % 16 || cols > 8192 ||
+            bytes <= sizeof(FitqMat) || bytes % 64 || bytes > UINT32_MAX) return false;
+        slot = bytes;
+        return true;
+    }
+    Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
+        return load_matrix(*this, GGML_FITQ_EXPS, raw, rows, cols, up);
+    }
+    void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                       const int * slots, int n, int topk, bool per_assignment, cudaStream_t s) const override {
+        expert_project_h(m, rows, x, {slots, nullptr, nullptr, n, topk}, y, per_assignment, s);
+    }
+    void matvec(const Mat &, const __half *, __nv_bfloat16 *, int, cudaStream_t) const override {
+        throw std::logic_error("FITQ expert banks require routed products");
+    }
+    void dequant_h(const Mat &, __half *, cudaStream_t) const override {
+        throw std::logic_error("FITQ expert banks have no dense rows");
+    }
+};
+
 class FitqFormat final : public WeightFormat {
     uint32_t type_;
     bool plain8() const { return type_ == GGML_FITQ_PLAIN8; }
     size_t code() const { return type_ - GGML_FITQ_T2; }
-
-    static size_t input_sign_bytes(int cols, uint32_t layout) {
-        return block_in(layout) > 1 ? (size_t(cols) + 31) / 32 * 4 : 0;
-    }
 
     // A row view advances p and aux but keeps the parent header. Recover the
     // enclosing rotation blocks from its scale offset. The parent's row
@@ -99,48 +181,7 @@ public:
     size_t aux_row_bytes(int cols) const override { return row_bytes(cols) ? sizeof(__half) : 0; }
 
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
-        if (!has_a8()) throw std::runtime_error("FITQ dense requires sm_80 or newer; use the TQ_XS GGUF");
-        const auto invalid = [&] { throw std::runtime_error(std::string(name()) + ": invalid dense payload"); };
-        FitqMat hdr;
-        if (raw.size() < sizeof hdr) invalid();
-        std::memcpy(&hdr, raw.data(), sizeof hdr);
-        if (hdr.magic != FitqMat{}.magic || hdr.code != code() || hdr.rows != uint32_t(rows) ||
-            hdr.cols != uint32_t(cols) || rows <= 0 || cols <= 0 || cols > 8192 ||
-            (!plain8() && rows % 16) || cols % 16 || hdr.rot_in_log2 > 12 || hdr.rot_out_log2 > 12 || hdr.slot_bytes)
-            invalid();
-        const bool sign_in = hdr.rot_in_log2 != 0, sign_out = hdr.rot_out_log2 != 0;
-        const uint32_t layout = hdr.rot_in_log2 | (uint32_t(hdr.rot_out_log2) << 8);
-        uint64_t elems = 0, tile_bytes = 0;
-        if (!gguf_block_layout(type_, elems, tile_bytes)) invalid();
-        const uint64_t weights = uint64_t(rows) * cols;
-        const uint64_t streams = plain8() ? weights : weights / elems * tile_bytes;
-        if (cols % block_in(layout) || rows % block_out(layout) || hdr.flags != unsigned(2 * sign_in + sign_out) ||
-            hdr.sign_bytes != input_sign_bytes(cols, layout) ||
-            hdr.out_sign_bytes != (sign_out ? (uint64_t(rows) + 31) / 32 * 4 : 0) ||
-            hdr.row_scale_bytes != uint64_t(rows) * 2 || hdr.stream_bytes != streams ||
-            !std::isfinite(hdr.unit) || hdr.unit <= 0 || !std::isfinite(hdr.centre) ||
-            hdr.centre < 0 || hdr.centre > 255 || (plain8() && (hdr.unit != 1 || hdr.centre != 128)))
-            invalid();
-        const size_t scales = sizeof hdr + hdr.sign_bytes;
-        const size_t end = scales + hdr.row_scale_bytes + hdr.out_sign_bytes;
-        if (raw.size() != end + hdr.stream_bytes) invalid();
-        const size_t stream = (end + 15) & ~size_t(15);
-        const char * src = raw.data() + end;
-        std::vector<char> repacked(stream + hdr.stream_bytes);
-        std::memcpy(repacked.data(), raw.data(), end);
-        char * dst = repacked.data() + stream;
-        if (plain8()) {
-            std::memcpy(dst, src, hdr.stream_bytes);
-        } else {
-            // File [output tile][K tile] -> [K tile][output tile].
-            const int nt = rows / 16, kt = cols / 16;
-            for (int k = 0; k < kt; ++k)
-                for (int r = 0; r < nt; ++r)
-                    std::memcpy(dst + (size_t(k) * nt + r) * tile_bytes, src + (size_t(r) * kt + k) * tile_bytes, tile_bytes);
-        }
-        const auto * device = static_cast<const char *>(up(repacked.data(), repacked.size()));
-        if (!device) throw std::runtime_error(std::string(name()) + ": upload returned no device storage");
-        return {device + stream, type_, rows, cols, device + scales, this, device, layout};
+        return load_matrix(*this, type_, raw, rows, cols, up);
     }
 
     void act_a8(const Mat & m, const float * x, int n, int cols, A8Act out, cudaStream_t s) const override {
@@ -180,6 +221,7 @@ public:
 } // namespace
 
 void register_fitq() {
+    register_weight_format(GGML_FITQ_EXPS, std::make_unique<FitqExperts>());
     for (uint32_t type = GGML_FITQ_T2; type <= GGML_FITQ_PLAIN8; ++type)
         register_weight_format(type, std::make_unique<FitqFormat>(type));
 }

@@ -156,6 +156,9 @@ struct WeightFormat {
     // of the same device layout in another basis (TQT: dense matrices in TQ4's rotated basis, experts in the plain basis
     // with kernels that rotate their inputs, tqt_experts.cu).
     virtual const WeightFormat * expert_format() const { return this; }
+    // Non-row-sliceable expert formats may store one self-contained, fixed-size slot per payload.
+    // On success load() uploads exactly slot_bytes at Mat::p and uses Mat::layout for the slot stride.
+    virtual bool expert_slot_layout(uint32_t, int, int, size_t, size_t &) const { return false; }
     // Row blocks of a composite matrix (non-null only for composite_format); each is a matrix of its own format.
     virtual const std::vector<Mat> * parts() const { return nullptr; }
 };

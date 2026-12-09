@@ -52,4 +52,30 @@ void dequantize(const Mat &, __half *, cudaStream_t);
 void matmul_original(const Mat &, const void * input, void * output, bool half_input, bool bf16_output,
                      int tokens, cudaStream_t);
 
+// Decode and verify supply slot[a] (-1 skips an assignment). Prefill supplies
+// a list of assignment indices per slot; a tile handles up to 32 entries.
+struct ExpertRoutes {
+    const int * slots = nullptr;
+    const int * counts = nullptr;
+    const int * assignments = nullptr;
+    int tokens = 0, topk = 0;
+    int slot_count = 0, list_stride = 0;
+    int size() const { return tokens * topk; }
+};
+
+struct ExpertOutput {
+    void * values;
+    int * dots = nullptr;  // optional raw signed integer products, for parity checks
+};
+
+size_t expert_a8_bytes(int cols, int assignments, bool paired);
+A8Act expert_a8_view(void * workspace, int cols, int rows);
+void expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const ExpertRoutes & routes,
+                      ExpertOutput eg, ExpertOutput eu, bool bf16, cudaStream_t s, void * workspace = nullptr,
+                      A8Act shared = {});
+void expert_down_a8(const Mat & d, int rows, const __half * x, const ExpertRoutes & routes,
+                    ExpertOutput ed, bool bf16, cudaStream_t s, void * workspace = nullptr);
+void expert_project_h(const Mat & m, int rows, const __half * x, const ExpertRoutes & routes,
+                      __nv_bfloat16 * y, bool per_assignment, cudaStream_t s);
+
 } // namespace tqllm::fitq

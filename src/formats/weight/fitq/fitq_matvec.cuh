@@ -5,14 +5,6 @@
 
 namespace tqllm::fitq {
 
-template<int Code>
-__device__ __forceinline__ uint32_t signed_weight4(const Mat & m, int row, int col) {
-    if constexpr (Code == 7) {
-        if (row >= m.rows) return 0;
-    }
-    return col < m.cols ? weight4<Code>(m, row, col) ^ 0x80808080u : 0;
-}
-
 // A is a 16-row output tile; columns of B and C are tokens. Reuse A's decoded
 // registers across all four token groups in the 32-token prefill tile.
 template<int Code, int Tokens>

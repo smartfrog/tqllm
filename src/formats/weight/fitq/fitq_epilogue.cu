@@ -11,9 +11,10 @@ __global__ void fitq_epilogue_k(Mat m, A8Act act, const int * sums, void * out, 
     __shared__ int total;
     const int token = blockIdx.y, row0 = blockIdx.x * tile;
     const auto & h = *static_cast<const FitqSlot *>(m.meta);
-    if (threadIdx.x == 0 && h.code != 7) {
+    if (threadIdx.x == 0) {
         int sum = 0;
-        for (int i = 0; i < sum_stride(m.cols); ++i) sum += act.sum[size_t(token) * sum_stride(m.cols) + i];
+        if (h.code != 7)
+            for (int i = 0; i < sum_stride(m.cols); ++i) sum += act.sum[size_t(token) * sum_stride(m.cols) + i];
         total = sum;
     }
     __syncthreads();
@@ -25,14 +26,7 @@ __global__ void fitq_epilogue_k(Mat m, A8Act act, const int * sums, void * out, 
         if (row0 + i < m.rows) {
             int acc = 0;
             for (int z = 0; z < splits; ++z) acc += sums[size_t(z) * tokens * m.rows + base + i];
-            const float row_scale = __half2float(scale[row0 + i]);
-            if (h.code == 7) {
-                value = __fmul_rn(__fmul_rn(float(acc), step), row_scale);
-            } else {
-                const int centre = __float2int_rn(__fmul_rn(__fsub_rn(h.centre, 128.f), 256.f));
-                const int64_t numerator = int64_t(acc) * 256 - int64_t(centre) * total;
-                value = __fmul_rn(__fmul_rn(__fmul_rn(__fmul_rn(float(numerator), step), h.unit), row_scale), 1.f / 256.f);
-            }
+            value = scaled_dot(h, acc, total, step, __half2float(scale[row0 + i]));
         }
         rotated[i] = __fmul_rn(value, gain);
     }
