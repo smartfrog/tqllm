@@ -152,6 +152,9 @@ void container(const fs::path & vectors) {
 
     const TempFolder temp;
     const auto out = temp.path / "model.fitq";
+    const auto uppercase = temp.path / "ignored.FITQ";
+    fs::copy_file(path, uppercase);
+    refuses("path", [&] { File upper(uppercase); });
     refuses("folder", [&] { File empty(temp.path); });
     fs::copy_file(path, out);
     check(File(temp.path).records().size() == rows.records().size(), "open single-file folder");
@@ -267,6 +270,36 @@ void container(const fs::path & vectors) {
     });
 }
 
+void unreadable_folder(const fs::path & vectors) {
+    const TempFolder tmp;
+    fs::copy_file(vectors / "rows.fitq", tmp.path / "model.fitq");
+    check(File(tmp.path).records().size() == 10, "readable folder control");
+    struct RestorePermissions {
+        const fs::path & path;
+        ~RestorePermissions() {
+            std::error_code ignored;
+            fs::permissions(path, fs::perms::owner_all, ignored);
+        }
+    } restore{tmp.path};
+    std::error_code error;
+    fs::permissions(tmp.path, fs::perms::none, error);
+    if (error) return; // Permission changes may be unsupported on this filesystem.
+    fs::directory_iterator probe(tmp.path, error);
+    if (!error) return; // Privileged readers and filesystems without POSIX permissions may still list it.
+
+    try {
+        File bad(tmp.path);
+    } catch (const fs::filesystem_error &) {
+        throw std::runtime_error("unreadable folder leaked a filesystem_error");
+    } catch (const std::runtime_error & e) {
+        const std::string_view message = e.what();
+        check(message.find(tmp.path.string()) != std::string_view::npos, "folder error omits the path");
+        check(message.find(error.message()) != std::string_view::npos, "folder error omits the OS reason");
+        return;
+    }
+    throw std::runtime_error("accepted unreadable folder");
+}
+
 Fixture single_tensor(std::string_view record, std::string payload) {
     const std::string zero(64, '0');
     Fixture f(R"({"format":"FITQ","meta":{"names":{"embedding":"emb","experts":"exp","head":"out","layers":"l."},)"
@@ -367,6 +400,18 @@ void record_refusals(const fs::path & vectors) {
         f.save(path);
         refuses(test.field, [&] { File bad(path); });
     }
+}
+
+void part_diagnostics(const fs::path & vectors) {
+    const TempFolder tmp;
+    const Fixture ends(vectors / "ends.fitq");
+    const HeaderRefusal cases[] = {
+        {"part shortened across alignment", "tensors.lm_head.weight.parts.s_row: missing or wrong nbytes",
+                                            R"("s_row":[5504,128])", R"("s_row":[5504,64])"},
+        {"part removed before next offset", "tensors.lm_head.weight.parts.s_row: missing or wrong nbytes",
+                                            R"("s_row":[5504,128],)", ""},
+    };
+    header_refusals(ends, tmp.path / "layout.fitq", cases);
 }
 
 void metadata_refusals(const fs::path & vectors) {
@@ -771,7 +816,9 @@ int main(int argc, char ** argv) {
     try {
         check(argc == 2, "usage: test-fitq-format VECTORS");
         container(argv[1]);
+        unreadable_folder(argv[1]);
         record_refusals(argv[1]);
+        part_diagnostics(argv[1]);
         metadata_refusals(argv[1]);
         value_refusals(argv[1]);
         metadata_and_locations(argv[1]);

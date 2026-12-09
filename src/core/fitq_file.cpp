@@ -72,7 +72,7 @@ size_t product(size_t a, size_t b, std::string_view field) {
     return a * b;
 }
 
-fs::path find_file(const fs::path & path) {
+fs::path find_file(const fs::path & path) try {
     if (!fs::is_directory(path)) {
         if (!path.filename().string().ends_with(".fitq")) refuse("path", "expected a .fitq file or a folder");
         if (!fs::is_regular_file(path)) refuse("path", "expected a regular .fitq file");
@@ -86,6 +86,8 @@ fs::path find_file(const fs::path & path) {
     }
     if (file.empty()) refuse("folder", "no .fitq file");
     return fs::absolute(file);
+} catch (const fs::filesystem_error & e) {
+    refuse("FITQ path " + path.string(), e.code().message());
 }
 
 std::string_view header_text(const os::MappedFile & file) {
@@ -100,9 +102,8 @@ std::string_view header_text(const os::MappedFile & file) {
     return {file.data() + 16, size_t(length)};
 }
 
-// Offsets are checked in canonical (decoded key) order, including for unknown records.
 Record common_record(const std::string & name, const Json & node, const fs::path & path,
-                     size_t payload_start, Bytes payload, size_t & end) {
+                     size_t payload_start, Bytes payload) {
     const std::string field = "tensors." + name;
     require_type(node, Json::object, field);
     const auto get = [&](std::string_view key, Json::Type type) -> const Json & {
@@ -123,18 +124,26 @@ Record common_record(const std::string & name, const Json & node, const fs::path
         if (part.type != Json::array || part.elements.size() != 2) refuse(part_field, "expected [offset, nbytes]");
         const auto offset = integer<size_t>(part.elements[0], part_field + ".offset");
         const auto bytes = integer<size_t>(part.elements[1], part_field + ".nbytes");
-        const size_t gap = (64 - end % 64) % 64;
-        if (offset < end || offset - end != gap) refuse(part_field, "misaligned, overlapping or out of order");
         if (offset > payload.size() || bytes == 0 || bytes > payload.size() - offset) {
             refuse(part_field, "empty part or byte range out of file");
         }
+        record.parts.try_emplace(key, path, payload_start + offset, payload.subspan(offset, bytes));
+    }
+    return record;
+}
+
+// Check offsets in canonical (decoded key) order, including for unknown records.
+void check_layout(const Record & record, size_t payload_start, Bytes payload, size_t & end) {
+    for (const auto & [key, part] : record.parts) {
+        const auto offset = size_t(part.offset() - payload_start);
+        const auto part_field = "tensors." + record.name + ".parts." + key;
+        const size_t gap = (64 - end % 64) % 64;
+        if (offset < end || offset - end != gap) refuse(part_field, "misaligned, overlapping or out of order");
         if (std::ranges::any_of(payload.subspan(end, gap), [](uint8_t b) { return b != 0; })) {
             refuse(part_field, "non-zero gap bytes");
         }
-        record.parts.try_emplace(key, path, payload_start + offset, payload.subspan(offset, bytes));
-        end = offset + bytes;
+        end = offset + part.size();
     }
-    return record;
 }
 
 struct UnknownRecord { std::string reason; };
@@ -347,7 +356,16 @@ File::File(const fs::path & path, OpenOptions options)
     const Bytes payload(reinterpret_cast<const uint8_t *>(mapping_->data()) + payload_start, size() - payload_start);
     size_t end = 0;
     for (const auto & [name, node] : tensors.members) {
-        records_.emplace(name, common_record(name, node, path_, payload_start, payload, end));
+        auto record = common_record(name, node, path_, payload_start, payload);
+        // Check the expected parts first so a missing or short part is blamed
+        // directly, before it causes a layout error on the next part.
+        try {
+            check_record(record, node);
+        } catch (const UnknownRecord & e) {
+            skipped_.emplace(name, e.reason);
+        }
+        check_layout(record, payload_start, payload, end);
+        records_.emplace(name, std::move(record));
     }
     if (end != payload.size()) refuse("file size", "trailing bytes after last part");
 
@@ -394,14 +412,11 @@ File::File(const fs::path & path, OpenOptions options)
         }
     }
 
-    for (auto & [name, record] : records_) {
+    for (const auto & [name, _] : records_) {
         digest(member(hashes, name, "meta.tensor_sha256"), "meta.tensor_sha256." + name);
-        try {
-            check_record(record, member(tensors, name, "tensors"));
-        } catch (const UnknownRecord & e) {
-            if (!options.needs_record || options.needs_record(name)) refuse("tensors." + name, e.reason);
-            skipped_.emplace(name, e.reason);
-        }
+    }
+    for (const auto & [name, reason] : skipped_) {
+        if (!options.needs_record || options.needs_record(name)) refuse("tensors." + name, reason);
     }
     for (const auto & [name, record] : records_) {
         if (!record.sign_in || skipped_.contains(name)) continue;
