@@ -160,7 +160,7 @@ std::string raw(const std::vector<T> & values) {
 // in each encoding; the two row tables and all exact tensors have shared values.
 class Qwen4Fixture {
 public:
-    Qwen4Fixture(const fs::path & fitq, const fs::path & hf) {
+    Qwen4Fixture(const fs::path & fitq, const fs::path & hf, size_t head_width = 256) {
         fs::create_directory(fitq);
         fs::create_directory(hf);
         constexpr std::string_view config = R"({
@@ -192,7 +192,7 @@ public:
 
         const std::string p = "model.language_model.";
         table(p + "embed_tokens.weight", 512, 256, false);
-        matrix("lm_head.weight", 512, 256, "", -1, 1);
+        matrix("lm_head.weight", 512, head_width, "", -1, 1);
         const std::string trunk = p + "hyper_connection_mixer.";
         exact(trunk + "input_mix_weight_down.weight", {32, 512}, -1);
         exact(trunk + "input_mix_weight_up.weight", {512, 32}, -1);

@@ -10,6 +10,7 @@
 #include "debug.hpp"
 #include "device_free.hpp"
 #include "fn_engine.hpp"
+#include "fn_moe_a8.hpp"
 #include "gguf.hpp"
 #include "fitq_file.hpp"
 #include "fn_ablate.hpp"
@@ -24,18 +25,6 @@
 #include "expert_prediction.hpp"
 #include "expert_block_batch.hpp"
 #include "fitq_packed_experts.hpp"
-
-// A later graph bucket may use a projection that startup's short warm-up did
-// not need. Upload its Mat and signs before any capture.
-void Checkpoint::preload_fitq_mats() const {
-    for (const auto & [name, i] : owners_) {
-        const auto & t = files_[i]->file().tensors.at(name);
-        if (t.type < GGML_FITQ_T2 || t.type > GGML_FITQ_PLAIN8) continue;
-        require(t.ne.size() == 2, "FITQ projection must be a matrix: " + name);
-        auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
-        load_native(*r, name, int(t.ne[1]), int(t.ne[0]));
-    }
-}
 
 namespace tqllm::flashnext {
 namespace {

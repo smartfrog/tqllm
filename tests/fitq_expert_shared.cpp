@@ -17,6 +17,26 @@ void check_fitq_load_guard() {
     fitq_test::refuses("GGML_FITQ_EXPS", [&] { const Checkpoint rejected(3, argv); });
 }
 
+void check_fitq_head_width() {
+    const fitq_test::TempFolder root;
+    for (const size_t width : {256, 128, 512}) {
+        const auto model = root.path / ("fitq-" + std::to_string(width));
+        const fitq_test::Qwen4Fixture fixture(model, root.path / ("hf-" + std::to_string(width)), width);
+        auto path = model.string();
+        char * argv[] = {nullptr, nullptr, path.data()};
+        Checkpoint cp(3, argv);
+        cp.resident = true;
+        if (width == size_t(cp.config.hidden)) {
+            cp.preload_fitq_mats();
+            const auto & head = cp.head_resident().m;
+            fitq_test::check(head.cols == cp.config.hidden && head.rows == 512, "correct FITQ head did not preload");
+        } else {
+            fitq_test::refuses("FITQ: invalid cols", [&] { cp.preload_fitq_mats(); });
+        }
+    }
+    std::puts("FITQ: invalid cols (both narrower and wider head refused)");
+}
+
 void check_fitq_shared_gate(const char * dir, tqllm::MixedExpertCache & cache,
                             const std::filesystem::path & golden, int h, int inner) {
     using namespace fitq_reference;

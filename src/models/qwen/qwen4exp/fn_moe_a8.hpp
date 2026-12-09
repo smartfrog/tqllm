@@ -3,6 +3,22 @@
 #include "fn_checkpoint.hpp"
 #include "qwen4exp_kernels.cuh"
 
+// A later graph bucket may use a projection that startup's short warm-up did
+// not need. Upload its Mat and signs before any capture.
+inline void Checkpoint::preload_fitq_mats() const {
+    for (const auto & [name, i] : owners_) {
+        const auto & t = files_[i]->file().tensors.at(name);
+        if (t.type < GGML_FITQ_T2 || t.type > GGML_FITQ_PLAIN8) continue;
+        require(t.ne.size() == 2, "FITQ projection must be a matrix: " + name);
+        if (name == "output.weight") {
+            (void)head_resident();  // validate against the trunk's hidden size before caching
+            continue;
+        }
+        auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
+        load_native(*r, name, int(t.ne[1]), int(t.ne[0]));
+    }
+}
+
 inline void Checkpoint::preload_fitq_gate_inputs() const {
     if (!gdn_grouped_heads || !fitq_gate_inputs_.empty()) return;
     PersistentAlloc keep;

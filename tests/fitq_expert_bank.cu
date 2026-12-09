@@ -422,6 +422,7 @@ void check_real_bank(const char * dir, const char * oracle) {
 } // namespace
 
 void check_fitq_load_guard();
+void check_fitq_head_width();
 
 int main(int argc, char ** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--load-guard") {
@@ -429,6 +430,10 @@ int main(int argc, char ** argv) try {
         return 0;
     }
     skip_test_without_mma("FITQ mixed expert banks");
+    if (argc == 2 && std::string_view(argv[1]) == "--head-width") {
+        check_fitq_head_width();
+        return 0;
+    }
     check_bank();
     if (const char * model = std::getenv("FITQ_MODEL_DIR"); model && *model)
         check_real_bank(model, std::getenv("FITQ_GOLDEN_DIR"));
