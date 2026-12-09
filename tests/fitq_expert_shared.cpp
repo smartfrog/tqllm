@@ -1,9 +1,21 @@
 #include "fitq_reference.hpp"
+#include "fitq_fixture.hpp"
 #include "fn_moe_a8.hpp"
 #include "tq3_expert_cache.hpp"
 
 #include <array>
 #include <cstdio>
+
+void check_fitq_load_guard() {
+    const fitq_test::TempFolder root;
+    const auto model = root.path / "fitq";
+    const fitq_test::Qwen4Fixture fixture(model, root.path / "hf");
+    auto path = model.string();
+    char * argv[] = {nullptr, nullptr, path.data()};
+    { const Checkpoint valid(3, argv); }
+    tqllm::patch_weight_format(GGML_FITQ_EXPS, [](std::unique_ptr<WeightFormat>) { return nullptr; });
+    fitq_test::refuses("GGML_FITQ_EXPS", [&] { const Checkpoint rejected(3, argv); });
+}
 
 void check_fitq_shared_gate(const char * dir, tqllm::MixedExpertCache & cache,
                             const std::filesystem::path & golden, int h, int inner) {

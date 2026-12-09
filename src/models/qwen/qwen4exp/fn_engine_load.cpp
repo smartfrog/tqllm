@@ -25,6 +25,18 @@
 #include "expert_block_batch.hpp"
 #include "fitq_packed_experts.hpp"
 
+// A later graph bucket may use a projection that startup's short warm-up did
+// not need. Upload its Mat and signs before any capture.
+void Checkpoint::preload_fitq_mats() const {
+    for (const auto & [name, i] : owners_) {
+        const auto & t = files_[i]->file().tensors.at(name);
+        if (t.type < GGML_FITQ_T2 || t.type > GGML_FITQ_PLAIN8) continue;
+        require(t.ne.size() == 2, "FITQ projection must be a matrix: " + name);
+        auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
+        load_native(*r, name, int(t.ne[1]), int(t.ne[0]));
+    }
+}
+
 namespace tqllm::flashnext {
 namespace {
 std::array<ExpertPayload,3> mapped_cold_payload(FnServe & f,int layer,int expert) {
@@ -64,17 +76,16 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(nslots <= 128, "Flash-Next serves up to --np 128");
     auto & f = f_;
     const bool is_fitq = fitq::is_fitq_source(manifest);
-    const bool is_gguf = std::filesystem::path(manifest).extension() == ".gguf" || is_fitq;
+    const bool is_gguf = std::filesystem::path(manifest).extension() == ".gguf";
     bool slots_given = false;
-    if (is_gguf) {
+    if (is_fitq || is_gguf) {
         if (is_fitq) {
-            f.ggufs = {fitq::fitq_folder(manifest).string()};
             require(tqllm::has_mma_m16n8(), "FITQ inference requires sm_80 or newer; use the TQ_XS GGUF");
-            require(weight_format(GGML_FITQ_PLAIN8) && expert_weight_format(GGML_FITQ_EXPS),
-                    "FITQ inference needs dense and expert weight formats");
-        } else {
-            f.ggufs = tqllm::gguf_split_paths(manifest);
-        }
+            require(options.draft_model.empty() && !options.self_spec, "FITQ does not support drafting yet");
+            require(nslots == 1 && !options.split && !options.ep, "FITQ requires one slot on one GPU");
+            f.ggufs = {fitq::fitq_folder(manifest).string()};
+            f.drafts = 0;
+        } else f.ggufs = tqllm::gguf_split_paths(manifest);
         slots_given = true; f.slots_auto = true; f.slots = kAutoStartSlots;
     } else {
         std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);
@@ -202,7 +213,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         f.cp->run.self_spec = true;
         require(f.cp->loop_adapter && f.cp->loop_adapter->active(), "--self-spec requires an active --loop-adapter with T >= 2");
     }
-    if (!options.exact)  // approximate mode: the BF16 mixers as Q8_0 (0.63 of 1.26 GB per decode step)
+    if (!options.exact && !f.cp->file("output.weight").folder())  // the in-place replacement is only for GGUF weights
         if (const int q = f.cp->requant_hc_mixers_q8()) std::fprintf(stderr, "tqllm: --exact off: %d hyper-connection mixer matrices BF16 -> Q8_0\n", q);
     { int dev = 0, um = 0; cudaGetDevice(&dev);
       f.cp->run.unified_memory = cudaDeviceGetAttribute(&um, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && um; }
@@ -810,6 +821,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // that while the banks are built, so the slot count is not capped by buffers the warm-up does not use
     if (const size_t warm_arena = std::max(f.arena_decode, tqllm::prefill_arena_bytes(512)); f.arena.size > warm_arena) {
         ck(cudaFree(f.arena.base)); ck(cudaMalloc(&f.arena.base, warm_arena)); f.arena.size = warm_arena; f.arena.used = 0; }
+    if (is_fitq) checkpoint.preload_fitq_mats();
     const int stage_full = run.tune.stage; run.tune.stage = std::min(run.tune.stage, 32);
     { const auto w0 = std::chrono::steady_clock::now();
       DecodeModel warm(checkpoint, *f.fixtures, *f.cache, 640 + 3 * 64);  // 64 + 512 tokens, then up to three slots=auto rebuilds of 64
@@ -1084,6 +1096,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
       size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
       std::fprintf(stderr, "tqllm: Flash-Next warm-up %.1f s: expert banks %.0f MB, %.0f MB free\n",
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(), f.cache->stats().device_bytes / 1048576.0, fr / 1048576.0); }
+    if (is_fitq) {
+        note = "FITQ, context " + std::to_string(context) + ", " + std::to_string(f.slots) +
+               " expert slots/layer, " + std::to_string(f.cache->stats().device_bytes >> 20) + " MiB expert banks";
+        std::fprintf(stderr, "tqllm: memory fit: %s\n", note.c_str());
+    }
     {   // building the banks read every expert through the page cache and pushed the per-layer token embedding out (a
         // GB10 then read 16 random rows per token from the disk: ~22 ms per np 4 step with the GPU idle); once every expert
         // is in a bank its file pages are dropped, and the embedding is read in again

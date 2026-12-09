@@ -182,7 +182,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
     const int emb_tag = (prep.embedding.empty() ? 1 : 0) | (use_gpu_ple ? 2 : 0);
     const int loop_tag = do_loop ? target_passes : 1;
     const int warm_tag = (n > 1 ? 2 : 1) | ((position + n > sparse_from ? 1 : 0) << 2) | (emb_tag << 3) | ((tree_mode ? 1 : 0) << 5) | ((greedy_head ? 1 : 0) << 6) | ((loop_tag & 7) << 7) | ((spec ? 1 : 0) << 10);
-    if (!full_graphs.fail && n >= 1 && n <= DecodeModel::FullStepGraphs::kMaxN && g_arena && !g_persistent && !cp.rt.hot_map &&
+    if (!tqllm::flashnext::eager_graph_debug() && !full_graphs.fail && n >= 1 && n <= DecodeModel::FullStepGraphs::kMaxN && g_arena && !g_persistent && !cp.rt.hot_map &&
         !cp.run.split && !keep_embeddings && !dumping &&
         position > 0 && position + n <= kv_capacity &&
         !full_warmed.insert({&cp, warm_tag, cp.rt.bank_epoch}).second) {

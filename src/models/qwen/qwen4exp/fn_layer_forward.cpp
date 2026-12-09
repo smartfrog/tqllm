@@ -152,7 +152,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     static const bool graph_on = [] { int dev = 0, on = 0; cudaGetDevice(&dev);
         const bool unified = cudaDeviceGetAttribute(&on, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && on;
         return tqllm::flashnext::arch_defaults(tqllm::device_caps(dev).cc, false, unified).layer_graphs; }();  // decode_rules.hpp
-    const bool use_layer_graphs = graph_on || tqllm::flashnext::graph_test_hooks().force_layer_graphs;
+    const bool use_layer_graphs = !tqllm::flashnext::eager_graph_debug() &&
+                                  (graph_on || tqllm::flashnext::graph_test_hooks().force_layer_graphs);
     // Every step updates all kernel parameters (weights included), so layers of one kind share an exec, keyed by its
     // topology: the node count changes with the position in attention layers and with the draft in the MTP layer.
     // One exec per layer and variant (~11 x 49) held ~1.3 GB the expert banks had taken (out of memory on a 3090).

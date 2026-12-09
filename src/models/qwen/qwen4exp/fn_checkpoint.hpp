@@ -315,9 +315,13 @@ public:
                 trace_layer = std::stoi(value);
                 continue;
             }
+            if (files_.empty() && fitq::is_fitq_source(argv[i])) {
+                require(weight_format(GGML_FITQ_PLAIN8), "FITQ inference needs GGML_FITQ_PLAIN8");
+                require(expert_weight_format(GGML_FITQ_EXPS), "FITQ inference needs GGML_FITQ_EXPS");
+                gdn_grouped_heads = true;
+            }
             auto file = std::make_unique<MappedGguf>(argv[i], dialect); const auto & metadata = file->file();
             if (files_.empty()) {
-                gdn_grouped_heads = fitq::is_fitq_source(argv[i]);
                 config = qwen4exp_config(metadata); expected = int(metadata.num("split.count", 1));
                 epsilon = metadata.num("qwen4exp.attention.layer_norm_rms_epsilon");
                 key_heads = int(metadata.num("qwen4exp.ssm.group_count"));
@@ -639,6 +643,7 @@ public:
                                   name.find("shexp") != std::string::npos || name.find("hc_") != std::string::npos);
         if (resident && tile_ok && !i8h_untiled) tqllm::tile_dense(slot.m);  // K6 / K5 / I8H: tiled loads, same bits
     }
+    void preload_fitq_mats() const;
     // a resident weight the FP16 prefill GEMMs read through an FP16 copy: quantised (dequantised), BF16 or F32 (rounded
     // to nearest; mixer weights sit far inside FP16's range)
     bool half_copy_ok(const std::string & name) const {

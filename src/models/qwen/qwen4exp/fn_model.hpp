@@ -34,6 +34,10 @@ inline GraphTestHooks & graph_test_hooks() {
     static GraphTestHooks h;
     return h;
 }
+inline bool eager_graph_debug() {
+    const auto * mode = tqllm::debug_value("graphs");
+    return mode && *mode == "eager";
+}
 inline size_t resolve_graph_cache_cap(bool is_mtp) {
     const size_t hook_cap = graph_test_hooks().max_graph_execs;
     if (hook_cap > 0) return hook_cap;
