@@ -1505,6 +1505,7 @@ if(BUILD_TESTING)
   add_test(NAME fitq-view COMMAND test-fitq-view)
   set_tests_properties(fitq-view PROPERTIES LABELS cpu)
   add_executable(test-fitq-golden tests/fitq_golden.cpp src/core/gguf_mapped.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-dequant-host>)
+  # Inherit FITQ_MODEL_DIR and FITQ_GOLDEN_DIR at test time (tools/gate.env.example).
   add_test(NAME fitq-golden COMMAND test-fitq-golden)
   set_tests_properties(fitq-golden PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(test-fitq-rules tests/fitq_rules.cpp)

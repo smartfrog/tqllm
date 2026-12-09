@@ -210,8 +210,12 @@ size_t check_other(const MappedGguf & view, const fitq::Record & r, const fs::pa
 
 } // namespace
 
-int main(int argc, char ** argv) try {
-    check(argc <= 2, "usage: test-fitq-golden [oracle-directory]");
+int main() try {
+    const char * golden_dir = std::getenv("FITQ_GOLDEN_DIR");
+    if (!golden_dir || !*golden_dir) {
+        std::puts("FITQ_GOLDEN_DIR unset or empty: real golden checks skipped");
+        return 77;
+    }
     const char * dir = std::getenv("FITQ_MODEL_DIR");
     if (!dir || !*dir) {
         std::puts("FITQ_MODEL_DIR unset: real golden checks skipped");
@@ -220,18 +224,15 @@ int main(int argc, char ** argv) try {
     const fitq::File reader(dir);
     const MappedGguf view(dir);
     const std::string trunk = reader.names().at("layers");
-    const fs::path oracle = argc == 2 ? argv[1] : "";
-    Json manifest;
-    if (!oracle.empty()) {
-        const auto json = read<char>(oracle / "manifest.json");
-        manifest = parse_json({json.begin(), json.end()});
-        const auto & records = key(manifest, "tensors").obj;
-        check(records.size() >= 30 && records.size() == size_t(key(key(manifest, "totals"), "tensors").num),
-              "incomplete FITQ golden tensor list");
-        for (const auto & [n, r] : records) check(reader.record(n).kind == key(r, "kind").str, n + ": oracle kind");
-        check(reader.weights_sha256() == key(key(manifest, "model"), "weights_sha256").str, "oracle checkpoint digest differs");
-        std::cout << records.size() << " golden tensor names and kinds checked\n";
-    }
+    const fs::path oracle = golden_dir;
+    const auto json = read<char>(oracle / "manifest.json");
+    const auto manifest = parse_json({json.begin(), json.end()});
+    const auto & records = key(manifest, "tensors").obj;
+    check(records.size() >= 30 && records.size() == size_t(key(key(manifest, "totals"), "tensors").num),
+          "incomplete FITQ golden tensor list");
+    for (const auto & [n, r] : records) check(reader.record(n).kind == key(r, "kind").str, n + ": oracle kind");
+    check(reader.weights_sha256() == key(key(manifest, "model"), "weights_sha256").str, "oracle checkpoint digest differs");
+    std::cout << records.size() << " golden tensor names and kinds checked\n";
 
     const std::pair<std::string, std::string> matrices[] = {
         {reader.names().at("head"), "output.weight"},
@@ -270,7 +271,7 @@ int main(int argc, char ** argv) try {
         }
     }
     size_t files = 0;
-    if (!oracle.empty()) for (const auto & [name, t] : key(manifest, "tensors").obj) {
+    for (const auto & [name, t] : records) {
         const auto & r = reader.record(name);
         if (r.kind != "plain8" && r.kind != "packed") {
             files += check_other(view, r, oracle, manifest);
@@ -291,6 +292,7 @@ int main(int argc, char ** argv) try {
         }
         files += check_packed(reader, r, oracle, manifest);
     }
+    check(files > 0, "FITQ golden checked zero oracle files");
     std::cout << "FITQ golden: " << std::size(matrices) << " dense payloads, " << std::size(ranges)
               << " exact matrices, " << files << " oracle files checked\n";
 } catch (const std::exception & e) {
