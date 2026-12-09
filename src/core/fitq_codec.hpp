@@ -4,6 +4,9 @@
 
 namespace tqllm::fitq {
 
+// Codec calls have no shared mutable state. Input views must remain valid during
+// the call; concurrent callers must use separate output buffers.
+
 // Immutable coding parameters (FORMAT.md section 6.1).
 struct CodeType {
     std::string_view name;

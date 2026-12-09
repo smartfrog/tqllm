@@ -105,7 +105,8 @@ struct Fixture {
         if (refresh_weights) {
             const auto begin = after(R"("tensor_sha256":)");
             const auto tensors = after(R"(},"tensors":)");
-            const auto hash_end = text.find(R"(,"weights_sha256":)", begin);
+            constexpr std::string_view weights_prefix = R"(,"weights_sha256":")";
+            const auto hash_end = text.find(weights_prefix, begin);
             const auto records_end = text.rfind(R"(,"version":)");
             Sha256 weights;
             weights.update(R"({"tensor_sha256":)");
@@ -113,7 +114,7 @@ struct Fixture {
             weights.update(R"(,"tensors":)");
             weights.update(std::string_view(text).substr(tensors, records_end - tensors));
             weights.update("}");
-            text.replace(after(R"("weights_sha256":")"), 64, weights.hex());
+            text.replace(hash_end + weights_prefix.size(), 64, weights.hex());
         }
         const auto signature = after(R"("signature":")");
         text.replace(signature, 64, 64, '0');
@@ -425,6 +426,55 @@ void value_refusals(const fs::path & vectors) {
     }
 }
 
+void metadata_and_locations(const fs::path & vectors) {
+    const auto ends_path = vectors / "ends.fitq";
+    const Fixture source(ends_path);
+    const File ends(ends_path);
+    constexpr std::string_view config_hash = "8d9986e9ced20f68cc70dbf04689c935c454947141eec76685b33c9f668ce7d8";
+    check(ends.meta_json("snapshot") == R"("1.0")", "snapshot bytes");
+    check(ends.meta_json("partial") == "null", "explicit null partial");
+    check(ends.meta_json("model") ==
+          (R"({"config_sha256":")" + std::string(config_hash) + R"(","model_type":"golden"})"), "source model JSON");
+    check(!ends.meta_json("drafter") && !ends.drafter_target(), "non-drafter has no target");
+
+    const auto drafter_path = vectors / "drafter.fitq";
+    const File drafter(drafter_path);
+    check(drafter.meta_json("drafter").value().starts_with(R"({"linear":"plain8",)"), "raw drafter JSON");
+    const auto target = drafter.drafter_target();
+    check(target && target->model_type == "golden" && target->config_sha256 == config_hash && !target->weights_sha256,
+          "generic drafter target");
+
+    const TempFolder tmp;
+    const auto path = tmp.path / "drafter.fitq";
+    Fixture pinned(drafter_path);
+    pinned.replace(R"("model_type":"golden"}},"names":)",
+                   R"("model_type":"golden","weights_sha256":")" + ends.weights_sha256() + R"("}},"names":)");
+    pinned.resign();
+    pinned.save(path);
+    check(File(tmp.path).drafter_target().value().weights_sha256 == ends.weights_sha256(), "pinned drafter target");
+
+    pinned.replace(R"("model_type":"golden","weights_sha256":)", R"("model_type":"","weights_sha256":)");
+    pinned.resign();
+    pinned.save(path);
+    const File malformed(path);
+    check(malformed.meta_json("drafter").has_value(), "opaque drafter metadata allowed on open");
+    refuses("meta.drafter.target.model_type", [&] { malformed.drafter_target(); });
+
+    const auto & record = ends.record("lm_head.weight");
+    const auto & storage = record.parts.at("streams");
+    const auto view = record.part("streams");
+    check(storage.path() == ends.path() && storage.size() == view.size() && storage.view().data() == view.data(),
+          "part view and location share a mapping");
+    const auto expected = ends.size() - source.payload.size() + source.part_offset(record.name, "streams");
+    check(storage.offset() == expected, "part location uses absolute file offsets");
+    std::ifstream in(storage.path(), std::ios::binary);
+    in.seekg(storage.offset());
+    std::string position_read(storage.size(), '\0');
+    check(bool(in.read(position_read.data(), position_read.size())) &&
+          position_read == std::string_view(reinterpret_cast<const char *>(view.data()), view.size()),
+          "positioned read equals mapped part");
+}
+
 // FORMAT.md section 6.8: tile words come from the same xorshift32 sequence.
 std::vector<uint8_t> stream_words(size_t count) {
     std::vector<uint8_t> bytes;
@@ -724,6 +774,7 @@ int main(int argc, char ** argv) {
         record_refusals(argv[1]);
         metadata_refusals(argv[1]);
         value_refusals(argv[1]);
+        metadata_and_locations(argv[1]);
         codec_t2();
         all_codes();
         short_rings();

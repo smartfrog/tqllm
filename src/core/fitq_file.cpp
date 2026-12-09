@@ -48,6 +48,25 @@ const std::string & digest(const Json & node, std::string_view field) {
     return node.text;
 }
 
+DrafterTarget parse_drafter_target(const Json & drafter) {
+    constexpr std::string_view field = "meta.drafter.target";
+    require_type(drafter, Json::object, "meta.drafter");
+    const auto & target = member(drafter, "target", "meta.drafter");
+    require_type(target, Json::object, field);
+    const auto & model_type = member(target, "model_type", field);
+    require_type(model_type, Json::string, "meta.drafter.target.model_type");
+    if (model_type.text.empty()) refuse("meta.drafter.target.model_type", "expected a non-empty string");
+    DrafterTarget result{
+        model_type.text,
+        digest(member(target, "config_sha256", field), "meta.drafter.target.config_sha256"),
+        std::nullopt,
+    };
+    if (const auto it = target.members.find("weights_sha256"); it != target.members.end()) {
+        result.weights_sha256 = digest(it->second, "meta.drafter.target.weights_sha256");
+    }
+    return result;
+}
+
 size_t product(size_t a, size_t b, std::string_view field) {
     if (a && b > std::numeric_limits<size_t>::max() / a) refuse(field, "part size overflow");
     return a * b;
@@ -82,7 +101,8 @@ std::string_view header_text(const os::MappedFile & file) {
 }
 
 // Offsets are checked in canonical (decoded key) order, including for unknown records.
-Record common_record(const std::string & name, const Json & node, Bytes payload, size_t & end) {
+Record common_record(const std::string & name, const Json & node, const fs::path & path,
+                     size_t payload_start, Bytes payload, size_t & end) {
     const std::string field = "tensors." + name;
     require_type(node, Json::object, field);
     const auto get = [&](std::string_view key, Json::Type type) -> const Json & {
@@ -111,7 +131,7 @@ Record common_record(const std::string & name, const Json & node, Bytes payload,
         if (std::ranges::any_of(payload.subspan(end, gap), [](uint8_t b) { return b != 0; })) {
             refuse(part_field, "non-zero gap bytes");
         }
-        record.parts.emplace(key, payload.subspan(offset, bytes));
+        record.parts.try_emplace(key, path, payload_start + offset, payload.subspan(offset, bytes));
         end = offset + bytes;
     }
     return record;
@@ -261,7 +281,8 @@ void check_record(Record & record, const Json & node) {
 
 void verify_values(const Record & record) {
     const std::string field = "tensors." + record.name + ".parts.";
-    for (const auto & [key, bytes] : record.parts) {
+    for (const auto & [key, part] : record.parts) {
+        const auto bytes = part.view();
         if (key == "scale" || key == "s_row") {
             for (size_t i = 0; i < bytes.size(); i += 2) {
                 if (!detail::valid_row_scale(load_le<uint16_t>(bytes.data() + i))) {
@@ -325,7 +346,9 @@ File::File(const fs::path & path, OpenOptions options)
 
     const Bytes payload(reinterpret_cast<const uint8_t *>(mapping_->data()) + payload_start, size() - payload_start);
     size_t end = 0;
-    for (const auto & [name, node] : tensors.members) records_.emplace(name, common_record(name, node, payload, end));
+    for (const auto & [name, node] : tensors.members) {
+        records_.emplace(name, common_record(name, node, path_, payload_start, payload, end));
+    }
     if (end != payload.size()) refuse("file size", "trailing bytes after last part");
 
     const auto & signature = member(meta, "signature", "meta");
@@ -398,12 +421,20 @@ File::File(const fs::path & path, OpenOptions options)
     if (options.verify_payload) {
         for (const auto & [name, record] : records_) {
             Sha256 hash;
-            for (const auto & [_, part] : record.parts) hash.update(part);
+            for (const auto & [_, part] : record.parts) hash.update(part.view());
             if (hash.hex() != hashes.members.at(name).text) refuse("meta.tensor_sha256." + name, "SHA-256 mismatch");
             if (!skipped_.contains(name)) verify_values(record);
         }
     }
     for (const auto & [name, _] : skipped_) records_.erase(name);
+    for (const auto & [key, value] : meta.members) meta_.emplace(key, value.raw);
+    if (const auto it = meta.members.find("drafter"); it != meta.members.end()) {
+        try {
+            drafter_target_ = parse_drafter_target(it->second);
+        } catch (const std::runtime_error & e) {
+            drafter_error_ = e.what(); // Defer the section 4.2.4 refusal until pairing fields are requested.
+        }
+    }
 }
 
 File::~File() = default;
@@ -417,8 +448,18 @@ const Record & File::record(std::string_view name) const {
 }
 
 Bytes Record::part(std::string_view key) const {
-    if (const auto it = parts.find(key); it != parts.end()) return it->second;
+    if (const auto it = parts.find(key); it != parts.end()) return it->second.view();
     refuse("tensors." + name + ".parts." + std::string(key), "no such part");
+}
+
+std::optional<std::string_view> File::meta_json(std::string_view key) const {
+    if (const auto it = meta_.find(key); it != meta_.end()) return it->second;
+    return std::nullopt;
+}
+
+std::optional<DrafterTarget> File::drafter_target() const {
+    if (!drafter_error_.empty()) throw std::runtime_error(drafter_error_);
+    return drafter_target_;
 }
 
 std::string File::read_source_file(std::string_view name) const {
