@@ -311,21 +311,33 @@ void synthetic_check() {
 }
 
 void check_plain8_slice(int block, int start, int count) {
-    constexpr int rows = 256, cols = 144;
+    constexpr int rows = 256, cols = 144, tokens = 9;
     const auto raw = synthetic(7, rows, cols, 16, block);
     const Dense d(GGML_FITQ_PLAIN8, raw, rows, cols);
-    const Payload p({raw.data(), raw.size()});
     Mat slice = d.mat;
     slice.rows = count;
     slice.p = static_cast<const char *>(d.mat.p) + start * d.format.row_bytes(cols);
     slice.aux = static_cast<const char *>(d.mat.aux) + start * d.format.aux_row_bytes(cols);
-    Device<float> in(cols), full(rows), out(count);
-    in.put(fixed_inputs(cols, 1));
+    Device<float> in(cols * tokens), full(rows * tokens), out(count * tokens);
+    in.put(fixed_inputs(cols, tokens));
     d.format.matvec_a8_f32(d.mat, in.get(), full.get(), 1, nullptr);
     d.format.matvec_a8_f32(slice, in.get(), out.get(), 1, nullptr);
     const auto all = full.read(rows);
     const auto part = out.read(count);
-    check(std::equal(part.begin(), part.end(), all.begin() + start), "plain8 sliced A8 output");
+    const auto same_float = [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); };
+    check(std::equal(part.begin(), part.end(), all.begin() + start, same_float), "plain8 sliced A8 output");
+    Device<__nv_bfloat16> narrow(count);
+    d.format.matvec_a8(slice, in.get(), narrow.get(), 1, nullptr);
+    const auto narrow_part = narrow.read(count);
+    for (int r = 0; r < count; ++r)
+        check(std::bit_cast<uint16_t>(narrow_part[r]) == bf16_bits(all[start + r]), "plain8 sliced BF16 output");
+    check(d.format.gemm_a8_f32(d.mat, in.get(), full.get(), tokens, nullptr) &&
+          d.format.gemm_a8_f32(slice, in.get(), out.get(), tokens, nullptr), "plain8 sliced GEMM dispatch");
+    const auto all_wide = full.read(rows * tokens);
+    const auto part_wide = out.read(count * tokens);
+    for (int t = 0; t < tokens; ++t)
+        check(std::equal(part_wide.begin() + t * count, part_wide.begin() + (t + 1) * count,
+                         all_wide.begin() + t * rows + start, same_float), "plain8 sliced GEMM output");
     Device<__half> weights(size_t(rows) * cols), sliced(size_t(count) * cols);
     d.format.dequant_h(d.mat, weights.get(), nullptr);
     d.format.dequant_h(slice, sliced.get(), nullptr);
@@ -334,6 +346,7 @@ void check_plain8_slice(int block, int start, int count) {
     check(std::equal(part_h.begin(), part_h.end(), all_h.begin() + size_t(start) * cols,
                      [](auto a, auto b) { return std::bit_cast<uint16_t>(a) == std::bit_cast<uint16_t>(b); }),
           "plain8 sliced original weights");
+    std::printf("plain8 rot_out=%d [%d,%d): A8 GEMV/GEMM and FP16 dequant bit-exact\n", block, start, start + count);
 }
 
 void real_check(const char * dir, const fs::path & oracle) {
@@ -407,7 +420,9 @@ int main(int argc, char ** argv) try {
     } else std::puts("FITQ_MODEL_DIR unset: real dense projections skipped");
     check_plain8_slice(128, 128, 128);
     check_plain8_slice(1, 13, 69);
-    std::puts("plain8: rotated block and unaligned identity row slices bit-exact (A8 and FP16 dequant)");
+    check_plain8_slice(128, 1, 128);
+    check_plain8_slice(128, 0, 127);
+    check_plain8_slice(128, 255, 1);
 } catch (const std::exception & e) {
     std::fprintf(stderr, "fitq-kernels: %s\n", e.what());
     return 1;
