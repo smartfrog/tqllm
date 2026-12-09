@@ -105,8 +105,21 @@ void compare_views(const MappedGguf & model, const MappedGguf & hf_view) {
             const auto view = model.tensor(name);
             check(view.size == t.bytes, name + ": built or stored byte count");
             const bool exact = t.type == GGML_F32 || t.type == GGML_F16 || t.type == GGML_BF16;
-            if (exact && t.type == ref.type && name != "blk.0.ssm_alpha.weight")
-                check(same(bytes(view), bytes(hf_view.tensor(name))), name + ": exact or transformed values differ");
+            if (exact && t.type == ref.type && name != "blk.0.ssm_alpha.weight") {
+                const auto raw = hf_view.tensor(name);
+                const bool offset_norm = (name.ends_with("_norm.weight") && name != "blk.0.ssm_norm.weight")
+                                         || name.find(".ple_norm_") != std::string::npos;
+                if (!offset_norm) check(same(bytes(view), bytes(raw)), name + ": exact or transformed values differ");
+                else {
+                    check(t.type == GGML_F32 && raw.size == view.size, name + ": RMSNorm size");
+                    for (size_t i = 0; i < view.size; i += sizeof(float)) {
+                        float delta, gamma;
+                        std::memcpy(&delta, raw.data + i, sizeof delta);
+                        std::memcpy(&gamma, view.data + i, sizeof gamma);
+                        check(gamma == 1.f + delta, name + ": RMSNorm gamma must include the unit offset");
+                    }
+                }
+            }
         }
     }
 }

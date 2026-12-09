@@ -22,6 +22,9 @@ using fitq::Record;
     throw std::runtime_error("fitq: " + name + ": " + why);
 }
 
+// FITQ keeps the checkpoint's zero-centred RMSNorm weights; the engine takes gamma.
+float norm_gamma(float w) { return 1.f + w; }
+
 uint32_t u32(size_t n, const std::string & name) {
     if (n > std::numeric_limits<uint32_t>::max()) bad(name, "matrix exceeds FITQ payload limits");
     return uint32_t(n);
@@ -228,6 +231,12 @@ GgufTensor FitqView::bank(std::vector<Matrix> slices, const std::string & name) 
     t.type = GGML_FITQ_EXPS;
     t.ne = {shape.cols, shape.rows, slices.size()};
     t.bytes = uint64_t(slot) * slices.size();
+    std::vector<std::pair<size_t, size_t>> ranges;
+    for (const auto & m : slices)
+        ranges.emplace_back(m.streams.data() - reinterpret_cast<const uint8_t *>(source_->map.data()), m.streams.size());
+    t.release = [source = source_, ranges = std::move(ranges)] {
+        for (const auto & [offset, bytes] : ranges) source->map.drop(offset, bytes);
+    };
     t.make_slice = [slices = std::move(slices), source = source_, name](uint64_t e) {
         (void)source;
         if (e >= slices.size()) bad(name, "expert index out of range");
@@ -254,12 +263,34 @@ GgufTensor FitqView::gather(const std::vector<const Record *> & records, uint32_
         for (const auto & [_, p] : r->parts) t.bytes += p.size();
     }
     t.ne = {cols, rows};
-    t.gather = [table, cols, rows](const std::vector<uint64_t> & want, float * out) {
+    const auto reader = type == GGML_FITQ_PACKEDROW ? std::make_shared<os::ReadFile>(source_->path.string()) : nullptr;
+    if (reader) {
+        if (!reader->ok()) bad(source_->path.string(), "cannot open packed rows for positioned reads");
+        reader->advise_random();
+    }
+    t.gather = [table, reader, cols, rows](const std::vector<uint64_t> & want, float * out) {
+        std::vector<uint8_t> packed;
         for (size_t i = 0; i < want.size(); ++i) {
             const auto row = want[i];
             if (row >= rows) bad("row table", "row out of range");
             const auto k = size_t(std::upper_bound(table->starts.begin(), table->starts.end(), row) - table->starts.begin() - 1);
-            fitq::decode_row(table->shards[k], row - table->starts[k], {out + i * cols, size_t(cols)});
+            const auto & shard = table->shards[k];
+            const auto local = row - table->starts[k];
+            const std::span<float> output(out + i * cols, size_t(cols));
+            if (!reader) {
+                fitq::decode_row(shard, local, output);
+                continue;
+            }
+            const auto & stream = shard.parts.at("streams");
+            const auto & scales = shard.parts.at("scale");
+            const size_t stride = stream.size() / shard.shape[0];
+            packed.resize(stride);
+            uint8_t scale[2];
+            if (reader->read_at(scale, sizeof scale, scales.offset() + local * sizeof scale) != sizeof scale)
+                bad(shard.name, "short read of packedrow scale");
+            if (reader->read_at(packed.data(), stride, stream.offset() + local * stride) != int64_t(stride))
+                bad(shard.name, "short read of packedrow stream");
+            fitq::decode_packed_row(shard, scale, packed, output);
         }
     };
     t.make = []() -> std::vector<char> { bad("row table", "read the table with gather_rows"); };
@@ -269,7 +300,9 @@ GgufTensor FitqView::gather(const std::vector<const Record *> & records, uint32_
 void FitqView::block(const HfFolder & h, const std::string & s, const std::string & d, bool attention, bool mtp) {
     auto & t = out_.tensors;
     auto w = [&](const std::string & to, const std::string & from) { t[d + to] = weight(s + from + ".weight"); };
-    auto v = [&](const std::string & to, const std::string & from) { t[d + to] = values(s + from + ".weight", GGML_F32); };
+    auto v = [&](const std::string & to, const std::string & from, float (*transform)(float) = norm_gamma) {
+        t[d + to] = values(s + from + ".weight", GGML_F32, transform);
+    };
     for (const std::string part : {"attn", "mlp"}) {
         const std::string src = part + "_hyper_connection.", dest = part == "attn" ? "hc_attn_" : "hc_ffn_";
         w(dest + "down.weight", src + "input_mix_weight_down");
@@ -305,7 +338,7 @@ void FitqView::block(const HfFolder & h, const std::string & s, const std::strin
         t[d + "ssm_a"] = values(s + "linear_attn.A_log", GGML_F32, [](float x) { return -std::exp(x); });
         t[d + "ssm_dt.bias"] = values(s + "linear_attn.dt_bias", GGML_F32);
         t[d + "ssm_conv1d.weight"] = values(s + "linear_attn.conv1d.weight", GGML_F32, nullptr, true);
-        v("ssm_norm.weight", "linear_attn.norm");
+        v("ssm_norm.weight", "linear_attn.norm", nullptr);  // gated RMSNorm already stores gamma
     }
     const uint32_t router = mtp ? GGML_F32 : GGML_BF16;
     t[d + "ffn_gate_inp.weight"] = mtp ? values(s + "mlp.gate.weight", router) : weight(s + "mlp.gate.weight");
@@ -349,7 +382,7 @@ void FitqView::ple(const HfFolder & h, const std::string & s, const std::string 
     t[d + "ple_key.weight"] = weight(s + "key_proj.weight");
     t[d + "ple_value.weight"] = weight(s + "value_proj.weight");
     for (const std::string n : {"conv", "key", "query"})
-        t[d + "ple_norm_" + n + ".weight"] = values(s + "norm_" + n + ".weight", GGML_F32);
+        t[d + "ple_norm_" + n + ".weight"] = values(s + "norm_" + n + ".weight", GGML_F32, norm_gamma);
 
     const auto p = s + "ple_embedding.";
     const auto & records = file_.records();
@@ -401,7 +434,7 @@ void FitqView::map(const HfFolder & h) {
     const std::string head = prefix.substr(0, prefix.size() - 7) + "hyper_connection_mixer.";
     t["output_hc_down.weight"] = weight(head + "input_mix_weight_down.weight");
     t["output_hc_up.weight"] = weight(head + "input_mix_weight_up.weight");
-    t["output_hc_norm.weight"] = values(head + "hc_norm.weight", GGML_F32);
+    t["output_hc_norm.weight"] = values(head + "hc_norm.weight", GGML_F32, norm_gamma);
 
     const int layers = int(dimension(h, "num_hidden_layers"));
     if (size_t(layers) > file_.records().size()) bad(prefix, "trunk layer count exceeds available records");
@@ -433,7 +466,7 @@ void FitqView::map(const HfFolder & h) {
         const auto mix = mtp + "hyper_connection_mixer.";
         t[d + "nextn.hc_head_down.weight"] = weight(mix + "input_mix_weight_down.weight");
         t[d + "nextn.hc_head_up.weight"] = weight(mix + "input_mix_weight_up.weight");
-        t[d + "nextn.hc_head_norm.weight"] = values(mix + "hc_norm.weight", GGML_F32);
+        t[d + "nextn.hc_head_norm.weight"] = values(mix + "hc_norm.weight", GGML_F32, norm_gamma);
     }
 }
 

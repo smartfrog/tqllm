@@ -94,6 +94,7 @@ struct GgufTensor {
     std::function<std::vector<char>(uint64_t)> make_slice;
     std::function<void(const std::vector<uint64_t> &, float *)> gather;
     std::function<size_t(int)> warm;
+    std::function<void()> release;  // drop the stored ranges behind a built tensor
     bool built() const { return make || make_slice || gather || !parts.empty() || !header.empty(); }
 };
 

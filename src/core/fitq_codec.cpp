@@ -96,8 +96,8 @@ void apply_signs(std::span<double> values, Bytes negative) {
     }
 }
 
-float row_scale(const Record & record, std::string_view part, size_t row) {
-    const uint16_t half = detail::load_le<uint16_t>(record.part(part).data() + 2 * row);
+float row_scale(const Record & record, std::string_view part, Bytes bytes) {
+    const uint16_t half = detail::load_le<uint16_t>(bytes.data());
     if (!detail::valid_row_scale(half)) {
         detail::refuse("tensors." + record.name + ".parts." + std::string(part), "non-finite or zero row scale");
     }
@@ -160,7 +160,14 @@ void decode_row(const Record & record, size_t row, std::span<float> output) {
     if (row >= record.shape[0] || output.size() != width) {
         detail::refuse("tensors." + record.name + ".shape", "row or output width out of bounds");
     }
-    const float scale = row_scale(record, matrix ? "s_row" : "scale", row);
+    const auto part = matrix ? "s_row" : "scale";
+    const auto scale_bits = record.part(part).subspan(2 * row, 2);
+    if (record.kind == "packedrow") {
+        const size_t stride = row_stream_bytes(*find_code(record.code), width);
+        decode_packed_row(record, scale_bits, record.part("streams").subspan(row * stride, stride), output);
+        return;
+    }
+    const float scale = row_scale(record, part, scale_bits);
     if (record.kind == "plain8" || record.kind == "int8row") {
         scale_values(record, record.part("u8").subspan(row * width, width), scale, output);
         return;
@@ -169,21 +176,24 @@ void decode_row(const Record & record, size_t row, std::span<float> output) {
     const auto & code = *find_code(record.code);
     const auto streams = record.part("streams");
     std::array<uint8_t, 256> values;
-    if (matrix) {
-        // Only decode the four steps for this row in each 16x16 tile.
-        const size_t tile_bytes = ring_bytes(code, 256);
-        const size_t row_start = (row / 16) * (width / 16) * tile_bytes;
-        auto tile_row = std::span(values).first(16);
-        for (size_t col = 0; col < width; col += 16) {
-            const auto tile = streams.subspan(row_start + (col / 16) * tile_bytes, tile_bytes);
-            decode_steps(code, tile, 256, (row % 16) * 4, tile_row);
-            scale_values(record, tile_row, scale, output.subspan(col, 16));
-        }
-        return;
+    // Only decode the four steps for this row in each 16x16 tile.
+    const size_t tile_bytes = ring_bytes(code, 256);
+    const size_t row_start = (row / 16) * (width / 16) * tile_bytes;
+    auto tile_row = std::span(values).first(16);
+    for (size_t col = 0; col < width; col += 16) {
+        const auto tile = streams.subspan(row_start + (col / 16) * tile_bytes, tile_bytes);
+        decode_steps(code, tile, 256, (row % 16) * 4, tile_row);
+        scale_values(record, tile_row, scale, output.subspan(col, 16));
     }
+}
 
-    const size_t stride = row_stream_bytes(code, width), tail = width % 256;
-    const auto packed = streams.subspan(row * stride, stride);
+void decode_packed_row(const Record & record, Bytes scale_bits, Bytes packed, std::span<float> output) {
+    const auto & code = *find_code(record.code);  // validated File record
+    const size_t width = record.shape[1], tail = width % 256;
+    if (scale_bits.size() != 2 || packed.size() != row_stream_bytes(code, width) || output.size() != width)
+        detail::refuse("tensors." + record.name, "wrong packedrow byte count or output width");
+    const float scale = row_scale(record, "scale", scale_bits);
+    std::array<uint8_t, 256> values;
     if (tail && !detail::zero_ring_padding(code, packed.last(ring_bytes(code, tail)), tail)) {
         detail::refuse("tensors." + record.name + ".parts.streams", "non-zero packedrow tail pad bits");
     }
