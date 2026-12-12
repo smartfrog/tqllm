@@ -474,6 +474,12 @@ size_t Ds41Cuda::kv_device_bytes() const {
 
 std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context) {
     const uint64_t row = sizeof(float) * uint64_t(cfg.head_dim);
+    const bool fp4_kv = (cfg.head_dim % 32) == 0 && (cfg.indexer_head_dim % 32) == 0;
+    const uint64_t comp_row = fp4_kv
+                                  ? uint64_t(tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) +
+                                             tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32))
+                                  : row + sizeof(float) * uint64_t(cfg.indexer_head_dim);
+    const uint64_t bank_slots = uint64_t(std::min(cfg.n_experts, std::max(cfg.n_experts_used, 128)));
     const uint64_t swa_rows = std::min<uint64_t>(context, uint64_t(cfg.sliding_window) + std::max(kDs41Chunk - 1, kDs41PrefixSlack));
     std::vector<uint64_t> costs(cfg.n_layer, row * swa_rows);
     for (const auto &[name, tensor] : g.tensors) {
@@ -481,12 +487,12 @@ std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg,
         const int layer = std::stoi(name.substr(4));
         if (layer >= 0 && layer < cfg.n_layer) {
             const auto slot = name.find("_exps.weight") != std::string::npos ? bank_slot_bytes(tensor) : 0;
-            costs[layer] += slot ? slot * cfg.n_experts_used : tensor.bytes;
+            costs[layer] += slot ? slot * bank_slots : tensor.bytes;
         }
     }
     for (int l = 0; l < cfg.n_layer; ++l)
         if (cfg.is_kv_source(l))
-            costs[l] += context / cfg.compress_ratios[l] * (row + sizeof(float) * uint64_t(cfg.indexer_head_dim));
+            costs[l] += uint64_t(context / cfg.compress_ratios[l]) * comp_row;
     return costs;
 }
 
