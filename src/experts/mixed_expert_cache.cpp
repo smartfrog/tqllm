@@ -218,11 +218,7 @@ struct MixedExpertCache::State {
     // every cache call opens an epoch; one event at a time tracks how far the copy stream got
     void tier_epoch() {
         if (!tier) return;
-        if (drip_flying && drip_done) {
-            const cudaError_t dq = cudaEventQuery(drip_done);
-            if (dq != cudaErrorNotReady) { checked(dq); drip_flying = false; drip_unmark(); }
-        }
-        if (tier_ev_pending && !drip_flying) {
+        if (tier_ev_pending) {
             const cudaError_t q = cudaEventQuery(tier_ev);
             if (q != cudaErrorNotReady) { checked(q); tier->complete(tier_ev_mark + 1); tier_ev_pending = false; }
         }
@@ -1431,15 +1427,14 @@ bool MixedExpertCache::refill_queued() const { return !state_->refill_queue.empt
 int MixedExpertCache::drip_refill(size_t budget) {
     auto & s = *state_;
     if (s.refill_queue.empty()) return 0;
-    if (!s.prepacked && !s.tier && s.loader_drip) return drip_from_loader(budget);
-    if (!s.prepacked || !s.registered || (s.tier && !s.loader_drip)) { s.refill_queue.clear(); return 0; }
+    if ((!s.prepacked || s.tier) && s.loader_drip) return drip_from_loader(budget);
+    if (!s.prepacked || !s.registered || s.tier) { s.refill_queue.clear(); return 0; }  // pageable pack or tiered source: misses only
     if (s.drip_flying) {
         const cudaError_t q = cudaEventQuery(s.drip_done);
         if (q == cudaErrorNotReady) return 0;
         checked(q); s.drip_flying = false;
     }
     s.drip_unmark();
-    if (s.tier) s.tier_epoch();
     if (!s.drip) {
         int least = 0, greatest = 0; checked(cudaDeviceGetStreamPriorityRange(&least, &greatest));
         checked(cudaStreamCreateWithPriority(&s.drip, cudaStreamNonBlocking, least));
@@ -1477,14 +1472,11 @@ int MixedExpertCache::drip_refill(size_t budget) {
                 }
                 if (slot < 0) { exhausted = true; break; }
                 const char * src = nullptr;
-                while (qi < q.size()) {
-                    if (std::find(bank->ids.begin(), bank->ids.end(), q[qi]) == bank->ids.end() &&
-                        std::none_of(planned.begin(), planned.end(), [&](const Planned & p) { return p.id == q[qi]; })) {
-                        src = s.prepacked(layer, q[qi]);
-                        if (src || !s.tier) break;
-                    }
+                while (qi < q.size() &&
+                       (std::find(bank->ids.begin(), bank->ids.end(), q[qi]) != bank->ids.end() ||
+                        std::any_of(planned.begin(), planned.end(), [&](const Planned & p) { return p.id == q[qi]; })))
                     ++qi;
-                }
+                src = qi < q.size() ? s.prepacked(layer, q[qi]) : nullptr;
                 if (!src) { exhausted = true; break; }  // no empty slot or nothing left
                 s.validate_prepacked(*bank, src);
                 planned.push_back({slot, q[qi], src}); plan_used += exp_bytes; ++qi;
@@ -1510,7 +1502,6 @@ int MixedExpertCache::drip_refill(size_t budget) {
             bank->ids[size_t(slot)] = id; bank->ages[size_t(slot)] = 0;
             if (s.drip_slots) { bank->dripping[size_t(slot)] = 1; s.drip_marked.push_back({layer, slot}); }
             else bank->inflight[size_t(slot)] = 1;
-            if (s.tier) s.tier->release(layer, id);
             s.counters.transfer_bytes += off; s.counters.pf_copy_bytes += off; ++s.prefetch_count;
             used += off; ++issued; ++here;
         }

@@ -511,7 +511,6 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     if (!class_ok) {
         for (int k = host_tier->chunks() - 1; k >= 0; --k)
             if (host_tier->attached(k)) (void) cudaFreeHost(host_tier->detach(k));
-        bank->set_drip_slot_waits(false);
         host_tier_enabled_in_bank = false;
         if (before > 0)
             std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier detached under RAM pressure (%.1f GiB reserve)\n",
@@ -522,7 +521,6 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     const bool cb = ds41_host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b);
     host_tier_plan.copy_back = cb;
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/cb);
-    bank->set_drip_slot_waits(true);
     host_tier_enabled_in_bank = true;
     if (now != before)
         std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s, %.1f GiB reserve)\n",

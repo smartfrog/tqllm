@@ -30,11 +30,11 @@ struct ExpertHeatPolicy {
     static constexpr int kScanSlots = 16;
     static constexpr int kProbationSlots = 6;
 
-    // Scale scan and probation windows proportionally to bank capacity (no upper cap on scan_slots
-    // so 48/80 GB wide banks do not fragment into tiny 8-expert lots; 128-slot banks keep 16 / 6).
+    // Scale scan and probation windows proportionally to bank capacity (rounded to even so ping-pong
+    // half-lots stay symmetric; no upper cap on scan_slots so wide 48/80 GB banks avoid tiny lots).
     static constexpr int scan_slots_for(int cap) noexcept {
         if (cap <= 8) return 0;
-        const int s = cap / 8;
+        const int s = ((cap / 8) + 1) & ~1;
         return s < 4 ? 4 : s;
     }
     static constexpr int probation_slots_for(int cap) noexcept {

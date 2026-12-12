@@ -495,8 +495,8 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
             pack_into(res_head, int(head_n), res_lots);
             if (!res_tail.empty()) {
                 const size_t n_cold = cold_lots.size();
-                const int res_step = int((res_tail.size() + n_cold - 1) / n_cold);
-                pack_into(res_tail, std::max(1, res_step), res_lots);
+                const int res_step = std::max(20, int((res_tail.size() + n_cold - 1) / n_cold));
+                pack_into(res_tail, res_step, res_lots);
             }
             out.cold_lot_begin = 1;
             size_t ri = 0, ci = 0;

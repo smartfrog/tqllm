@@ -236,8 +236,8 @@ void test_adaptive_heat_policy() {
     using namespace tqllm;
     check(kDs41PeerDripExperts == 12 && kDs41PeerDripExpertsTier == 24,
           "peer drip ceiling distinguishes GGUF repack (12) vs pinned host tier (24)");
-    check(ExpertHeatPolicy::scan_slots_for(136) == 17 && ExpertHeatPolicy::probation_slots_for(136) == 6,
-          "24 GB+ banks scale scan slots at cap/8 (17) and keep 6 probation slots");
+    check(ExpertHeatPolicy::scan_slots_for(136) == 18 && ExpertHeatPolicy::probation_slots_for(136) == 6,
+          "24 GB+ banks scale scan slots at even ceil(cap/8) (18) and keep 6 probation slots");
     check(ExpertHeatPolicy::scan_slots_for(320) == 40 && ExpertHeatPolicy::probation_slots_for(320) == 6,
           "48/80 GB wide banks scale scan slots proportionally without a 16-slot cap");
     check(ExpertHeatPolicy::scan_slots_for(64) == 8 && ExpertHeatPolicy::probation_slots_for(64) == 4,
@@ -520,6 +520,19 @@ void test_adaptive_heat_policy() {
         const auto mplan = ds41_plan_prefill_lots(wbuck, 50, wres, 300, 4096, false, 48, &wscores, 37, 6, nullptr, 8);
         for (size_t i = 0; i < mplan.lots.size(); ++i)
             if (mplan.is_cold_lot[i]) check(int(mplan.lots[i].size()) <= 8, "max_miss_lot caps cold miss lot size");
+        // 126-slot bank with many cold lots (30+) must keep >=20-expert resident sub-lots (no 3-expert fragmentation).
+        std::vector<std::vector<int>> mbuck(384);
+        for (int e = 0; e < 384; ++e) mbuck[size_t(e)] = {10, 20};
+        std::vector<uint8_t> mres(384, 0);
+        for (int e = 0; e < 126; ++e) mres[size_t(e)] = 1;
+        std::vector<float> mscores(384, 1.f);
+        for (int e = 0; e < 126; ++e) mscores[size_t(e)] = 100.f + float(e);
+        const int mscan = ExpertHeatPolicy::scan_slots_for(126);
+        check(mscan == 16, "scan_slots_for(126) rounds to even 16 for symmetric ping-pong halves");
+        const auto med_plan = ds41_plan_prefill_lots(mbuck, 50, mres, 126, 4096, false, 48, &mscores, mscan, 6);
+        int med_res_lots = 0;
+        for (uint8_t f : med_plan.is_cold_lot) if (!f) ++med_res_lots;
+        check(med_res_lots <= 8, "126-slot bank with 30+ cold lots keeps resident lots >=20 experts (no fragmentation)");
     }
 
     // 9. Cross-hardware generalization: host tier sizing (elastic 512 MiB chunks, WSL guard, env flag),

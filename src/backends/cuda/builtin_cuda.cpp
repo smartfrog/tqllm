@@ -98,7 +98,9 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             check_ds41_split(*comm, *ds, ds_cfg, c, o, margin);
             const uint64_t base_fixed = std::max(uint64_t(2) << 30, margin);
             const uint64_t head_bytes = ds->tensors.at("output.weight").bytes;
-            fixed = base_fixed + head_bytes;
+            // output.weight is allocated only on the last rank (hi == n_layer), not on every rank:
+            // charge it to cost.back() so agree_split balances VRAM and expert slots across all ranks.
+            fixed = base_fixed;
             const uint64_t my_fixed = base_fixed + (comm->rank() == comm->world() - 1 ? head_bytes : 0);
             const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0;
             const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
@@ -114,6 +116,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             }
             shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
             cost = ds41_split_costs(*ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
+            if (!cost.empty()) cost.back() += head_bytes;
             clean_cut = [&](uint32_t cut) { return ds41_cut(ds_cfg, int(cut)).clean(); };
         } else {
             qwen35_split_costs(m, c, slots, o, cost, fixed);
