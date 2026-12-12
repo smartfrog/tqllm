@@ -25,7 +25,7 @@ void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, 
                    float * pre_out, float * post_out, float * comb_out,
                    int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s);
 
-// out[t, c, d] = post[t, c] * y[t, d] + sum_{r=0}^{hc-1} comb[t, r, c] * res[t, r, d] (out must not alias res)
+// out[t, c, d] = post[t, c] * y[t, d] + sum_{r=0}^{hc-1} comb[t, r, c] * res[t, r, d] (safe in-place when out == res)
 void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
                   float * out, int hc, int H, int T, cudaStream_t s);
 
@@ -56,6 +56,8 @@ void ds41_engram_apply(float * h, const float * kv, const float * egate,
 // Clamped SwiGLU (limit > 1e-6f clamps gate <= limit and up in [-limit, limit]).
 void ds41_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out,
                                   int n, float limit, cudaStream_t s);
+void ds41_swiglu_clamp_f32_to_half(const float * g, const float * u, __half * out,
+                                   int n, float limit, cudaStream_t s);
 
 // Scale an FP32 buffer in place: x[i] *= scale.
 void ds41_scale_f32(float * x, float scale, int n, cudaStream_t s);

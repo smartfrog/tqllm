@@ -105,7 +105,8 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                        : 0),
       incoming(ds41_cut(cfg, lo)), outgoing(ds41_cut(cfg, hi)),
       index_group(std::min(chunk, kDs41IndexGroup)),
-      attn_splits(ds41_attn_splits(cfg.n_heads, device_caps().sm_count, compact_ckv && has_mma_m16n8())) {
+      sm_count(std::max(1, device_caps().sm_count)),
+      attn_splits(ds41_attn_splits(cfg.n_heads, sm_count, compact_ckv && has_mma_m16n8())) {
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
     initial_host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
@@ -208,7 +209,7 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
             result.mat = format->load(raw, rows, cols, put, s());
             if (!result.mat.fmt || result.mat.fmt->basis() != Basis::Plain)
                 throw std::runtime_error("deepseek41: unsupported CUDA weight layout for " + name);
-            if (groups == 1 && (result.mat.fmt->u4h_id() == 6 || result.mat.fmt->u4h_id() == 7))
+            if (groups == 1 && tqllm_cuda::dense_tiled_block_bytes(result.mat.fmt->u4h_id()) > 0)
                 tile_dense(result.mat, s());
         }
         if (groups > 1) {
@@ -428,6 +429,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     }
     const auto plan = expert_layer_slots(budget, slot_bytes, spread, cfg.n_experts_used, cfg.n_experts);
     expert_bytes = plan.bytes + padding_with_tier;
+    host_tier_vram_bank_b = plan.bytes;
     layer_slot_bytes = std::move(slot_bytes);
     layer_planned_slots = plan.slots;
     res_slot_cache.resize(local.size());
@@ -503,9 +505,9 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     auto avail_now = [] { return uint64_t(host_available_ram_bytes()); };
     const int before = host_tier->attached_chunks();
     const uint64_t cur_avail = avail_now();
-    // Apply 2-chunk hysteresis on re-attach after initial fit so small OS page-cache fluctuations
+    // Apply hysteresis on re-attach after initial fit so small OS page-cache fluctuations
     // never thrash cudaMallocHost/cudaFreeHost between requests.
-    const uint64_t attach_margin = host_tier_fitted_once ? (3 * chunk_b) : chunk_b;
+    const uint64_t attach_margin = host_tier_fitted_once ? (4 * chunk_b) : (2 * chunk_b);
     const bool want_detach = before > 0 && cur_avail < need;
     const bool want_attach = before < host_tier->chunks() && cur_avail >= need + attach_margin;
     if (host_tier_fitted_once && !want_detach && !want_attach) return;
@@ -519,7 +521,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     }
     ds41_check(cudaDeviceSynchronize(), "draining CUDA before fitting host expert tier");
     host_tier->complete(host_tier->mark() + 1);
-    const uint64_t fit_need = want_detach ? need : (first_fit ? need + chunk_b : need + 2 * chunk_b);
+    const uint64_t fit_need = want_detach ? need : (first_fit ? need + 2 * chunk_b : need + 3 * chunk_b);
     const int now = tqllm::fit_tier_chunks(
         *host_tier, fit_need, avail_now,
         [](size_t bytes) -> char * {
@@ -549,7 +551,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
         return;
     }
     const size_t attached_bytes = size_t(now) * host_tier->chunk_bytes();
-    const bool cb = ds41_host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b);
+    const bool cb = ds41_host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
     host_tier_plan.copy_back = cb;
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/cb);
     host_tier_enabled_in_bank = true;
@@ -567,8 +569,10 @@ size_t Ds41Cuda::current_peer_drip_budget() const {
 void Ds41Cuda::shrink_host_rows() {
     const int engram_width = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
     const size_t base = size_t(chunk) * size_t(std::max(cfg.hc_mult * cfg.hidden, engram_width));
-    if (host_rows.capacity() > base * 4) {
-        host_rows.resize(base);
+    const size_t pf_need = size_t(std::max(chunk, pf_window)) * size_t(std::max(cfg.hidden, engram_width));
+    const size_t keep = std::max(base, pf_need);
+    if (host_rows.capacity() > keep * 2) {
+        host_rows.resize(keep);
         host_rows.shrink_to_fit();
     }
 }
@@ -663,8 +667,13 @@ void Ds41Cuda::allocate_state() {
     const auto win = ds41_rope_freqs(cfg, false), comp = ds41_rope_freqs(cfg, true);
     window_freq = static_cast<const float *>(upload(win.data(), win.size() * sizeof(float)));
     compressed_freq = static_cast<const float *>(upload(comp.data(), comp.size() * sizeof(float)));
-    h = alloc(size_t(chunk) * hc * H); h_next = alloc(size_t(chunk) * hc * H);
+    h = alloc(size_t(chunk) * hc * H);
     pre = alloc(chunk * hc); post = alloc(chunk * hc); comb = alloc(chunk * hc * hc); mix = alloc(chunk * hc * (2 + hc));
+    mhc_split_rows = hc * (2 + hc);
+    mhc_splits = std::clamp((sm_count * 2 + mhc_split_rows - 1) / std::max(1, mhc_split_rows), 4, 16);
+    mhc_split_buf = alloc(size_t(mhc_split_rows) * size_t(mhc_splits));
+    main_split_cap = size_t(std::max({cfg.n_experts, mhc_split_rows, cfg.indexer_heads, 64})) * 16u;
+    main_split_buf = alloc(main_split_cap);
     x = alloc(size_t(chunk) * H); y = alloc(size_t(chunk) * H);
     qr = alloc(chunk * cfg.q_lora_rank); q = alloc(size_t(chunk) * heads * D); kv = alloc(chunk * D);
     attended = alloc(size_t(chunk) * heads * D); o_mid = alloc(chunk * cfg.o_groups * cfg.o_lora_rank);

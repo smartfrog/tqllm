@@ -1120,6 +1120,75 @@ void test_mqa_tc_512() {
     }
 }
 
+void test_hc_post_inplace_and_swiglu_half() {
+    auto run_hc = [](int hc, int H, int T) {
+        std::mt19937 rng(2026 + hc * 17 + T);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> hy(size_t(T) * H), hres(size_t(T) * hc * H);
+        std::vector<float> hpost(size_t(T) * hc), hcomb(size_t(T) * hc * hc);
+        for (float &v : hy) v = dist(rng);
+        for (float &v : hres) v = dist(rng);
+        for (float &v : hpost) v = dist(rng);
+        for (float &v : hcomb) v = dist(rng);
+        float *dy = nullptr, *dres = nullptr, *dpost = nullptr, *dcomb = nullptr, *dout = nullptr;
+        check(cudaMalloc(&dy, hy.size() * sizeof(float)));
+        check(cudaMalloc(&dres, hres.size() * sizeof(float)));
+        check(cudaMalloc(&dpost, hpost.size() * sizeof(float)));
+        check(cudaMalloc(&dcomb, hcomb.size() * sizeof(float)));
+        check(cudaMalloc(&dout, hres.size() * sizeof(float)));
+        check(cudaMemcpy(dy, hy.data(), hy.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(dres, hres.data(), hres.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(dpost, hpost.data(), hpost.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(dcomb, hcomb.data(), hcomb.size() * sizeof(float), cudaMemcpyHostToDevice));
+        tqllm_cuda::ds41_hc_post(dy, dres, dpost, dcomb, dout, hc, H, T, nullptr);
+        tqllm_cuda::ds41_hc_post(dy, dres, dpost, dcomb, dres, hc, H, T, nullptr);
+        check(cudaDeviceSynchronize());
+        std::vector<uint32_t> ref_bits(hres.size()), in_bits(hres.size());
+        check(cudaMemcpy(ref_bits.data(), dout, ref_bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(in_bits.data(), dres, in_bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        check(cudaFree(dy)); check(cudaFree(dres)); check(cudaFree(dpost)); check(cudaFree(dcomb)); check(cudaFree(dout));
+        if (ref_bits != in_bits) throw std::runtime_error("ds41_hc_post in-place != out-of-place");
+        std::vector<float> got(hres.size());
+        std::memcpy(got.data(), in_bits.data(), got.size() * sizeof(float));
+        for (int t = 0; t < T; ++t) {
+            for (int c = 0; c < hc; ++c) {
+                for (int d = 0; d < H; ++d) {
+                    float exp = hpost[size_t(t) * hc + c] * hy[size_t(t) * H + d];
+                    for (int r = 0; r < hc; ++r)
+                        exp += hcomb[(size_t(t) * hc + r) * hc + c] * hres[(size_t(t) * hc + r) * H + d];
+                    if (std::fabs(got[(size_t(t) * hc + c) * H + d] - exp) > 1e-5f)
+                        throw std::runtime_error("ds41_hc_post CPU reference mismatch");
+                }
+            }
+        }
+    };
+    run_hc(4, 5120, 1);
+    run_hc(4, 257, 17);
+    run_hc(3, 128, 5);
+    // Bitwise parity: ds41_swiglu_clamp_f32_to_half vs ds41_swiglu_clamp_f32_to_f32 + common::f32_to_half.
+    constexpr int N = 4099;
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> dist(-12.0f, 12.0f);
+    std::vector<float> hg(N), hu(N);
+    for (int i = 0; i < N; ++i) { hg[i] = dist(rng); hu[i] = dist(rng); }
+    float *dg = nullptr, *du = nullptr, *df = nullptr;
+    __half *dh0 = nullptr, *dh1 = nullptr;
+    check(cudaMalloc(&dg, N * sizeof(float))); check(cudaMalloc(&du, N * sizeof(float)));
+    check(cudaMalloc(&df, N * sizeof(float))); check(cudaMalloc(&dh0, N * sizeof(__half)));
+    check(cudaMalloc(&dh1, N * sizeof(__half)));
+    check(cudaMemcpy(dg, hg.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(du, hu.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+    tqllm_cuda::ds41_swiglu_clamp_f32_to_f32(dg, du, df, N, 7.0f, nullptr);
+    tqllm_cuda::common::f32_to_half(df, dh0, N, nullptr);
+    tqllm_cuda::ds41_swiglu_clamp_f32_to_half(dg, du, dh1, N, 7.0f, nullptr);
+    check(cudaDeviceSynchronize());
+    std::vector<uint16_t> b0(N), b1(N);
+    check(cudaMemcpy(b0.data(), dh0, N * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(b1.data(), dh1, N * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    check(cudaFree(dg)); check(cudaFree(du)); check(cudaFree(df)); check(cudaFree(dh0)); check(cudaFree(dh1));
+    if (b0 != b1) throw std::runtime_error("ds41_swiglu_clamp_f32_to_half bit mismatch");
+}
+
 }  // namespace
 
 int main() {
@@ -1146,6 +1215,7 @@ int main() {
         test_oa_grouped_f32();
         test_fp4_compact_kv();
         test_mqa_tc_512();
+        test_hc_post_inplace_and_swiglu_half();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

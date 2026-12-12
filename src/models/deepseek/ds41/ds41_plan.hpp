@@ -222,13 +222,20 @@ inline uint64_t ds41_estimate_split_slots(uint64_t total_free_budget, uint64_t n
 }
 
 // Whether a pinned host expert tier should copy evicted VRAM experts back to host RAM (exclusive L2):
-// MixedExpertCache calls tier->release() after VRAM upload (moving the host block to LRU head) and the loader
-// drops GGUF OS page cache via discard_pages(). Therefore any partial host tier (< 100 % of rank experts)
-// MUST keep copy_back enabled so VRAM-evicted experts whose host block was overwritten return to pinned RAM
-// instead of falling back to NVMe reads + CPU repack (HostExpertTier::demote() is already a 0-copy no-op
-// whenever the expert is still resident in host RAM). Only a full-rank inclusive tier disables copy_back.
-inline bool ds41_host_tier_needs_copy_back(size_t tier_bytes, size_t rank_experts_bytes) {
-    return tier_bytes > 0 && rank_experts_bytes > 0 && tier_bytes < rank_experts_bytes;
+// - When combined VRAM banks + pinned host tier cover >= 85 % of the rank's routed experts, MixedExpertCache
+//   runs in inclusive MRU mode (no release() on upload, no serialized D2H demote() ahead of H2D misses),
+//   keeping hot experts in VRAM and cold misses in pinned host RAM at full PCIe H2D bandwidth.
+// - When combined coverage is < 85 % (e.g. 32-64 GB RAM boxes or capped TQLLM_HOST_TIER), exclusive copy-back
+//   keeps VRAM-evicted warm experts in pinned host RAM instead of falling back to NVMe reads + CPU repack.
+inline bool ds41_host_tier_needs_copy_back(size_t tier_bytes, size_t rank_experts_bytes,
+                                           size_t vram_bank_bytes = 0) {
+    if (!tier_bytes || !rank_experts_bytes) return false;
+    if (tier_bytes >= rank_experts_bytes) return false;
+    const size_t covered = vram_bank_bytes <= rank_experts_bytes - tier_bytes
+                               ? (tier_bytes + vram_bank_bytes)
+                               : rank_experts_bytes;
+    const size_t thresh = (rank_experts_bytes / 100u) * 85u + ((rank_experts_bytes % 100u) * 85u) / 100u;
+    return covered < thresh;
 }
 
 struct Ds41HostTierEnv {

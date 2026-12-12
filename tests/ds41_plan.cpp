@@ -559,11 +559,15 @@ void test_adaptive_heat_policy() {
     const auto tpw1 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 58 * GiB, 114 * GiB, 2, 2, 2 * GiB, {}, false, 55.0, 100.0);
     check(tpw1.want_bytes > tpw0.want_bytes && tpw1.want_bytes == 42 * GiB && tpw0.want_bytes == 34 * GiB + 512 * MiB,
           "weighted host-tier share gives heavier-expert rank proportionally more pinned chunks");
-    // 9b. Exclusive copy_back is active for every partial host tier and disabled only when full rank fits inclusively:
+    // 9b. Exclusive copy_back is active below 85% combined (VRAM banks + host tier) and disabled at >= 85%:
     check(ds41_host_tier_needs_copy_back(31 * GiB, 52 * GiB),
-          "partial 31/52 GiB host tier enables copy_back so VRAM evictions stay off NVMe");
+          "partial 31/52 GiB host tier (without VRAM) enables copy_back");
     check(!ds41_host_tier_needs_copy_back(52 * GiB, 52 * GiB),
           "full-rank 52/52 GiB host tier stays inclusive with zero D2H copy_back");
+    check(!ds41_host_tier_needs_copy_back(32 * GiB, 56 * GiB, 17 * GiB),
+          "combined 49/56 GiB (87.5% >= 85%) stays inclusive MRU with zero D2H copy_back");
+    check(ds41_host_tier_needs_copy_back(18 * GiB, 56 * GiB, 17 * GiB),
+          "constrained 35/56 GiB (62.5% < 85%) keeps exclusive copy_back enabled");
     check(!ds41_host_tier_needs_copy_back(0, 52 * GiB),
           "disabled host tier disables copy_back");
     // 9c. WSL2 disables auto mode cleanly; explicit GiB cap overrides WSL guard; off disables everywhere:

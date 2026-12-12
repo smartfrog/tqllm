@@ -213,20 +213,50 @@ __global__ void k_hc_mixes(const float * h, const float * raw_mix, const float *
     }
 }
 
-__global__ void k_hc_post(const float * y, const float * res, const float * post, const float * comb,
-                          float * out, int hc, int H, int T) {
+template <int HC>
+__global__ void k_hc_post_fixed(const float * y, const float * res, const float * post, const float * comb,
+                                float * out, int H, int T) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t total = size_t(T) * hc * H;
+    const size_t total = size_t(T) * size_t(H);
     if (idx >= total) return;
-    const int d = int(idx % size_t(H));
-    const size_t tc = idx / size_t(H);
-    const int t = int(tc / size_t(hc));
-    const int c = int(tc % size_t(hc));
-    const float * ct = comb + size_t(t) * hc * hc;
-    const float * rt = res + size_t(t) * hc * H + d;
-    float acc = post[size_t(t) * hc + c] * y[size_t(t) * H + d];
-    for (int r = 0; r < hc; ++r) acc += ct[r * hc + c] * rt[size_t(r) * H];
-    out[idx] = acc;
+    const int t = int(idx / size_t(H));
+    const int d = int(idx - size_t(t) * size_t(H));
+    const float yd = y[idx];
+    const float * pt = post + size_t(t) * HC;
+    const float * ct = comb + size_t(t) * HC * HC;
+    const float * rt = res + size_t(t) * HC * size_t(H) + d;
+    float rv[HC];
+#pragma unroll
+    for (int r = 0; r < HC; ++r) rv[r] = rt[size_t(r) * size_t(H)];
+    float * ot = out + size_t(t) * HC * size_t(H) + d;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        float acc = pt[c] * yd;
+#pragma unroll
+        for (int r = 0; r < HC; ++r) acc += ct[r * HC + c] * rv[r];
+        ot[size_t(c) * size_t(H)] = acc;
+    }
+}
+
+__global__ void k_hc_post_gen(const float * y, const float * res, const float * post, const float * comb,
+                              float * out, int hc, int H, int T) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(T) * size_t(H);
+    if (idx >= total) return;
+    const int t = int(idx / size_t(H));
+    const int d = int(idx - size_t(t) * size_t(H));
+    const float yd = y[idx];
+    const float * pt = post + size_t(t) * size_t(hc);
+    const float * ct = comb + size_t(t) * size_t(hc) * size_t(hc);
+    const float * rt = res + size_t(t) * size_t(hc) * size_t(H) + d;
+    float rv[kMaxHc];
+    for (int r = 0; r < hc; ++r) rv[r] = rt[size_t(r) * size_t(H)];
+    float * ot = out + size_t(t) * size_t(hc) * size_t(H) + d;
+    for (int c = 0; c < hc; ++c) {
+        float acc = pt[c] * yd;
+        for (int r = 0; r < hc; ++r) acc += ct[r * hc + c] * rv[r];
+        ot[size_t(c) * size_t(H)] = acc;
+    }
 }
 
 __global__ void k_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
@@ -385,6 +415,11 @@ __global__ void k_swiglu_clamp_f32_to_f32(const float * g, const float * u, floa
     if (i < n) out[i] = swiglu_clamp_val(g[i], u[i], limit);
 }
 
+__global__ void k_swiglu_clamp_f32_to_half(const float * g, const float * u, __half * out, int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2half(swiglu_clamp_val(g[i], u[i], limit));
+}
+
 __global__ void k_scale_f32(float * x, float scale, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= scale;
@@ -467,9 +502,14 @@ void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, 
 
 void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
                   float * out, int hc, int H, int T, cudaStream_t s) {
-    const size_t n = size_t(T) * hc * H;
-    if (!n) return;
-    k_hc_post<<<unsigned((n + 255) / 256), 256, 0, s>>>(y, res, post, comb, out, hc, H, T);
+    const size_t n = size_t(T) * size_t(H);
+    if (!n || hc <= 0) return;
+    if (hc > kMaxHc) throw std::runtime_error("ds41_hc_post: hc out of range");
+    if (hc == 4) {
+        k_hc_post_fixed<4><<<unsigned((n + 255) / 256), 256, 0, s>>>(y, res, post, comb, out, H, T);
+    } else {
+        k_hc_post_gen<<<unsigned((n + 255) / 256), 256, 0, s>>>(y, res, post, comb, out, hc, H, T);
+    }
 }
 
 void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
@@ -540,6 +580,12 @@ void ds41_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out,
                                   int n, float limit, cudaStream_t s) {
     if (n <= 0) return;
     k_swiglu_clamp_f32_to_f32<<<unsigned((n + 255) / 256), 256, 0, s>>>(g, u, out, n, limit);
+}
+
+void ds41_swiglu_clamp_f32_to_half(const float * g, const float * u, __half * out,
+                                   int n, float limit, cudaStream_t s) {
+    if (n <= 0) return;
+    k_swiglu_clamp_f32_to_half<<<unsigned((n + 255) / 256), 256, 0, s>>>(g, u, out, n, limit);
 }
 
 void ds41_scale_f32(float * x, float scale, int n, cudaStream_t s) {

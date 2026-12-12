@@ -58,7 +58,8 @@ inline bool mmq_needs_ds4(int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; }
 bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tiled, int rows, int k, const int * counts,
                      const int * counts_host, const int * groups, int cap, int slots, int div, const void * yq, int ny,
                      __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t,
-                     const __nv_bfloat16 * gate = nullptr, __half * act = nullptr, int total_assigns = 0);
+                     const __nv_bfloat16 * gate = nullptr, __half * act = nullptr, int total_assigns = 0,
+                     float swiglu_clamp = 0.f);
 // TQFN_TILED: grouped expert kernels read lane-contiguous tiles (16 rows x 4 blocks); tile_expert_rows writes them.
 void set_tiled_experts(bool on);
 bool is_tiled_experts();

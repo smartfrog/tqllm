@@ -225,7 +225,11 @@ struct Ds41Cuda final : Engine {
     const Ds41Cut incoming, outgoing;
     const int index_group;
     int pf_window = 0;
+    int sm_count = 1;
     int attn_splits = kDs41AttnSplits;
+    int mhc_splits = 4;
+    int mhc_split_rows = 0;
+    size_t main_split_cap = 0;
     size_t decode_keep_free = kDs41MinDecodeReserve;  // free bytes the decode keeps (the fit target, at least the floor)
     size_t max_layer_slot_bytes = 0;
     double last_relay_wait_us = 0.0;  // EMA of peer relay wait window during decode (us)
@@ -282,6 +286,7 @@ struct Ds41Cuda final : Engine {
     Ds41HostTierPlan host_tier_plan{};
     size_t host_tier_min_blocks = 0;
     size_t host_tier_total_experts_b = 0;
+    size_t host_tier_vram_bank_b = 0;
     std::vector<int> layer_tier_per_chunk;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
@@ -299,12 +304,12 @@ struct Ds41Cuda final : Engine {
 
     Ds41Matrix head;
     const float *final_norm = nullptr, *window_freq = nullptr, *compressed_freq = nullptr;
-    float *h, *h_next, *pre, *post, *comb, *mix, *x, *y;
+    float *h, *pre, *post, *comb, *mix, *x, *y;
     float *qr, *q, *kv, *attended, *o_mid, *group_input, *group_output;
     float *engram_input = nullptr, *engram_output = nullptr;
     float *latent, *comp_values, *comp_gates, *ik, *iq, *iw, *index_scores, *block_max;
     float *route_scores, *route_weights, *shared, *gate_f, *up_f, *act_f, *down_f, *scores = nullptr;
-    float *attn_split_buf = nullptr;
+    float *attn_split_buf = nullptr, *mhc_split_buf = nullptr, *main_split_buf = nullptr;
     int *expert_ids, *decode_asg_ids = nullptr, *topk_ids, *topk_counts, *next_token;
     const int *o_group_ids = nullptr;
     int *pinned_experts = nullptr, *pinned_slots = nullptr, *pinned_asg = nullptr;
@@ -347,13 +352,14 @@ struct Ds41Cuda final : Engine {
     void allocate_state();
     bool dequant_once(const Mat &w);
     void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized);
+    void project_with_half_in(const Mat &w, const float *input_f32, const __half *input_h, float *output, int n);
     void project_with_half_weights(const Mat &w, const __half *w_h, const float *input, float *output, int n);
     void project(const Mat &w, const float *input, float *output, int n);
     void project_half(const Mat &w, const float *input_f32, const __half *input_h, float *output);
     void project_pair_half(const Mat &a, const Mat &b, const float *input_f32, const __half *input_h,
                            float *out_a, float *out_b);
     void prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
-                      float *post_out, float *comb_out, int n, bool overlap = false);
+                      float *post_out, float *comb_out, int n, bool overlap = false, __half *x_h_out = nullptr);
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
     void compress_into(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
                        const float *x_in, float *vals, float *gates, float *lat, float *ik_out,
@@ -368,9 +374,9 @@ struct Ds41Cuda final : Engine {
                              const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr);
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention_at(const Ds41Layer &w, int layer, int pos, int n,
-                      int *tk_ids, int *tk_counts, uint8_t *cand);
-    void attention(const Ds41Layer &w, int layer, int pos, int n);
-    void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill);
+                      int *tk_ids, int *tk_counts, uint8_t *cand, const __half *x_h = nullptr);
+    void attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h = nullptr);
+    void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);
     void seed_route_trace(uint32_t pos) noexcept;
     std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill);
     void trace_unbanked_layer(int layer, int pos, int n, const int *device_ids, bool is_prefill) noexcept;
