@@ -1,15 +1,82 @@
 #include "ds41_kernels.cuh"
 #include "moe_common.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
 
 void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+template<int hc, int T>
+void test_hc_mixes(int iters) {
+    constexpr int H = 131, dim = hc * H, n = (2 + hc) * hc;
+    // Make both epsilons visible, especially the first row pass's additive epsilon.
+    constexpr float rms_eps = 0.0625f, eps = 0.01f;
+    struct Mixes {
+        float h[T * dim], raw[T * n], scale[3], base[n];
+        float pre[T * hc], post[T * hc], comb[T * hc * hc];
+    };
+    Mixes *x = nullptr;
+    check(cudaMallocManaged(&x, sizeof(Mixes)));
+    try {
+        x->scale[0] = -0.75f;
+        x->scale[1] = 1.25f;
+        x->scale[2] = 0.875f;
+        for (int i = 0; i < n; ++i) x->base[i] = 0.25f * std::cos(float(i));
+        for (int i = 0; i < T * n; ++i) x->raw[i] = std::sin(float(i * 3 + 1));
+        for (int i = 0; i < T * dim; ++i) x->h[i] = (1 + i / dim) * float(i % 31 - 15) / 32;
+        std::fill_n(x->pre, T * hc, NAN);
+        std::fill_n(x->post, T * hc, NAN);
+        std::fill_n(x->comb, T * hc * hc, NAN);
+        tqllm_cuda::ds41_hc_mixes(x->h, x->raw, x->scale, x->base, x->pre, x->post, x->comb,
+                                 hc, H, iters, rms_eps, eps, T, nullptr);
+        check(cudaDeviceSynchronize());
+
+        for (int t = 0; t < T; ++t) {
+            double ss = 0;
+            for (int i = 0; i < dim; ++i) {
+                const double v = x->h[t * dim + i];
+                ss += v * v;
+            }
+            const double rms = std::sqrt(ss / dim + rms_eps);
+            auto logit = [&](int i, int s) { return x->raw[t * n + i] / rms * x->scale[s] + x->base[i]; };
+            auto expect = [&](const char *name, int i, float got, double want) {
+                if (!(std::abs(got - want) < 1e-6))
+                    throw std::runtime_error("hc=" + std::to_string(hc) + " iters=" + std::to_string(iters) +
+                                             " token=" + std::to_string(t) + " wrong " + name + "[" + std::to_string(i) + "]");
+            };
+            for (int i = 0; i < hc; ++i) {
+                expect("pre", i, x->pre[t * hc + i], 1 / (1 + std::exp(-logit(i, 0))) + eps);
+                expect("post", i, x->post[t * hc + i], 2 / (1 + std::exp(-logit(hc + i, 1))));
+            }
+
+            // Bounded logits: exponentiate directly in double, then alternate rows and columns.
+            double comb[hc][hc];
+            for (int r = 0; r < hc; ++r)
+                for (int c = 0; c < hc; ++c) comb[r][c] = std::exp(logit(2 * hc + r * hc + c, 2));
+            for (int pass = 0; pass < 2 * iters; ++pass) {
+                for (int i = 0; i < hc; ++i) {
+                    auto at = [&](int j) -> double & { return pass % 2 ? comb[j][i] : comb[i][j]; };
+                    double sum = pass == 0 ? 0 : eps;
+                    for (int j = 0; j < hc; ++j) sum += at(j);
+                    for (int j = 0; j < hc; ++j) at(j) = at(j) / sum + (pass == 0 ? eps : 0);
+                }
+            }
+            for (int i = 0; i < hc * hc; ++i)
+                expect("comb", i, x->comb[t * hc * hc + i], comb[i / hc][i % hc]);
+        }
+    } catch (...) {
+        cudaFree(x);
+        throw;
+    }
+    check(cudaFree(x));
 }
 
 void test_attention_across_ring_wrap() {
@@ -240,6 +307,11 @@ int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     try {
+        test_hc_mixes<4, 1>(20);
+        test_hc_mixes<4, 5>(1);
+        test_hc_mixes<4, 5>(3);
+        test_hc_mixes<3, 2>(5);
+        test_hc_mixes<16, 2>(2);
         test_attention_across_ring_wrap();
         test_mqa_sparse_attn_512();
         test_partial_warp_fp4();

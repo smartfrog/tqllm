@@ -77,10 +77,21 @@ __global__ void k_hc_pre(const float * h, const float * pre, float * out, int hc
     out[idx] = acc;
 }
 
+constexpr unsigned kHc4Mask = 0xffffu;
+
+// Gather in the scalar loop's order, including its initial zero or epsilon.
+__device__ __forceinline__ float hc_sum4(float v, int first, int stride, float sum) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) sum += __shfl_sync(kHc4Mask, v, first + j * stride);
+    return sum;
+}
+
+template <bool HC4>
 __global__ void k_hc_mixes(const float * h, const float * raw_mix, const float * scale, const float * base,
                            float * pre_out, float * post_out, float * comb_out,
-                           int hc, int H, int iters, float rms_eps, float hc_eps) {
+                           int hc_in, int H, int iters, float rms_eps, float hc_eps) {
     __shared__ double red[32];
+    const int hc = HC4 ? 4 : hc_in;
     const int t = blockIdx.x;
     const size_t hc_dim = size_t(hc) * H;
     const float * ht = h + size_t(t) * hc_dim;
@@ -90,7 +101,10 @@ __global__ void k_hc_mixes(const float * h, const float * raw_mix, const float *
         ss += v * v;
     }
     ss = block_sum_f64(ss, red);
-    if (threadIdx.x != 0) return;
+    constexpr int workers = HC4 ? 16 : 1;
+    const int k = threadIdx.x;
+    if (k >= workers) return;
+    if constexpr (HC4) ss = __shfl_sync(kHc4Mask, ss, 0);
 
     const float inv = float(1.0 / sqrt(ss / double(hc_dim) + double(rms_eps)));
     const int mix_dim = (2 + hc) * hc;
@@ -100,47 +114,68 @@ __global__ void k_hc_mixes(const float * h, const float * raw_mix, const float *
     float * comb = comb_out + size_t(t) * hc * hc;
 
     const float s0 = scale[0], s1 = scale[1], s2 = scale[2];
-    for (int i = 0; i < hc; ++i) {
+    for (int i = k; i < hc; i += workers) {
         pre[i] = common::sigm(mt[i] * inv * s0 + base[i]) + hc_eps;
         post[i] = 2.0f * common::sigm(mt[hc + i] * inv * s1 + base[hc + i]);
     }
 
-    float cmat[kMaxHc * kMaxHc];
-    for (int r = 0; r < hc; ++r) {
+    if constexpr (HC4) {
+        // One matrix entry per lane, row-major. The initial softmax adds epsilon after division.
+        const int col = k % 4, row = k - col;
+        float v = mt[8 + k] * inv * s2 + base[8 + k];
         float m = -INFINITY;
-        for (int c = 0; c < hc; ++c) {
-            const float v = mt[2 * hc + r * hc + c] * inv * s2 + base[2 * hc + r * hc + c];
-            cmat[r * hc + c] = v;
-            if (v > m) m = v;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float u = __shfl_sync(kHc4Mask, v, row + j);
+            if (u > m) m = u;
         }
-        float sum = 0.0f;
-        for (int c = 0; c < hc; ++c) {
-            cmat[r * hc + c] = expf(cmat[r * hc + c] - m);
-            sum += cmat[r * hc + c];
+        v = expf(v - m);
+        v = v / hc_sum4(v, row, 1, 0.0f) + hc_eps;
+        v /= hc_sum4(v, col, 4, hc_eps);
+        #pragma unroll 1
+        for (int it = 1; it < iters; ++it) {
+            v /= hc_sum4(v, row, 1, hc_eps);
+            v /= hc_sum4(v, col, 4, hc_eps);
         }
-        for (int c = 0; c < hc; ++c) cmat[r * hc + c] = cmat[r * hc + c] / sum + hc_eps;
-    }
-
-    auto col_norm = [&]() {
-        for (int c = 0; c < hc; ++c) {
-            float sum = hc_eps;
-            for (int r = 0; r < hc; ++r) sum += cmat[r * hc + c];
-            for (int r = 0; r < hc; ++r) cmat[r * hc + c] /= sum;
-        }
-    };
-    auto row_norm = [&]() {
+        comb[k] = v;
+    } else {
+        float cmat[kMaxHc * kMaxHc];
         for (int r = 0; r < hc; ++r) {
-            float sum = hc_eps;
-            for (int c = 0; c < hc; ++c) sum += cmat[r * hc + c];
-            for (int c = 0; c < hc; ++c) cmat[r * hc + c] /= sum;
+            float m = -INFINITY;
+            for (int c = 0; c < hc; ++c) {
+                const float v = mt[2 * hc + r * hc + c] * inv * s2 + base[2 * hc + r * hc + c];
+                cmat[r * hc + c] = v;
+                if (v > m) m = v;
+            }
+            float sum = 0.0f;
+            for (int c = 0; c < hc; ++c) {
+                cmat[r * hc + c] = expf(cmat[r * hc + c] - m);
+                sum += cmat[r * hc + c];
+            }
+            for (int c = 0; c < hc; ++c) cmat[r * hc + c] = cmat[r * hc + c] / sum + hc_eps;
         }
-    };
-    col_norm();
-    for (int it = 1; it < iters; ++it) {
-        row_norm();
+
+        auto col_norm = [&]() {
+            for (int c = 0; c < hc; ++c) {
+                float sum = hc_eps;
+                for (int r = 0; r < hc; ++r) sum += cmat[r * hc + c];
+                for (int r = 0; r < hc; ++r) cmat[r * hc + c] /= sum;
+            }
+        };
+        auto row_norm = [&]() {
+            for (int r = 0; r < hc; ++r) {
+                float sum = hc_eps;
+                for (int c = 0; c < hc; ++c) sum += cmat[r * hc + c];
+                for (int c = 0; c < hc; ++c) cmat[r * hc + c] /= sum;
+            }
+        };
         col_norm();
+        for (int it = 1; it < iters; ++it) {
+            row_norm();
+            col_norm();
+        }
+        for (int i = 0; i < hc * hc; ++i) comb[i] = cmat[i];
     }
-    for (int i = 0; i < hc * hc; ++i) comb[i] = cmat[i];
 }
 
 __global__ void k_hc_post(const float * y, const float * res, const float * post, const float * comb,
@@ -337,8 +372,13 @@ void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, 
                    int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s) {
     if (T <= 0) return;
     if (hc < 1 || hc > kMaxHc) throw std::runtime_error("ds41_hc_mixes: hc out of range");
-    k_hc_mixes<<<unsigned(T), 256, 0, s>>>(h, raw_mix, scale, base, pre_out, post_out, comb_out,
-                                           hc, H, iters, rms_eps, hc_eps);
+    if (hc == 4) {
+        k_hc_mixes<true><<<unsigned(T), 256, 0, s>>>(h, raw_mix, scale, base, pre_out, post_out, comb_out,
+                                                     hc, H, iters, rms_eps, hc_eps);
+    } else {
+        k_hc_mixes<false><<<unsigned(T), 256, 0, s>>>(h, raw_mix, scale, base, pre_out, post_out, comb_out,
+                                                      hc, H, iters, rms_eps, hc_eps);
+    }
 }
 
 void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
