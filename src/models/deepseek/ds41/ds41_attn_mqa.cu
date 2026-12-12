@@ -490,6 +490,9 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * sw
     }
     const dim3 grid((unsigned(nh) + kMqaWarps - 1) / kMqaWarps, unsigned(T));
     if (D == 512) {
+        if (ckv_fp4 && ds41_sparse_attn_mqa_tc(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+                                               nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, s, true))
+            return true;
         if (T > 1 && T <= 65535 && pos0 >= 0 && pos0 <= INT_MAX - T && win > 0 &&
             ring_cap >= win && ring_cap >= T && ring_cap <= INT_MAX / 2 &&
             max_topk >= 0 && max_topk <= kMqaMaxIds && tqllm::has_mma_m16n8()) {

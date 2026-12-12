@@ -106,4 +106,12 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * sw
                           float scale, bool has_ckv, int T, cudaStream_t s,
                           float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false);
 
+// ---- ds41_attn_mqa_tc.cu ----
+
+// Tensor-core FP16 MMA prefill MQA for D == 512, nh >= 16 on sm_80+; returns false to fall back to ds41_attn_mqa.cu.
+bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
+                             const int * topk_ids, const int * topk_counts, float * out,
+                             int nh, int D, int win, int ring_cap, int pos0, int max_topk,
+                             float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false);
+
 }  // namespace tqllm_cuda

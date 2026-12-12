@@ -17,11 +17,11 @@ namespace tqllm_cuda {
 #define DS41_FP4_HD inline
 #endif
 
-DS41_FP4_HD size_t ds41_fp4_scales_padded(int dim, int blk) {
+DS41_FP4_HD constexpr size_t ds41_fp4_scales_padded(int dim, int blk) {
     return (size_t(dim / blk) + 15u) & ~size_t(15u);
 }
 
-DS41_FP4_HD size_t ds41_fp4_row_bytes(int dim, int blk) {
+DS41_FP4_HD constexpr size_t ds41_fp4_row_bytes(int dim, int blk) {
     return size_t(dim / 2) + ds41_fp4_scales_padded(dim, blk);
 }
 
