@@ -551,10 +551,42 @@ int ds41_cuda_candidate_stride_test(const GgufFile &g, const Ds41Config &cfg, Mo
     return g_failures - before;
 }
 
+void test_prefill_attn_chunk_and_hoist(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const uint32_t ctx = 1152;
+    const int n = 1024;  // > kDs41AttnChunk (960): covers 960 + 64 tail, hoisted ob, swa_step, parallel gather >= 64
+    std::vector<uint32_t> prompt(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) prompt[size_t(i)] = uint32_t((i * 5 + i / 13 + 2) % cfg.vocab);
+
+    auto ref = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+    auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+    ref->set_ignore_eos(true);
+    eng->set_ignore_eos(true);
+    ds41_set_prefill_window(*ref, 128);
+    auto &ds = static_cast<Ds41Cuda &>(*eng);
+
+    const auto want = ref->generate_spec(prompt, 4, 0, nullptr);
+    const auto got = eng->generate_spec(prompt, 4, 0, nullptr);
+    check(ds.pf_work && ds.pf_work->attn_chunk == 960, "prefill attn_chunk reaches 960 for n=1024");
+    check(ds.pf_work && static_cast<const void *>(ds.pf_work->o_mid) == static_cast<const void *>(ds.pf_work->q),
+          "prefill o_mid aliases disjoint q buffer");
+    check(got == want, "960-chunk aliased-q prefill matches 128-window tokens");
+    std::vector<float> l_ref(static_cast<size_t>(cfg.vocab)), l_got(static_cast<size_t>(cfg.vocab));
+    ds41_check(cudaMemcpy(l_ref.data(), ref->logits(), l_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "ref logits");
+    ds41_check(cudaMemcpy(l_got.data(), eng->logits(), l_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "got logits");
+    float max_d = 0.f;
+    for (int i = 0; i < cfg.vocab; ++i) max_d = std::max(max_d, std::fabs(l_ref[size_t(i)] - l_got[size_t(i)]));
+    std::fprintf(stderr, "prefill attn_chunk=960 aliased-q n=1024 logits max_diff=%.6g\n", max_d);
+    check(max_d <= 1e-4f, "960-chunk aliased-q prefill logits match 128-window reference");
+}
+
 int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_chunked_prefill_and_sampling(iq_path);
     test_cuda_borrow_and_cancel(iq_path);
     test_cuda_oa_grouped(std::filesystem::path(iq_path).parent_path().string());
+    test_prefill_attn_chunk_and_hoist(iq_path);
     {
         const auto g = gguf_open(iq_path);
         const auto cfg = ds41_parse_config(g);

@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 namespace tqllm {
 namespace {
@@ -170,28 +173,74 @@ void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, 
         return;
     }
 
+    for (size_t i = 0; i < count; ++i) {
+        if (rows[i] >= num_rows_)
+            throw std::runtime_error("ds41: row index " + std::to_string(rows[i]) + " out of bounds (" +
+                                     std::to_string(num_rows_) + ")");
+    }
+
     std::vector<size_t> order(count);
     std::iota(order.begin(), order.end(), 0);
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rows[a] < rows[b]; });
 
-    std::vector<uint8_t> raw(static_cast<size_t>(row_bytes_));
-    for (size_t idx : order) {
-        const int64_t r = rows[idx];
-        float * out = dst + idx * static_cast<size_t>(cols_);
-        if (r < 0) {
-            std::fill(out, out + cols_, 0.0f);
-            continue;
+    auto process_range = [&](size_t lo, size_t hi) {
+        std::vector<uint8_t> raw(static_cast<size_t>(row_bytes_));
+        int64_t prev_r = -2;
+        const float * prev_out = nullptr;
+        for (size_t k = lo; k < hi; ++k) {
+            const size_t idx = order[k];
+            const int64_t r = rows[idx];
+            float * out = dst + idx * static_cast<size_t>(cols_);
+            if (r < 0) {
+                std::fill(out, out + cols_, 0.0f);
+                continue;
+            }
+            if (r == prev_r && prev_out) {
+                std::memcpy(out, prev_out, static_cast<size_t>(cols_) * sizeof(float));
+                continue;
+            }
+            const uint64_t off = base_offset_ + static_cast<uint64_t>(r) * row_bytes_;
+            read_exact(*file_, raw.data(), static_cast<size_t>(row_bytes_), off);
+            dequantize_host_rows(type_, raw.data(), out, 1, cols_);
+            if (bf16_round) {
+                for (int j = 0; j < cols_; ++j) out[j] = round_bf16(out[j]);
+            }
+            prev_r = r;
+            prev_out = out;
         }
-        if (r >= num_rows_)
-            throw std::runtime_error("ds41: row index " + std::to_string(r) + " out of bounds (" +
-                                     std::to_string(num_rows_) + ")");
-        const uint64_t off = base_offset_ + static_cast<uint64_t>(r) * row_bytes_;
-        read_exact(*file_, raw.data(), static_cast<size_t>(row_bytes_), off);
-        dequantize_host_rows(type_, raw.data(), out, 1, cols_);
-        if (bf16_round) {
-            for (int j = 0; j < cols_; ++j) out[j] = round_bf16(out[j]);
-        }
+    };
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t nthreads = count >= 256 ? std::min<size_t>(8, std::max<size_t>(1, hw ? hw / 2 : 4)) : 1;
+    if (nthreads <= 1) {
+        process_range(0, count);
+        return;
     }
+    std::exception_ptr err;
+    std::mutex err_mu;
+    auto run_slice = [&](size_t lo, size_t hi) {
+        try {
+            process_range(lo, hi);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!err) err = std::current_exception();
+        }
+    };
+    struct AutoJoin {
+        std::vector<std::thread> threads;
+        ~AutoJoin() {
+            for (auto & th : threads) if (th.joinable()) th.join();
+        }
+    } pool;
+    pool.threads.reserve(nthreads - 1);
+    for (size_t tid = 1; tid < nthreads; ++tid) {
+        const size_t lo = (count * tid) / nthreads;
+        const size_t hi = (count * (tid + 1)) / nthreads;
+        pool.threads.emplace_back(run_slice, lo, hi);
+    }
+    run_slice(0, count / nthreads);
+    for (auto & th : pool.threads) th.join();
+    if (err) std::rethrow_exception(err);
 }
 
 }  // namespace tqllm

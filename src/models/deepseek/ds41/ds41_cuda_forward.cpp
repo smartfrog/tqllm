@@ -777,9 +777,21 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     uint8_t *shared_buf = w->alloc<uint8_t>(std::max(size_t(2) * q_pitch, down_bytes));
     w->q = q_bytes ? reinterpret_cast<float *>(shared_buf) : nullptr;
     w->attended = q_bytes ? reinterpret_cast<float *>(shared_buf + q_pitch) : nullptr;
-    w->o_mid = w->alloc(size_t(w->attn_chunk) * cfg.o_groups * cfg.o_lora_rank);
-    w->group_in = w->alloc(size_t(w->attn_chunk) * heads * D / cfg.o_groups);
-    w->group_out = w->alloc(size_t(w->attn_chunk) * cfg.o_lora_rank);
+    const size_t o_mid_elems = size_t(w->attn_chunk) * size_t(cfg.o_groups) * size_t(cfg.o_lora_rank);
+    const size_t o_mid_pitch = (o_mid_elems * sizeof(float) + 255u) & ~size_t(255u);
+    const size_t gin_elems = cfg.o_groups > 1 ? size_t(w->attn_chunk) * heads * D / size_t(cfg.o_groups) : 0;
+    const size_t gout_elems = cfg.o_groups > 1 ? size_t(w->attn_chunk) * cfg.o_lora_rank : 0;
+    const size_t gin_pitch = (gin_elems * sizeof(float) + 255u) & ~size_t(255u);
+    if (q_bytes > 0 && o_mid_pitch + gin_pitch + gout_elems * sizeof(float) <= q_pitch) {
+        // o_mid, group_in and group_out are only live inside attention_output_at after sparse_attn finishes reading q.
+        w->o_mid = o_mid_elems ? reinterpret_cast<float *>(shared_buf) : nullptr;
+        w->group_in = gin_elems ? reinterpret_cast<float *>(shared_buf + o_mid_pitch) : nullptr;
+        w->group_out = gout_elems ? reinterpret_cast<float *>(shared_buf + o_mid_pitch + gin_pitch) : nullptr;
+    } else {
+        w->o_mid = w->alloc(o_mid_elems);
+        w->group_in = gin_elems ? w->alloc(gin_elems) : nullptr;
+        w->group_out = gout_elems ? w->alloc(gout_elems) : nullptr;
+    }
     w->xh = w->alloc<__half>(size_t(win_cap) * H);
     w->down_b = down_bytes ? reinterpret_cast<__nv_bfloat16 *>(shared_buf) : nullptr;
     w->ids = w->alloc<int>(size_t(win_cap) * K);
@@ -950,22 +962,16 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         if (wpos == 0) history.clear();
         if (lo == 0) {
             gate.check();
-            for (int d = 0; d < n; d += chunk) {
-                const int nd = std::min(chunk, n - d);
-                const std::vector<int64_t> rows(ids + d, ids + d + nd);
-                embedding.gather_f32(rows.data(), nd, host_rows.data(), reference_quant);
-                for (int t = nd - 1; t >= 0; --t)
-                    for (int c = hc - 1; c >= 0; --c) {
-                        const size_t dst = size_t(t) * hc + c;
-                        if (dst != size_t(t))
-                            std::copy_n(host_rows.data() + size_t(t) * H, H, host_rows.data() + dst * H);
-                    }
-                ds41_check(cudaMemcpyAsync(pf.h + size_t(d) * hc * H, host_rows.data(),
-                                          size_t(nd) * hc * H * sizeof(float), cudaMemcpyHostToDevice, s()),
-                           "uploading layer-major embeddings");
-                synchronize();
-                ds41_init_pre(pf.pre + size_t(d) * hc, hc, nd, s());
-            }
+            std::vector<int64_t> rows(static_cast<size_t>(n));
+            for (int t = 0; t < n; ++t) rows[size_t(t)] = int64_t(ids[t]);
+            const size_t emb_elems = size_t(n) * H;
+            if (host_rows.size() < emb_elems) host_rows.resize(emb_elems);
+            embedding.gather_f32(rows.data(), size_t(n), host_rows.data(), reference_quant);
+            ds41_check(cudaMemcpyAsync(pf.y, host_rows.data(), emb_elems * sizeof(float),
+                                      cudaMemcpyHostToDevice, s()), "uploading layer-major embeddings");
+            synchronize();
+            ds41_broadcast_embed(pf.y, pf.h, hc, H, n, s());
+            ds41_init_pre(pf.pre, hc, n, s());
             lap(Ds41Prof::embed);
         } else {
             gate.follow();
@@ -987,23 +993,57 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             }
         }
 
+        struct ScopedInputHalf {
+            __half *&ptr;
+            size_t &elems;
+            __half *saved_ptr;
+            size_t saved_elems;
+            ScopedInputHalf(__half *&p, size_t &e, __half *alt, size_t alt_e)
+                : ptr(p), elems(e), saved_ptr(p), saved_elems(e) {
+                if (alt && alt_e > e) { ptr = alt; elems = alt_e; }
+            }
+            ~ScopedInputHalf() { ptr = saved_ptr; elems = saved_elems; }
+        };
+
         for (int l = lo; l < hi; ++l) {
             gate.check();
             const auto &w = local[l - lo];
             const int local_layer = l - lo;
+            // Activate only when n * K >= kDs41BatchAssign so GEMM batching depends solely on n, never on retained pf_work size.
+            const size_t big_in_elems = (size_t(n) * size_t(K) >= size_t(kDs41BatchAssign)) ? size_t(pf.batch_cap) * H : 0;
+            {
+            // Reuse pf.batch_xh (dead outside the routed expert lot loop) so dense prefill GEMMs run in one full batch.
+            ScopedInputHalf big_in(input_half, input_half_elems, pf.batch_xh, big_in_elems);
             if (w.engram_gate) {
                 const int cols = cfg.engram_cols;
+                const size_t engram_w = size_t(cols) * size_t(cfg.engram_head_dim);
                 const int64_t *layer_hashes = hashes.data() + size_t(cfg.engram_index(l)) * size_t(n) * cols;
                 const bool pre_dq = dequant_once(w.engram.mat);
-                for (int d = 0; d < n; d += chunk) {
-                    const int nd = std::min(chunk, n - d), count = nd * cols;
-                    engram.gather_f32(layer_hashes + size_t(d) * cols, count, host_rows.data(), reference_quant);
-                    ds41_check(cudaMemcpyAsync(engram_input, host_rows.data(),
-                                              size_t(count) * cfg.engram_head_dim * sizeof(float),
+                const size_t eff_q = size_t(std::min(n, pf.attn_chunk)) * heads * D;
+                if (size_t(n) * engram_w <= eff_q && size_t(hc + 1) * H <= eff_q) {
+                    const size_t eng_elems = size_t(n) * engram_w;
+                    if (host_rows.size() < eng_elems) host_rows.resize(eng_elems);
+                    engram.gather_f32(layer_hashes, size_t(n) * cols, host_rows.data(), reference_quant);
+                    ds41_check(cudaMemcpyAsync(pf.q, host_rows.data(), eng_elems * sizeof(float),
                                               cudaMemcpyHostToDevice, s()), "uploading layer-major Engram rows");
                     synchronize();
-                    project_with_dequant(w.engram.mat, engram_input, engram_output, nd, pre_dq);
-                    ds41_engram_apply(pf.h + size_t(d) * hc * H, engram_output, w.engram_gate, hc, H, cfg.rms_eps, nd, s());
+                    const int eng_step = int(std::min<size_t>(size_t(n), eff_q / (size_t(hc + 1) * H)));
+                    for (int d = 0; d < n; d += eng_step) {
+                        const int nd = std::min(eng_step, n - d);
+                        project_with_dequant(w.engram.mat, pf.q + size_t(d) * engram_w, pf.attended, nd, pre_dq);
+                        ds41_engram_apply(pf.h + size_t(d) * hc * H, pf.attended, w.engram_gate, hc, H, cfg.rms_eps, nd, s());
+                    }
+                } else {
+                    for (int d = 0; d < n; d += chunk) {
+                        const int nd = std::min(chunk, n - d), count = nd * cols;
+                        engram.gather_f32(layer_hashes + size_t(d) * cols, count, host_rows.data(), reference_quant);
+                        ds41_check(cudaMemcpyAsync(engram_input, host_rows.data(),
+                                                  size_t(count) * cfg.engram_head_dim * sizeof(float),
+                                                  cudaMemcpyHostToDevice, s()), "uploading layer-major Engram rows");
+                        synchronize();
+                        project_with_dequant(w.engram.mat, engram_input, engram_output, nd, pre_dq);
+                        ds41_engram_apply(pf.h + size_t(d) * hc * H, engram_output, w.engram_gate, hc, H, cfg.rms_eps, nd, s());
+                    }
                 }
                 lap(Ds41Prof::embed);
             }
@@ -1045,8 +1085,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 const int ns = std::min(pf.attn_chunk, n - d);
                 project(w.qb.mat, pf.qr + size_t(d) * cfg.q_lora_rank, pf.q, ns);
                 ds41_rope_tail(pf.q, heads, D, rd, freq, wpos + d, 1, false, ns, s());
-                for (int sub = 0; sub < ns; sub += chunk) {
-                    const int nsub = std::min(chunk, ns - sub);
+                const int swa_step = (ring_rows >= int(capacity))
+                                         ? ns
+                                         : std::max(1, std::min(ns, ring_rows - cfg.sliding_window + 1));
+                for (int sub = 0; sub < ns; sub += swa_step) {
+                    const int nsub = std::min(swa_step, ns - sub);
                     ds41_swa_write_ring(pf.kv + size_t(d + sub) * D, ring, D, ring_rows, wpos + d + sub, nsub, s());
                     ds41_sparse_attn(pf.q + size_t(sub) * heads * D, w.sinks, ring, comp,
                                      pf.topk_ids + size_t(d + sub) * cfg.indexer_top_k, pf.topk_counts + d + sub,
@@ -1059,6 +1102,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             }
             hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);
             lap(Ds41Prof::attn);
+            }
 
             // FFN sublayer: mHC prepare, router, shared expert, and routed experts.
             const float limit = cfg.swiglu_clamp_exp[l];
@@ -1090,6 +1134,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 lap(Ds41Prof::expert);
             } else {
                 // Full-window FFN prepare, router, FP16 routed input, and batched shared expert.
+                {
+                ScopedInputHalf big_in(input_half, input_half_elems, pf.batch_xh, big_in_elems);
                 prepare_into(w.ffn, pf.h, pf.pre, pf.y, pf.mix, pf.post, pf.comb, n);
                 project(w.router.mat, pf.y, pf.route_scores, n);
                 moe_common::route_sqrt_softplus(pf.route_scores, w.router_bias, pf.ids, pf.weights, E, K,
@@ -1116,6 +1162,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                             project(w.shared_down.mat, act_f, pf.y + size_t(d) * H, nd);
                         }
                     }
+                }
                 }
 
                 const size_t total_asg = size_t(n) * K;

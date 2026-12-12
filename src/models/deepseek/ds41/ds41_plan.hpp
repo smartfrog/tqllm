@@ -23,7 +23,7 @@
 namespace tqllm {
 
 inline constexpr int kDs41PlanChunk = 64;
-inline constexpr int kDs41PlanAttnChunk = 256;
+inline constexpr int kDs41PlanAttnChunk = 960;
 inline constexpr int kDs41PlanPrefillMax = 4096;
 inline constexpr int kDs41PlanBatchAssign = 4096;
 inline constexpr int kDs41PlanTailTokens = 256;
@@ -79,9 +79,15 @@ inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x
     const size_t q_bytes = attn_s * heads * D * sizeof(float);
     const size_t q_pitch = (q_bytes + 255u) & ~size_t(255u);
     const size_t shared_bytes = std::max(size_t(2) * q_pitch, size_t(w) * K * H * 2);  // q+attended vs down_b
-    const size_t attn_bytes =
-        attn_s * (size_t(s.o_groups) * size_t(s.o_lora_rank) +
-                  (heads * D / size_t(std::max(1, s.o_groups))) + size_t(s.o_lora_rank)) * sizeof(float);
+    const size_t og = size_t(std::max(1, s.o_groups));
+    const size_t o_mid_bytes = attn_s * og * size_t(s.o_lora_rank) * sizeof(float);
+    const size_t o_mid_pitch = (o_mid_bytes + 255u) & ~size_t(255u);
+    const size_t gin_bytes = (og > 1 && heads > 0) ? attn_s * (heads * D / og) * sizeof(float) : 0;
+    const size_t gin_pitch = (gin_bytes + 255u) & ~size_t(255u);
+    const size_t gout_bytes = (og > 1 && heads > 0) ? attn_s * size_t(s.o_lora_rank) * sizeof(float) : 0;
+    // o_mid, group_in and group_out are only live inside attention_output_at after sparse_attn finishes reading q.
+    const bool alias_q = heads > 0 && q_bytes > 0 && (o_mid_pitch + gin_pitch + gout_bytes <= q_pitch);
+    const size_t attn_bytes = alias_q ? 0 : (o_mid_bytes + gin_bytes + gout_bytes);
     const size_t batch_bytes =
         batch_cap * (H * 4 + F * 6 + 2 * sizeof(int)) + mq_x_bytes + mq_a_bytes +
         (max_slots + batch_cap) * 8 + max_slots * sizeof(int) +  // int2 = 8 bytes

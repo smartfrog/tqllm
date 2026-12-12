@@ -96,10 +96,14 @@ void test_candidate_stride() {
     shared_a.top_k = shared_b.top_k = 6;
     shared_a.head_dim = shared_b.head_dim = 512;
     shared_a.n_heads = 64;
+    shared_a.o_groups = shared_b.o_groups = 8;
+    shared_a.o_lora_rank = 512;
+    shared_b.o_lora_rank = 0;
     shared_b.n_heads = 0;
-    const size_t o_in_bytes = size_t(kDs41PlanAttnChunk) * 64 * 512 * sizeof(float);
-    check(ds41_prefill_work_bytes(shared_a, 4096, 0, 0) - ds41_prefill_work_bytes(shared_b, 4096, 0, 0) == o_in_bytes,
-          "q and attended share storage with down_b when down_b is larger");
+    check(kDs41PlanAttnChunk == 960, "prefill attn chunk fits 2x q/attended inside down_b");
+    // At w=4096, 2*960*64*512*4 == 240 MiB == down_b, and o_mid+group_in+group_out (31.9 MiB) alias inside q (120 MiB).
+    check(ds41_prefill_work_bytes(shared_a, 4096, 0, 0) == ds41_prefill_work_bytes(shared_b, 4096, 0, 0),
+          "q, attended, o_mid, group_in and group_out add zero bytes beyond down_b at w=4096");
 }
 
 void test_unbuilt_borrow_selection() {

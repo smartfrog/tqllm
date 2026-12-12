@@ -91,6 +91,15 @@ __global__ void k_init_pre(float * pre, int hc, int T) {
     pre[idx] = (idx % hc) == 0 ? 1.0f : 0.0f;
 }
 
+__global__ void k_broadcast_embed(const float * __restrict__ src, float * __restrict__ dst, int hc, int H, int T) {
+    const size_t total = size_t(T) * size_t(hc) * size_t(H);
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const size_t d = i % size_t(H);
+    const size_t t = i / (size_t(hc) * size_t(H));
+    dst[i] = src[t * size_t(H) + d];
+}
+
 __global__ void k_hc_pre(const float * h, const float * pre, float * out, int hc, int H, int T) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= size_t(T) * H) return;
@@ -428,6 +437,12 @@ void ds41_init_pre(float * pre, int hc, int T, cudaStream_t s) {
     const int n = T * hc;
     if (n <= 0) return;
     k_init_pre<<<(n + 255) / 256, 256, 0, s>>>(pre, hc, T);
+}
+
+void ds41_broadcast_embed(const float * src, float * dst, int hc, int H, int T, cudaStream_t s) {
+    const size_t total = size_t(T) * size_t(hc) * size_t(H);
+    if (!total || hc <= 0 || H <= 0 || T <= 0) return;
+    k_broadcast_embed<<<unsigned((total + 255) / 256), 256, 0, s>>>(src, dst, hc, H, T);
 }
 
 void ds41_hc_pre(const float * h, const float * pre, float * out, int hc, int H, int T, cudaStream_t s) {

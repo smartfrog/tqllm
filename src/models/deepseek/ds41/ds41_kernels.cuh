@@ -13,6 +13,9 @@ namespace tqllm_cuda {
 // Initialize lagged mHC pre weights: pre[t, 0] = 1, pre[t, 1..hc-1] = 0.
 void ds41_init_pre(float * pre, int hc, int T, cudaStream_t s);
 
+// Broadcast token embeddings src[T, H] across all hc streams into dst[T, hc, H].
+void ds41_broadcast_embed(const float * src, float * dst, int hc, int H, int T, cudaStream_t s);
+
 // out[t, d] = sum_{s=0}^{hc-1} pre[t, s] * h[t, s, d]
 void ds41_hc_pre(const float * h, const float * pre, float * out, int hc, int H, int T, cudaStream_t s);
 
