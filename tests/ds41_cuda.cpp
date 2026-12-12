@@ -529,10 +529,10 @@ void test_oa_grouped_f32() {
         if (toggle_tiled) tqllm_cuda::set_tiled_experts(true);
         check(cudaMemset(d_xh.p, 0xff, size_t(total_in) * sizeof(__half)));
         tqllm_cuda::common::f32_to_half(att, xh, total_in, nullptr);
-        if (!tqllm::u4h_grouped_matvec_f32_supported(mat, groups, rank, xh, got_mid, ids))
-            throw std::runtime_error("u4h_grouped_matvec_f32_supported unexpectedly rejected valid Q5_K/Q6_K OA");
-        if (!tqllm::u4h_grouped_matvec_f32(mat, xh, got_mid, groups, rank, ids, nullptr))
-            throw std::runtime_error("u4h_grouped_matvec_f32 unexpectedly failed on valid Q5_K/Q6_K OA");
+        if (!mat.fmt->grouped_matvec_f32_supported(mat, groups, rank, xh, got_mid, ids))
+            throw std::runtime_error("WeightFormat::grouped_matvec_f32_supported unexpectedly rejected valid Q5_K/Q6_K OA");
+        if (!mat.fmt->grouped_matvec_f32(mat, xh, got_mid, groups, rank, ids, nullptr))
+            throw std::runtime_error("WeightFormat::grouped_matvec_f32 unexpectedly failed on valid Q5_K/Q6_K OA");
         check(cudaDeviceSynchronize());
 
         std::vector<uint32_t> ref_bits(3 * size_t(total_rows)), got_bits(3 * size_t(total_rows));
@@ -585,8 +585,10 @@ void test_oa_grouped_f32() {
         auto expect_reject = [&](const tqllm::Mat &m, int g, int r, const __half *xp, float *yp, const int *ip,
                                  const char *why) {
             check(cudaMemset(d_y.p, 0xff, size_t(G * R) * sizeof(float)));
-            if (tqllm::u4h_grouped_matvec_f32(m, xp, yp, g, r, ip, nullptr))
-                throw std::runtime_error(std::string("u4h_grouped_matvec_f32 should reject: ") + why);
+            const bool ran = m.fmt ? m.fmt->grouped_matvec_f32(m, xp, yp, g, r, ip, nullptr)
+                                   : tqllm::u4h_grouped_matvec_f32(m, xp, yp, g, r, ip, nullptr);
+            if (ran)
+                throw std::runtime_error(std::string("grouped_matvec_f32 should reject: ") + why);
             check(cudaDeviceSynchronize());
             std::vector<uint32_t> bits(size_t(G * R));
             check(cudaMemcpy(bits.data(), d_y.p, bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));

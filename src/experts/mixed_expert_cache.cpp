@@ -138,7 +138,7 @@ struct MixedExpertCache::State {
         return dt >= 256 ? 0.f : heat[k] * heat_pow[dt];
     }
     std::array<float, 256> heat_pow{};
-    bool adaptive_heat = false; ExpertHeatPolicy policy;
+    bool adaptive_heat = false, has_prefill_lots = false; ExpertHeatPolicy policy;
     std::vector<uint32_t> evicted_at, layer_calls;  // refetch accounting: the layer's call count at an expert's eviction (0: never)
     void note_evict(int layer, Bank & b, int slot) {
         const int old = b.ids[size_t(slot)]; if (old < 0) return;
@@ -319,7 +319,6 @@ struct MixedExpertCache::State {
             throw std::invalid_argument("mixed cache: invalid dimensions or source");
         frequency.resize(size_t(l) * e); heat.assign(size_t(l) * e, 0.f); heat_at.assign(size_t(l) * e, 0u); layer_uses.assign(size_t(l), 0u);
         heat_pow[0] = 1.f; for (size_t k = 1; k < heat_pow.size(); ++k) heat_pow[k] = heat_pow[k - 1] * kHeatDecay;
-        policy.init(l, e);
         mark.assign(size_t(e), 0u); where.assign(size_t(e), -1);
         {
             std::lock_guard<std::mutex> lock(link_traces_mu());
@@ -613,9 +612,10 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     if (layer < int(s.planned.size())) s.planned[size_t(layer)] = 0;
     const int capacity = bank ? bank->cap : (temporary_slots ? temporary_slots : s.cap_of(layer));
     if (needed.size() > size_t(capacity)) throw std::invalid_argument("mixed cache: active set exceeds slots");
+    if (prefill_lot) s.has_prefill_lots = true;
     if (s.miss_stream && s.active >= 0) {
         auto & prev = *s.banks.at(s.active);
-        if (prev.used) { std::swap(prev.released, prev.prev_released); prev.prev_used = true; }
+        if (s.has_prefill_lots && prev.used) { std::swap(prev.released, prev.prev_released); prev.prev_used = true; }
         if (!prev.released) checked(cudaEventCreateWithFlags(&prev.released, cudaEventDisableTiming));
         checked(cudaEventRecord(prev.released, s.stream)); prev.used = true;
     }
@@ -1657,12 +1657,12 @@ bool MixedExpertCache::full_bank(int layer, std::vector<int> & slot_of) const {
         if (ids[slot] >= 0 && ids[slot] < s.experts && slot_of[size_t(ids[slot])] < 0) { slot_of[size_t(ids[slot])] = slot; ++found; }
     return found == s.experts;
 }
-void MixedExpertCache::set_batch_source(BatchSource source) { state_->batch_source=std::move(source); }
-void MixedExpertCache::set_async_batch_source(AsyncBatchSource source) { state_->async_batch_source=std::move(source); }
-void MixedExpertCache::set_loader_miss_pipeline(bool enabled) {
-    state_->pipeline_loader_misses = enabled && !state_->repack_pool_unavailable;
+void MixedExpertCache::set_batch_source(BatchSource source) { state_->batch_source = std::move(source); }
+void MixedExpertCache::set_async_batch_source(AsyncBatchSource source) { state_->async_batch_source = std::move(source); }
+void MixedExpertCache::set_loader_miss_pipeline(bool enabled) { state_->pipeline_loader_misses = enabled && !state_->repack_pool_unavailable; }
+void MixedExpertCache::set_adaptive_heat(bool enabled) {
+    auto & s = *state_; if (enabled && s.policy.layers != s.layers) s.policy.init(s.layers, s.experts); s.adaptive_heat = enabled;
 }
-void MixedExpertCache::set_adaptive_heat(bool enabled) { state_->adaptive_heat = enabled; }
 std::vector<float> MixedExpertCache::begin_prefill_window(int layer, const std::vector<int> & tc, const std::vector<int> & tot, int cap, bool borrowed) {
     return (state_->adaptive_heat && !host_coherent()) ? state_->policy.begin_prefill_window(layer, tc, tot, cap, borrowed) : std::vector<float>{};
 }
@@ -1965,7 +1965,7 @@ void MixedExpertCache::release_bank(int layer) {
     if (s.active == layer) s.active = -1;
     ++s.counters.bank_drops; s.banks.erase(it);
 }
-void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); s.policy.reset(); }
+void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); if (s.policy.layers) s.policy.reset(); }
 void MixedExpertCache::add_device_counters(uint64_t hits, uint64_t misses, uint64_t prefetched, uint64_t bytes) {
     auto & s = *state_; s.counters.hits += hits; s.counters.misses += misses; s.counters.transfer_bytes += bytes; s.prefetch_count += prefetched;
 }
@@ -1988,6 +1988,6 @@ void MixedExpertCache::clear() {
     auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.drip_quiesce();
     checked(s.raw_repack.sync_split());
     s.active = -1; s.banks.clear(); s.refill_queue.clear();
-    std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); s.policy.reset(); s.counters = {}; s.peak = s.clock = 0;
+    std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); if (s.policy.layers) s.policy.reset(); s.counters = {}; s.peak = s.clock = 0;
 }
 }

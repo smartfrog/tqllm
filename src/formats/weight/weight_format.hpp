@@ -92,6 +92,15 @@ struct WeightFormat {
     // y[n][rows] = W x[n] for n <= max_matvec_cols(); x in basis().
     virtual void matvec(const Mat &, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t) const = 0;
     virtual void matvec_f32(const Mat &, const __half * x, float * y, int n, cudaStream_t) const;
+    // Grouped T=1 FP32 matvec over `groups` contiguous slices of `rows_per_group` rows (m.rows == groups * rows_per_group),
+    // with per-group input x[g * m.cols] and slice index group_ids[g]; bitwise identical to per-slice matvec_f32(..., 1, s).
+    // Returns false without launching when format, geometry, alignment, or device capability is unsupported.
+    virtual bool grouped_matvec_f32_supported(const Mat & m, int groups, int rows_per_group,
+                                              const __half * x = nullptr, const float * y = nullptr,
+                                              const int * group_ids = nullptr) const;
+    virtual bool grouped_matvec_f32(const Mat & m, const __half * x, float * y,
+                                    int groups, int rows_per_group, const int * group_ids,
+                                    cudaStream_t s) const;
     // Dynamic per-token INT8 activation path (FITQ A8): engines share one activation across matrices with equal
     // a8_input_key() and dispatch every dense projection through project_a8() without naming the format.
     virtual bool has_a8() const { return false; }

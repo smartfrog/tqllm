@@ -10,7 +10,6 @@
 #include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
 #include "tp_comm.hpp"
-#include "u4h_grouped_f32.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -266,11 +265,11 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
     if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
     if (groups == 1) {
         project(w.oa.mat, att, mid, n);
-    } else if (n == 1 && o_group_ids && w.oa.mat.cols == width &&
+    } else if (n == 1 && o_group_ids && w.oa.mat.fmt && w.oa.mat.cols == width &&
                size_t(heads) * size_t(D) <= input_half_elems &&
-               u4h_grouped_matvec_f32_supported(w.oa.mat, groups, rank, input_half, mid, o_group_ids)) {
+               w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, groups, rank, input_half, mid, o_group_ids)) {
         common::f32_to_half(att, input_half, heads * D, s());
-        if (!u4h_grouped_matvec_f32(w.oa.mat, input_half, mid, groups, rank, o_group_ids, s()))
+        if (!w.oa.mat.fmt->grouped_matvec_f32(w.oa.mat, input_half, mid, groups, rank, o_group_ids, s()))
             throw std::logic_error("deepseek41: grouped attention output projection unexpectedly unsupported");
     } else {
         for (int group = 0; group < groups; ++group) {

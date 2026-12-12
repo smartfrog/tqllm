@@ -151,6 +151,40 @@ ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const W
         se += e * e; sr += dot * dot; ++r.rows_used;
     }
     r.matvec_rel = r.rows_used && sr > 0 ? std::sqrt(se / sr) : 0.0;
+    // Grouped T=1 FP32 matvec hook parity: when supported by a format, grouped output must match per-slice matvec_f32 bit-for-bit.
+    if (pass == 0) {
+        constexpr int kGroups = 4, kGroupRows = kRows / kGroups;
+        __half * dgx = nullptr; float * dgy = nullptr; float * dgr = nullptr; int * dgid = nullptr;
+        check(cudaMalloc(&dgx, size_t(kGroups) * kCols * sizeof(__half)));
+        check(cudaMalloc(&dgy, size_t(kRows) * sizeof(float)));
+        check(cudaMalloc(&dgr, size_t(kRows) * sizeof(float)));
+        check(cudaMalloc(&dgid, size_t(kGroups) * sizeof(int)));
+        if (fmt.grouped_matvec_f32_supported(m, kGroups, kGroupRows, dgx, dgy, dgid)) {
+            std::vector<__half> gx(size_t(kGroups) * kCols);
+            for (auto & v : gx) v = __float2half(nd(rng));
+            const int gids[kGroups] = {0, 1, 2, 3};
+            check(cudaMemcpy(dgx, gx.data(), gx.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            check(cudaMemcpy(dgid, gids, sizeof(gids), cudaMemcpyHostToDevice));
+            if (!fmt.grouped_matvec_f32(m, dgx, dgy, kGroups, kGroupRows, dgid, nullptr)) {
+                r.error = "grouped_matvec_f32 returned false after grouped_matvec_f32_supported returned true";
+            } else {
+                const size_t rb = fmt.row_bytes(kCols), ab = fmt.aux_row_bytes(kCols);
+                for (int g = 0; g < kGroups; ++g) {
+                    Mat sl = m; sl.rows = kGroupRows;
+                    sl.p = static_cast<const char *>(m.p) + size_t(g) * size_t(kGroupRows) * rb;
+                    if (ab) sl.aux = static_cast<const char *>(m.aux) + size_t(g) * size_t(kGroupRows) * ab;
+                    fmt.matvec_f32(sl, dgx + size_t(g) * kCols, dgr + size_t(g) * kGroupRows, 1, nullptr);
+                }
+                std::vector<uint32_t> gy(kRows), gr(kRows);
+                check(cudaMemcpy(gy.data(), dgy, size_t(kRows) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(gr.data(), dgr, size_t(kRows) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                for (int i = 0; i < kRows; ++i)
+                    if (gy[size_t(i)] != gr[size_t(i)]) { r.error = "grouped_matvec_f32 differs from per-slice matvec_f32"; break; }
+            }
+        }
+        cudaFree(dgx); cudaFree(dgy); cudaFree(dgr); cudaFree(dgid);
+        if (!r.error.empty()) return r;
+    }
     r.gap = r.bad && contract_known_gap(type);
     r.ok = (r.bad == 0 || r.gap) && (pass || r.matvec_rel <= 2e-2);
     return r;

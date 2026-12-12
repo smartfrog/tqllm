@@ -1,4 +1,5 @@
 #include "weight_format.hpp"
+#include "u4h_grouped_f32.hpp"
 #include "quant_kernels.cuh"
 #include "device_caps.hpp"
 
@@ -170,6 +171,18 @@ const WeightFormat * expert_weight_format(uint32_t gguf_type) {
 }  // namespace tqllm
 
 namespace tqllm {
+bool WeightFormat::grouped_matvec_f32_supported(const Mat & m, int groups, int rows_per_group,
+                                                const __half * x, const float * y, const int * group_ids) const {
+    Mat view = m;
+    view.fmt = this;
+    return u4h_grouped_matvec_f32_supported(view, groups, rows_per_group, x, y, group_ids);
+}
+bool WeightFormat::grouped_matvec_f32(const Mat & m, const __half * x, float * y,
+                                      int groups, int rows_per_group, const int * group_ids, cudaStream_t s) const {
+    Mat view = m;
+    view.fmt = this;
+    return u4h_grouped_matvec_f32(view, x, y, groups, rows_per_group, group_ids, s);
+}
 bool WeightFormat::gemm_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const {
     const int id = u4h_id();
     if (id < 0 || m.cols % 64) return false;
