@@ -715,8 +715,10 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         return expert_weight_format(type)->has_load_into();
     });
     constexpr size_t kLoaderLot = 8;
-    const bool pipeline = s.pipeline_loader_misses && all_load_into && s.miss_stream && incoming.size() > kLoaderLot &&
-                          !s.prepacked && !s.batch_source && !s.async_batch_source && s.start_repack_pool();
+    const bool pipeline_eligible = s.pipeline_loader_misses && all_load_into && s.miss_stream && !incoming.empty() &&
+                                   !s.prepacked && !s.batch_source && !s.async_batch_source && s.start_repack_pool();
+    const bool pipeline = pipeline_eligible && incoming.size() > kLoaderLot;
+    const bool early_dma = pipeline_eligible && incoming.size() <= kLoaderLot;
     if ((s.staged_misses || all_loader) && !incoming.empty()) {
         if (s.staged_misses && !stream_payloads) for (const auto & item : incoming) for (int p=0;p<3;++p)
             if (!item.payload[p].row_layout || bank->aux_stride[p] || item.payload[p].bytes.size != bank->stride[p])
@@ -733,7 +735,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     }
     const size_t need = staging_experts * State::expert_bytes(*bank);
     if (need > s.staging_bytes) {
-        if (!pipeline) {
+        if (!pipeline && !early_dma) {
             checked(cudaStreamSynchronize(s.stream)); if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
         }
         if (s.staging) cudaFreeHost(s.staging);
@@ -811,18 +813,18 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     size_t per_expert = 0;
     std::array<size_t, 3> proj_off{};
     if (all_loader) for (int p = 0; p < 3; ++p) { proj_off[size_t(p)] = per_expert; per_expert += bank->stride[p] + bank->aux_stride[p]; }
-    auto repack = [&](size_t first, size_t count) {
+    auto repack = [&](size_t first, size_t count, size_t stage_base = 0) {
         auto repack_one = [&](size_t k, int p) {
             const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
             const size_t stride = bank->stride[p], aux_stride = bank->aux_stride[p];
-            char * dst_p = s.staging + k * per_expert + proj_off[size_t(p)];
+            char * dst_p = s.staging + (stage_base + k) * per_expert + proj_off[size_t(p)];
             char * dst_aux = aux_stride ? (dst_p + stride) : nullptr;
             const auto & payload = incoming[first + k].payload[p];
             const WeightFormat * wf = expert_weight_format(payload.type);
             Mat m{};
             if (!wf->load_into(payload.bytes.data, payload.bytes.size, rows, cols, dst_p, stride, dst_aux, aux_stride, m)) {
                 if (all_load_into) throw std::logic_error("mixed cache: load_into refused matching bank layout");
-                size_t at = k * per_expert + proj_off[size_t(p)];
+                size_t at = (stage_base + k) * per_expert + proj_off[size_t(p)];
                 const size_t end = at + stride + aux_stride;
                 Upload stage = [&](const void * data, size_t bytes) {
                     if (at + bytes > end) throw std::invalid_argument("mixed cache: repacked expert larger than its slot");
@@ -842,10 +844,47 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
                 for (int p = 0; p < 3; ++p) repack_one(k, p);
         }
     };
+    bool half_first = early_dma;
+    if (half_first) {
+        for (int p = 0; p < 3; ++p) {
+            const int rows = p == 2 ? s.hidden : s.ff;
+            const auto & payload = incoming[0].payload[p];
+            if (!expert_weight_format(payload.type)->has_row_split_load_into() ||
+                rows < 2 || (rows % 2) != 0 ||
+                (payload.bytes.size % 2) != 0 ||
+                (bank->stride[p] % 2) != 0 ||
+                (bank->aux_stride[p] % 2) != 0) {
+                half_first = false;
+                break;
+            }
+        }
+    }
+    auto repack_half = [&](size_t idx, int part) {
+        auto * pool = s.start_repack_pool();
+        if (!pool) throw std::logic_error("mixed cache: repack pool unavailable");
+        pool->run(3, [&](int p) {
+            const int cols = p == 2 ? s.ff : s.hidden, rows = (p == 2 ? s.hidden : s.ff) / 2;
+            const size_t half_w = bank->stride[p] / 2, half_aux = bank->aux_stride[p] / 2;
+            char * dst_p = s.staging + idx * per_expert + proj_off[size_t(p)] + size_t(part) * half_w;
+            char * dst_aux = half_aux
+                ? (s.staging + idx * per_expert + proj_off[size_t(p)] + bank->stride[p] + size_t(part) * half_aux)
+                : nullptr;
+            const auto & payload = incoming[idx].payload[p];
+            const size_t half_raw = payload.bytes.size / 2;
+            const WeightFormat * wf = expert_weight_format(payload.type);
+            Mat m{};
+            if (!wf->load_into(payload.bytes.data + size_t(part) * half_raw, half_raw, rows, cols,
+                               dst_p, half_w, dst_aux, half_aux, m))
+                throw std::logic_error("mixed cache: load_into refused matching bank layout");
+            if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type || m.p != dst_p || m.aux != dst_aux)
+                throw std::invalid_argument("mixed cache: per-expert runtime format changed");
+            repacked[0].p[size_t(p)] = m.p; repacked[0].aux[size_t(p)] = m.aux;
+        });
+    };
     if (all_loader) {
         host_idle = true;  // staging_ready for this swapped staging buffer was synchronized above
-        repacked.resize(pipeline ? kLoaderLot : incoming.size());
-        if (!pipeline) repack(0, incoming.size());
+        repacked.resize(pipeline ? kLoaderLot : early_dma ? 1 : incoming.size());
+        if (!pipeline && !early_dma) repack(0, incoming.size());
     }
     try {
     for (size_t in_idx = 0; in_idx < incoming.size(); ++in_idx) {
@@ -856,6 +895,10 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             }
             // The caller and pool workers fill this half while DMA reads the other one.
             repack(in_idx, std::min(kLoaderLot, incoming.size() - in_idx));
+        } else if (early_dma) {
+            // Each small miss uses its own disjoint staging slice; overlap DMA with repacking the next half or expert.
+            if (in_idx == 0 && half_first) repack_half(0, 0);
+            else repack(in_idx, 1, in_idx);
         }
         auto & item = incoming[in_idx];
         const int id = item.id;
@@ -993,21 +1036,56 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             s.counters.transfer_bytes += total;
             batch_commit.push_back({id, target});
         } else if (!repacked.empty()) {
-            const auto & r = repacked[pipeline ? in_idx % kLoaderLot : in_idx];
-            for (int p = 0; p < 3; ++p) {
-                const auto & destination = bank->matrices[p];
-                batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p]);
-                batch_src.push_back(r.p[size_t(p)]); batch_bytes.push_back(bank->stride[p]);
-                s.counters.transfer_bytes += bank->stride[p];
-                if (bank->aux_stride[p]) {
-                    batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.aux)) + size_t(target) * bank->aux_stride[p]);
-                    batch_src.push_back(r.aux[size_t(p)]); batch_bytes.push_back(bank->aux_stride[p]);
-                    s.counters.transfer_bytes += bank->aux_stride[p];
+            if (early_dma && in_idx == 0 && half_first) {
+                auto queue_half = [&](int part) {
+                    for (int p = 0; p < 3; ++p) {
+                        const auto & destination = bank->matrices[p];
+                        const size_t half_w = bank->stride[p] / 2, half_aux = bank->aux_stride[p] / 2;
+                        batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.p)) +
+                                            size_t(target) * bank->stride[p] + size_t(part) * half_w);
+                        batch_src.push_back(repacked[0].p[size_t(p)]); batch_bytes.push_back(half_w);
+                        s.counters.transfer_bytes += half_w;
+                        if (half_aux) {
+                            batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.aux)) +
+                                                size_t(target) * bank->aux_stride[p] + size_t(part) * half_aux);
+                            batch_src.push_back(repacked[0].aux[size_t(p)]); batch_bytes.push_back(half_aux);
+                            s.counters.transfer_bytes += half_aux;
+                        }
+                        offset += half_w + half_aux;
+                    }
+                };
+                // Submit the first half immediately so PCIe DMA overlaps with CPU repacking of the second half.
+                queue_half(0);
+                dma_issued = true; used_staging_up = true;
+                batch_commit.push_back({id, target});
+                flush_batch();
+                ++s.counters.loader_miss_lots;
+                repack_half(0, 1);
+                queue_half(1);
+                flush_batch();
+                ++s.counters.loader_miss_lots;
+            } else {
+                const auto & r = repacked[pipeline ? in_idx % kLoaderLot : early_dma ? 0 : in_idx];
+                for (int p = 0; p < 3; ++p) {
+                    const auto & destination = bank->matrices[p];
+                    batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p]);
+                    batch_src.push_back(r.p[size_t(p)]); batch_bytes.push_back(bank->stride[p]);
+                    s.counters.transfer_bytes += bank->stride[p];
+                    if (bank->aux_stride[p]) {
+                        batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.aux)) + size_t(target) * bank->aux_stride[p]);
+                        batch_src.push_back(r.aux[size_t(p)]); batch_bytes.push_back(bank->aux_stride[p]);
+                        s.counters.transfer_bytes += bank->aux_stride[p];
+                    }
+                    offset += bank->stride[p] + bank->aux_stride[p];
                 }
-                offset += bank->stride[p] + bank->aux_stride[p];
+                dma_issued = true; used_staging_up = true;
+                batch_commit.push_back({id, target});
+                if (early_dma) {
+                    // Submit each completed expert immediately so PCIe DMA overlaps with CPU repacking of the next miss.
+                    flush_batch();
+                    ++s.counters.loader_miss_lots;
+                }
             }
-            dma_issued = true; used_staging_up = true;
-            batch_commit.push_back({id, target});
         } else
         for (int p = 0; p < 3 && (idle_host(), true); ++p) {
             const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
@@ -1090,11 +1168,11 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     } catch (...) {
         for (auto [id, target] : batch_commit) { if (bank->ids[target] == id) bank->ids[target] = -1; if (s.where[id] == target) s.where[id] = -1; }
         // A later read or submission may fail after earlier records started DMA. Drain every submitted stream.
-        if (!s.tier && !pipeline) try { flush_batch(); } catch (...) {}
+        if (!s.tier && !pipeline && !early_dma) try { flush_batch(); } catch (...) {}
         if (dma_issued || used_staging_up || !direct.empty() || !picked.empty()) cudaStreamSynchronize(up);
         if (used_staging_stream || !scatter.empty() || (!split && !direct.empty())) cudaStreamSynchronize(s.stream);
         for (int id : demoted) s.tier->discard(layer, id);
-        if (pipeline) {
+        if (pipeline || early_dma) {
             // run() has finished every repack task even on error; leave the next prepare on the serial path.
             s.repack_pool.reset();
             s.pipeline_loader_misses = false;

@@ -26,11 +26,13 @@ template<class T> struct Device {
 struct FaultingExpertLoader final : WeightFormat {
     std::unique_ptr<WeightFormat> base;
     const char * fail_on = nullptr;
+    bool allow_row_split = true;
     mutable std::atomic<bool> injected{false};
     explicit FaultingExpertLoader(std::unique_ptr<WeightFormat> f) : base(std::move(f)) {}
     const char * name() const override { return base->name(); }
     Basis basis() const override { return base->basis(); }
     bool has_load_into() const override { return base->has_load_into(); }
+    bool has_row_split_load_into() const override { return allow_row_split && base->has_row_split_load_into(); }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         return base->load(raw, rows, cols, up, s);
     }
@@ -214,6 +216,228 @@ static void run_loader_pipeline() {
     check(cudaStreamDestroy(misses));
     check(cudaStreamDestroy(compute));
     std::puts("loader pipeline: bitwise bank parity, staging growth, compute wait and failed-lot rollback/retry PASS");
+}
+
+static void run_small_miss_early_dma() {
+    constexpr int hidden = 512, ff = 256, slots = 10, experts = 24, layers = 2;
+    const std::array<std::array<uint32_t, 3>, layers> types{{{19, 19, 16}, {16, 16, 16}}};
+    std::array<std::array<std::vector<char>, 3>, layers * experts> raw;
+    std::mt19937 rng(917);
+    for (int l = 0; l < layers; ++l) for (int e = 0; e < experts; ++e) for (int p = 0; p < 3; ++p) {
+        uint64_t block, bytes;
+        require(gguf_block_layout(types[l][p], block, bytes), "missing small-miss test layout");
+        auto & data = raw[l * experts + e][p];
+        data.resize(hidden * ff / block * bytes);
+        for (auto & byte : data) byte = char(rng() & 255);
+    }
+    auto source = [&](int l, int id) {
+        std::array<ExpertPayload, 3> payload;
+        for (int p = 0; p < 3; ++p) {
+            const auto & data = raw[l * experts + id][p];
+            payload[p] = {types[l][p], {data.data(), data.size()}};
+        }
+        return payload;
+    };
+    cudaStream_t compute, misses;
+    check(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
+    check(cudaStreamCreateWithFlags(&misses, cudaStreamNonBlocking));
+    FaultingExpertLoader * fault = nullptr;
+    patch_weight_format(16, [&](std::unique_ptr<WeightFormat> base) {
+        auto wrapper = std::make_unique<FaultingExpertLoader>(std::move(base));
+        fault = wrapper.get();
+        return wrapper;
+    });
+    auto read_bank_async = [&](const MixedExpertCache::BankLayout & bank, char * out) {
+        for (int p = 0; p < 6; ++p) if (const size_t bytes = bank.piece[p] * slots) {
+            check(cudaMemcpyAsync(out, bank.dst[p], bytes, cudaMemcpyDeviceToHost, compute));
+            out += bytes;
+        }
+    };
+    auto read_bank = [&](const MixedExpertCache::BankLayout & bank) {
+        size_t total = 0;
+        for (size_t piece : bank.piece) total += piece * slots;
+        std::vector<char> out(total, 0);
+        read_bank_async(bank, out.data());
+        check(cudaStreamSynchronize(compute));
+        return out;
+    };
+    // Compare serial (!pipeline), early DMA with row-split half-first, and early DMA without row-split across n=1..8.
+    std::vector<std::vector<int>> saved_reqs;
+    std::vector<std::vector<int>> ref_slots;
+    std::vector<std::vector<char>> ref_banks;
+    std::vector<uint64_t> ref_bytes;
+    for (int mode = 0; mode < 3; ++mode) {
+        const bool pipeline = mode > 0;
+        fault->allow_row_split = mode != 2;
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(32) << 20, source, compute);
+        cache.set_miss_stream(misses);
+        cache.set_loader_miss_pipeline(pipeline);
+        size_t step = 0;
+        for (int l = 0; l < layers; ++l) {
+            const std::vector<int> seed{0, 1, 2, 3, 4, 5, 6, 7};
+            const uint64_t seed_lots_before = cache.stats().loader_miss_lots;
+            cache.prepare_for_compute(l, seed);
+            const uint64_t want_seed_lots = pipeline ? uint64_t(8 + (fault->allow_row_split ? 1 : 0)) : 0;
+            require(cache.stats().loader_miss_lots - seed_lots_before == want_seed_lots, "unexpected seed early-DMA lot count");
+            const auto layout = cache.bank_layout(l);
+            size_t bank_sz = 0;
+            for (size_t piece : layout.piece) bank_sz += piece * slots;
+            char * readback = nullptr;
+            check(cudaMallocHost(reinterpret_cast<void **>(&readback), 2 * bank_sz));
+            for (int n = 1; n <= 8; ++n) {
+                cache.prepare_for_compute(l, seed);
+                std::vector<int> req;
+                if (mode == 0) {
+                    if (n <= 6) req.push_back(0);
+                    for (int cand = 8; cand < experts && int(req.size()) < n + (n <= 6 ? 1 : 0); ++cand) {
+                        if (!cache.resident(l, cand)) req.push_back(cand);
+                    }
+                    saved_reqs.push_back(req);
+                } else {
+                    req = saved_reqs[step];
+                }
+                const uint64_t lots_before = cache.stats().loader_miss_lots;
+                const uint64_t m_before = cache.stats().misses;
+                const uint64_t b_before = cache.stats().transfer_bytes;
+                // Keep the old bank busy on compute so early DMA must wait for bank->released before writing.
+                check(cudaLaunchHostFunc(compute, [](void *) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }, nullptr));
+                read_bank_async(layout, readback);
+                const auto got_slots = cache.prepare(l, req);
+                cache.wait_misses();
+                read_bank_async(layout, readback + bank_sz);
+                check(cudaStreamSynchronize(compute));
+                const uint64_t got_misses = cache.stats().misses - m_before;
+                require(got_misses == uint64_t(n), "small-miss test did not produce exact n misses");
+                const uint64_t got_lots = cache.stats().loader_miss_lots - lots_before;
+                const uint64_t want_lots = pipeline ? uint64_t(n + (fault->allow_row_split ? 1 : 0)) : 0;
+                require(got_lots == want_lots, "small-miss early DMA submitted unexpected lot count");
+                const std::vector<char> snapshot(readback, readback + 2 * bank_sz);
+                const uint64_t got_xfer = cache.stats().transfer_bytes - b_before;
+                if (mode == 0) {
+                    ref_slots.push_back(got_slots);
+                    ref_banks.push_back(snapshot);
+                    ref_bytes.push_back(got_xfer);
+                } else {
+                    require(got_slots == ref_slots[step], "small-miss early DMA changed slot assignment");
+                    require(snapshot == ref_banks[step], "small-miss early DMA changed bytes or overwrote bank before release");
+                    require(got_xfer == ref_bytes[step], "small-miss early DMA changed transfer bytes");
+                }
+                ++step;
+            }
+            check(cudaFreeHost(readback));
+        }
+    }
+    fault->allow_row_split = true;
+
+    // Fault injection: (1) second half of n=1 fails after first half DMA was submitted;
+    // (2) third miss of n=3 fails after miss 0 (2 halves) and miss 1 (full) DMAs were submitted.
+    for (int fault_case = 0; fault_case < 2; ++fault_case) {
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(32) << 20, source, compute);
+        const auto upload_stream = cache.set_miss_stream(misses);
+        cache.set_loader_miss_pipeline(true);
+        std::vector<int> initial{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        cache.prepare_for_compute(0, initial);
+        const uint64_t lots0 = cache.stats().loader_miss_lots;
+        const std::vector<int> req = fault_case == 0 ? std::vector<int>{10} : std::vector<int>{10, 11, 12};
+        const auto & target_raw = raw[fault_case == 0 ? 10 : 12][2];
+        fault->injected = false;
+        fault->fail_on = target_raw.data() + (fault_case == 0 ? target_raw.size() / 2 : 0);
+        check(cudaLaunchHostFunc(compute, [](void * opaque) {
+            const auto & injected = static_cast<FaultingExpertLoader *>(opaque)->injected;
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!injected && std::chrono::steady_clock::now() < limit)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }, fault));
+        bool threw = false;
+        try { cache.prepare(0, req); }
+        catch (const std::runtime_error & e) { threw = std::string(e.what()) == "injected lot repack failure"; }
+        fault->fail_on = nullptr;
+        const uint64_t expected_partial_lots = fault_case == 0 ? 1 : 3;
+        require(threw && fault->injected && cache.stats().loader_miss_lots == lots0 + expected_partial_lots,
+                "small-miss fault did not fail after expected early DMA lots");
+        require(cudaStreamQuery(upload_stream) == cudaSuccess, "failed small-miss prepare returned before draining upload stream");
+        for (int id : req) require(!cache.resident(0, id), "failed small-miss left partial expert resident");
+        const auto st = cache.bank_state(0);
+        const int expected_empty = fault_case == 0 ? 1 : 2;
+        require(std::count(st.ids.begin(), st.ids.end(), -1) == expected_empty,
+                "failed small-miss did not roll back exact submitted slots");
+        for (int id : st.ids) require(id == -1 || (id < 10 && cache.resident(0, id)), "failed small-miss damaged unaffected residents");
+        // Retry must stay on sticky serial fallback and reproduce exact bytes.
+        cache.prepare_for_compute(0, req);
+        require(cache.stats().loader_miss_lots == lots0 + expected_partial_lots, "small-miss retry did not stay serial");
+        const auto retried_bank = read_bank(cache.bank_layout(0));
+        MixedExpertCache oracle(layers, experts, hidden, ff, slots, size_t(32) << 20, source, compute);
+        oracle.set_miss_stream(misses);
+        oracle.prepare_for_compute(0, initial);
+        oracle.prepare_for_compute(0, req);
+        const auto oracle_bank = read_bank(oracle.bank_layout(0));
+        // Compare every requested expert's slot bytes against serial oracle.
+        const auto lay = cache.bank_layout(0);
+        const auto olay = oracle.bank_layout(0);
+        for (int id : req) {
+            const auto cs = cache.bank_state(0).ids;
+            const auto os = oracle.bank_state(0).ids;
+            const int ci = int(std::find(cs.begin(), cs.end(), id) - cs.begin());
+            const int oi = int(std::find(os.begin(), os.end(), id) - os.begin());
+            size_t off = 0;
+            for (size_t piece : lay.piece) if (piece) {
+                require(std::memcmp(retried_bank.data() + off + size_t(ci) * piece,
+                                    oracle_bank.data() + off + size_t(oi) * piece, piece) == 0,
+                        "small-miss serial retry produced different expert bytes");
+                off += piece * slots;
+            }
+            (void) olay;
+        }
+    }
+
+    // Compute fence test: wait_misses() must block compute until early DMA (n=1 half and n=3 each) finishes.
+    for (int n : {1, 3}) {
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(32) << 20, source, compute);
+        const auto upload_stream = cache.set_miss_stream(misses);
+        cache.set_loader_miss_pipeline(true);
+        cache.prepare_for_compute(0, {0, 1, 2, 3});
+        cache.prepare_for_compute(0, {4, 5, 6, 7});  // warm both pinned staging halves, leaving 10..12 cold
+        std::atomic<bool> allow_upload{false};
+        cudaEvent_t compute_done;
+        check(cudaEventCreateWithFlags(&compute_done, cudaEventDisableTiming));
+        check(cudaLaunchHostFunc(upload_stream, [](void * opaque) {
+            const auto & allowed = *static_cast<std::atomic<bool> *>(opaque);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!allowed && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }, &allow_upload));
+        cudaError_t before_upload;
+        std::vector<int> req;
+        for (int i = 0; i < n; ++i) req.push_back(10 + i);
+        try {
+            cache.prepare_for_compute(0, req);
+            check(cudaEventRecord(compute_done, compute));
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
+            do {
+                before_upload = cudaEventQuery(compute_done);
+                if (before_upload != cudaErrorNotReady) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < limit);
+        } catch (...) {
+            allow_upload = true;
+            cudaStreamSynchronize(upload_stream);
+            cudaEventDestroy(compute_done);
+            throw;
+        }
+        allow_upload = true;
+        check(cudaEventSynchronize(compute_done));
+        check(cudaStreamSynchronize(upload_stream));
+        check(cudaEventDestroy(compute_done));
+        require(before_upload == cudaErrorNotReady, "compute passed wait_misses() while small-miss early DMA was blocked");
+    }
+
+    patch_weight_format(16, [](std::unique_ptr<WeightFormat> f) {
+        return std::move(static_cast<FaultingExpertLoader *>(f.get())->base);
+    });
+    check(cudaStreamDestroy(misses));
+    check(cudaStreamDestroy(compute));
+    std::puts("small-miss early DMA: half+each bitwise parity, fallback, compute fence and fault rollback PASS");
 }
 static void run() {
     // the full-device cases fill a 1 GB device (device_cap.h): on the real one the desktop sharing the card frees memory
@@ -779,6 +1003,19 @@ static void run() {
                     (std::string("load_into metadata mismatch for ") + sp.name).c_str());
             require(dst_p == ref_pieces[0] && dst_aux == ref_pieces[1],
                     (std::string("load_into byte mismatch vs load() for ") + sp.name).c_str());
+            require(wf->has_row_split_load_into(), (std::string("missing row-split load_into for ") + sp.name).c_str());
+            std::vector<char> half_p(ref_pieces[0].size(), 0x3c), half_aux(ref_pieces[1].size(), 0x3c);
+            for (int part = 0; part < 2; ++part) {
+                Mat hgot{};
+                require(wf->load_into(raw.data() + size_t(part) * (raw.size() / 2), raw.size() / 2, rows / 2, cols,
+                                      half_p.data() + size_t(part) * (half_p.size() / 2), half_p.size() / 2,
+                                      half_aux.data() + size_t(part) * (half_aux.size() / 2), half_aux.size() / 2, hgot),
+                        (std::string("row-split load_into refused valid half for ") + sp.name).c_str());
+                require(hgot.fmt == ref.fmt && hgot.type == ref.type && hgot.rows == rows / 2 && hgot.cols == cols,
+                        (std::string("row-split load_into metadata mismatch for ") + sp.name).c_str());
+            }
+            require(half_p == ref_pieces[0] && half_aux == ref_pieces[1],
+                    (std::string("row-split load_into byte mismatch vs load() for ") + sp.name).c_str());
             require(!wf->load_into(raw.data(), raw.size() - 1, rows, cols, dst_p.data(), dst_p.size(),
                                    dst_aux.data(), dst_aux.size(), got),
                     (std::string("load_into accepted truncated raw for ") + sp.name).c_str());
@@ -807,4 +1044,4 @@ static void run() {
     }
     std::puts("mixed IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS + IQ4_NL/Q2_0 banks: cold/warm/grouped/duplicates/per-expert/eviction/budget/clear PASS");
 }
-int main() { try { run_loader_pipeline(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }
+int main() { try { run_loader_pipeline(); run_small_miss_early_dma(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }
