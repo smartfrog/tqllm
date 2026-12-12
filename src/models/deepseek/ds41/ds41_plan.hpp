@@ -168,6 +168,7 @@ inline std::vector<int> ds41_select_unbuilt_borrow(const std::vector<size_t> &pl
 
 struct Ds41PrefillLots {
     std::vector<std::vector<int>> lots;
+    std::vector<uint8_t> is_cold_lot;  // 1 for cold-miss scan lots (parallel with `lots`)
     std::vector<int> tail_hot;  // top experts ordered hottest-first (projected score, or prompt tail then total count)
     size_t cold_lot_begin = 0;  // index of first cold-miss lot in `lots`
     size_t cold_lot_end = 0;    // one past last cold-miss lot in `lots`
@@ -242,21 +243,26 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     const size_t keep_n = std::min(ranked.size(), size_t(std::max(1, slots_bank)));
     out.tail_hot.assign(ranked.begin(), ranked.begin() + long(keep_n));
 
-    auto pack = [&](const std::vector<int> &src, int lot_limit) {
+    auto pack_into = [&](const std::vector<int> &src, int lot_limit, std::vector<std::vector<int>> &dst) {
         const int lim = std::max(1, lot_limit);
         std::vector<int> cur;
         int cur_asg = 0;
         for (int e : src) {
             const int cnt = int(buckets[size_t(e)].size());
             if (!cur.empty() && (int(cur.size()) >= lim || cur_asg + cnt > batch_cap)) {
-                out.lots.push_back(std::move(cur));
+                dst.push_back(std::move(cur));
                 cur.clear();
                 cur_asg = 0;
             }
             cur.push_back(e);
             cur_asg += cnt;
         }
-        if (!cur.empty()) out.lots.push_back(std::move(cur));
+        if (!cur.empty()) dst.push_back(std::move(cur));
+    };
+    auto pack = [&](const std::vector<int> &src, int lot_limit, uint8_t cold_flag = 0) {
+        const size_t before = out.lots.size();
+        pack_into(src, lot_limit, out.lots);
+        out.is_cold_lot.insert(out.is_cold_lot.end(), out.lots.size() - before, cold_flag);
     };
 
     if (borrowed) {
@@ -310,11 +316,40 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
                                : std::max(1, std::min(slots_bank, std::max(slots_bank - protected_res, slots_bank / 4)));
     const int cold_lot_cap = (use_proj && scan_slots > 0 && avail_scan >= 16) ? (avail_scan / 2) : avail_scan;
 
-    pack(res_ids, slots_bank);
+    if (use_proj && scan_slots > 0 && avail_scan >= 16 && res_ids.size() > 32 && !cold_misses.empty()) {
+        // Interleave small resident sub-lots between cold scan lots so resident MMQ compute hides
+        // behind cold-lot PCIe DMA instead of exposing a single giant Lot-0 MMQ bubble.
+        // Sort residents colder-first so all unprotected bottom scan-slot residents run in Res_0 BEFORE Cold_0.
+        std::sort(res_ids.begin(), res_ids.end(), colder);
+        const size_t head_n = std::min(res_ids.size(), size_t(std::max(avail_scan, 20)));
+        std::vector<int> res_head(res_ids.begin(), res_ids.begin() + long(head_n));
+        std::vector<int> res_tail(res_ids.begin() + long(head_n), res_ids.end());
+        std::vector<std::vector<int>> res_lots, cold_lots;
+        pack_into(res_head, int(head_n), res_lots);
+        pack_into(res_tail, 20, res_lots);
+        pack_into(cold_misses, cold_lot_cap, cold_lots);
+        out.cold_lot_begin = 1;
+        size_t ri = 0, ci = 0;
+        while (ri < res_lots.size() || ci < cold_lots.size()) {
+            if (ri < res_lots.size()) {
+                out.lots.push_back(std::move(res_lots[ri++]));
+                out.is_cold_lot.push_back(0);
+            }
+            if (ci < cold_lots.size()) {
+                out.lots.push_back(std::move(cold_lots[ci++]));
+                out.is_cold_lot.push_back(1);
+            }
+        }
+        out.cold_lot_end = out.lots.size();
+        pack(hot_misses, slots_bank, 0);
+        return out;
+    }
+
+    pack(res_ids, slots_bank, 0);
     out.cold_lot_begin = out.lots.size();
-    pack(cold_misses, cold_lot_cap);
+    pack(cold_misses, cold_lot_cap, 1);
     out.cold_lot_end = out.lots.size();
-    pack(hot_misses, slots_bank);
+    pack(hot_misses, slots_bank, 0);
     return out;
 }
 

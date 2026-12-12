@@ -613,12 +613,6 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     const int capacity = bank ? bank->cap : (temporary_slots ? temporary_slots : s.cap_of(layer));
     if (needed.size() > size_t(capacity)) throw std::invalid_argument("mixed cache: active set exceeds slots");
     if (prefill_lot) s.has_prefill_lots = true;
-    if (s.miss_stream && s.active >= 0) {
-        auto & prev = *s.banks.at(s.active);
-        if (s.has_prefill_lots && prev.used) { std::swap(prev.released, prev.prev_released); prev.prev_used = true; }
-        if (!prev.released) checked(cudaEventCreateWithFlags(&prev.released, cudaEventDisableTiming));
-        checked(cudaEventRecord(prev.released, s.stream)); prev.used = true;
-    }
     if (s.miss_pending) s.wait_misses_impl();
     if (bank && s.drip_slots && !s.drip_marked.empty()) {
         bool reads = false;
@@ -650,6 +644,15 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     std::vector<Incoming> incoming;
     std::vector<int> missing;
     for(int id:needed)if(s.where[id]<0)missing.push_back(id);
+    // An interleaved pure-hit prefill lot on the active layer keeps prior cold-lot release events and unions in_use
+    // so the next cold lot's DMA overlaps both the prior cold lot's MMQ and this resident sub-lot's MMQ.
+    const bool same_layer_hit = prefill_lot && s.active == layer && missing.empty();
+    if (s.miss_stream && s.active >= 0 && !same_layer_hit) {
+        auto & prev = *s.banks.at(s.active);
+        if (s.has_prefill_lots && prev.used) { std::swap(prev.released, prev.prev_released); prev.prev_used = true; }
+        if (!prev.released) checked(cudaEventCreateWithFlags(&prev.released, cudaEventDisableTiming));
+        checked(cudaEventRecord(prev.released, s.stream)); prev.used = true;
+    }
     struct UnpinTier { HostExpertTier * t; ~UnpinTier() { if (t) t->unpin_all(); } } unpin_tier{s.tier};
     const bool stream_payloads = !s.tier && s.async_batch_source && bank && !missing.empty();
     std::vector<std::shared_future<std::array<ExpertPayload,3>>> pending;
@@ -1287,7 +1290,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         s.heat[k] = s.heat_of(layer, id) + 1.f; s.heat_at[k] = s.layer_uses[size_t(layer)];
     }
     if (use_adaptive && !temporary_slots) { if (prefill_lot) s.policy.credit_prefill_lot(layer, needed); else s.policy.credit_decode(layer, needed); }
-    std::fill(bank->in_use.begin(), bank->in_use.end(), 0);
+    if (!same_layer_hit) std::fill(bank->in_use.begin(), bank->in_use.end(), 0);
     for (int id : needed) bank->in_use[size_t(s.where[id])] = 1;
     bank->touched = ++s.clock; s.active = layer; return physical;
 }

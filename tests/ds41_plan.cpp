@@ -346,6 +346,24 @@ void test_adaptive_heat_policy() {
     check(ds41_prefill_attn_chunk(full, 2048) == 448, "w=2048 caps attn_chunk=448 inside down_b");
     check(ds41_prefill_attn_chunk(full, 1024) == 192, "w=1024 caps attn_chunk=192 inside down_b");
     check(ds41_prefill_attn_chunk(full, 512) == 64, "w=512 caps attn_chunk=64 inside down_b");
+
+    // 8. Large warm bank interleaves small resident sub-lots with cold scan lots (colder residents first).
+    std::vector<std::vector<int>> ibuck(160);
+    for (int e = 0; e < 160; ++e) ibuck[size_t(e)] = {10 + e, 20 + e};
+    std::vector<uint8_t> ires(160, 0);
+    for (int e = 0; e < 80; ++e) ires[size_t(e)] = 1;
+    std::vector<float> iscores(160, 1.f);
+    for (int e = 0; e < 80; ++e) iscores[size_t(e)] = 100.f + float(e);  // e=0..19 coldest residents, e=60..79 hottest
+    iscores[158] = 500.f; iscores[159] = 501.f;                          // hot misses
+    const auto iplan = ds41_plan_prefill_lots(ibuck, 50, ires, 100, 4096, false, 48, &iscores, 16, 6);
+    check(iplan.lots.size() == iplan.is_cold_lot.size() && iplan.lots.size() >= 6, "interleaved plan emits flags");
+    check(iplan.is_cold_lot[0] == 0 && iplan.is_cold_lot[1] == 1 && iplan.is_cold_lot[2] == 0 && iplan.is_cold_lot[3] == 1,
+          "interleaved plan alternates resident and cold scan lots");
+    check(std::find(iplan.lots[0].begin(), iplan.lots[0].end(), 0) != iplan.lots[0].end(),
+          "interleaved Res_0 runs coldest residents before Cold_0");
+    check(iplan.is_cold_lot.back() == 0 &&
+          std::find(iplan.lots.back().begin(), iplan.lots.back().end(), 159) != iplan.lots.back().end(),
+          "interleaved hot misses still land in final lot");
 }
 }  // namespace
 

@@ -328,15 +328,18 @@ struct Ds41Cuda final : Engine {
     bool dequant_once(const Mat &w);
     void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized);
     void project(const Mat &w, const float *input, float *output, int n);
+    void project_half(const Mat &w, const float *input_f32, const __half *input_h, float *output);
     void prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
                       float *post_out, float *comb_out, int n, bool overlap = false);
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
     void compress_into(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
-                       const float *x_in, float *vals, float *gates, float *lat, float *ik_out);
-    void compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n);
+                       const float *x_in, float *vals, float *gates, float *lat, float *ik_out,
+                       const __half *x_in_h = nullptr);
+    void compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n, const __half *x_in_h = nullptr);
     void index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
                              const float *x_in, const float *qr_in, float *iw_out,
-                             int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride);
+                             int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride,
+                             const __half *x_in_h = nullptr);
     void attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                              float *att, float *mid, float *gin, float *gout, float *y_out);
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);

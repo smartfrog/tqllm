@@ -1330,16 +1330,23 @@ static void run() {
             tc.set_adaptive_heat(true);
             tc.set_loader_drip(true);
             tc.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/false);
-            // Warm bank with 20 experts, then ping-pong two 8-expert scan lots: slots must stay disjoint.
+            // Warm bank with 20 experts, heat 0..3 as top-4 protected residents, then ping-pong with interleaved hit sub-lot.
             std::vector<int> init_ids(static_cast<size_t>(cap));
             for (int e = 0; e < cap; ++e) init_ids[size_t(e)] = e;
             tc.prepare_for_compute(0, init_ids);
+            for (int step = 0; step < 6; ++step) tc.prepare_for_compute(0, {0, 1, 2, 3});
             const auto s_a = tc.prepare_prefill_lot(0, {20, 21, 22, 23, 24, 25, 26, 27}, 0, true);
+            tc.wait_misses();
+            // Interleaved pure-hit resident sub-lot must not break disjoint scan-slot ping-pong for the next cold lot.
+            const auto s_hit = tc.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, false);
+            require(tc.last_missed() == std::vector<uint8_t>(4, 0), "interleaved protected resident sub-lot must have 0 misses");
             tc.wait_misses();
             const auto s_b = tc.prepare_prefill_lot(0, {28, 29, 30, 31, 32, 33, 34, 35}, 0, true);
             tc.wait_misses();
             for (int a : s_a) for (int b : s_b)
                 require(a != b, "host-tier ping-pong prefill lot overlapped in-use slots of previous lot");
+            for (int h : s_hit) for (int b : s_b)
+                require(h != b, "host-tier cold lot overlapped interleaved resident sub-lot slots");
             // Release bank, seed 4 experts, queue 6 more, and verify drip_refill fills via host tier with zero D2H demotes.
             tc.release_bank(0);
             tc.prepare_for_compute(0, {0, 1, 2, 3});
