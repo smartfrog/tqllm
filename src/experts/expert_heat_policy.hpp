@@ -245,9 +245,12 @@ struct ExpertHeatPolicy {
     int pick_victim(int layer, const std::vector<int> & slot_ids, const std::vector<uint64_t> & slot_ages,
                     const std::vector<uint8_t> & dripping, IsNeeded && is_needed,
                     const std::vector<uint8_t> & protected_slots, bool use_prob_lru,
-                    bool & skipped_drip) const {
+                    bool & skipped_drip, const std::vector<uint8_t> * avoid_slots = nullptr) const {
         const int cap = int(slot_ids.size());
-        for (int pass = 0; pass < 2; ++pass) {
+        const int n_pass = avoid_slots ? 3 : 2;
+        for (int pass = 0; pass < n_pass; ++pass) {
+            const bool skip_avoid = avoid_slots && pass == 0;
+            const bool skip_prot = avoid_slots ? (pass < 2) : (pass == 0);
             int target = -1;
             float vt = 0.f;
             for (int j = 0; j < cap; ++j) {
@@ -257,10 +260,12 @@ struct ExpertHeatPolicy {
                     skipped_drip = true;
                     continue;
                 }
+                const bool avoid = skip_avoid && j < int(avoid_slots->size()) && (*avoid_slots)[size_t(j)] != 0;
+                if (avoid) continue;
                 if (old < 0) return j;
                 const bool prot = j < int(protected_slots.size()) && protected_slots[size_t(j)] != 0;
-                if (pass == 0 && prot) continue;
-                if (pass == 0 && use_prob_lru) {
+                if (skip_prot && prot) continue;
+                if (skip_prot && use_prob_lru) {
                     if (target < 0 || slot_ages[size_t(j)] < slot_ages[size_t(target)]) target = j;
                 } else {
                     const float vj = blended(layer, old);

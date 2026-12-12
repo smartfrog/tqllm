@@ -320,11 +320,32 @@ void test_adaptive_heat_policy() {
     for (size_t i = splan.cold_lot_begin; i < splan.cold_lot_end; ++i)
         check(int(splan.lots[i].size()) <= 4, "saturated warm bank caps cold lots at scan_slots");
 
-    // 5. Cold bank (no residents) does not chop cold misses into tiny scan_slots waves.
+    // 5. Cold bank (no residents) uses wide ping-pong lots (half of slots_bank) instead of tiny scan_slots waves.
     std::vector<uint8_t> pres_cold(40, 0);
     const auto cplan = ds41_plan_prefill_lots(pbuck, 50, pres_cold, 24, 1024, false, 48, &pscores, 4, 4);
-    check(cplan.cold_lot_end - cplan.cold_lot_begin == 1 && cplan.lots[cplan.cold_lot_begin].size() > 4,
-          "cold bank streams cold misses in a single wide lot instead of scan_slots chunks");
+    check(cplan.cold_lot_end - cplan.cold_lot_begin == 2 && cplan.lots[cplan.cold_lot_begin].size() == 12,
+          "cold bank streams cold misses in ping-pong half-bank lots for DMA/MMQ overlap");
+
+    // 6. Borrowed temp bank >= 16 slots ping-pongs at temp_slots / 2; avoid_slots skips in-use slots first.
+    std::vector<std::vector<int>> bbuck(60);
+    for (int e = 0; e < 60; ++e) bbuck[size_t(e)] = {1, 2};
+    const auto bplan = ds41_plan_prefill_lots(bbuck, 10, std::vector<uint8_t>(60, 0), 128, 4096, true, 48);
+    check(bplan.lots.size() == 3 && bplan.lots[0].size() == 24 && bplan.lots[1].size() == 24,
+          "borrowed 48-slot temp bank ping-pongs in 24-expert lots");
+    std::vector<uint8_t> avoid(20, 0);
+    for (int j = 14; j < 19; ++j) avoid[size_t(j)] = 1;  // mark 14..18 in-use; only 19 is free in probation
+    const int vic_disjoint = p2.pick_victim(0, s2, a2, drip, [](int) { return false; }, prot2, use_lru, skipped, &avoid);
+    check(vic_disjoint == 19, "pick_victim avoids in-use slots before falling back");
+
+    // 7. Condition C2: ds41_prefill_attn_chunk caps intermediate windows so 2*q/attended fits inside down_b.
+    Ds41WorkShape full{};
+    full.hidden = 5120; full.hc_mult = 4; full.ff_exp = 2304; full.top_k = 6; full.n_experts = 384;
+    full.head_dim = 512; full.n_heads = 64; full.q_lora_rank = 1280; full.o_groups = 8; full.o_lora_rank = 1024;
+    full.indexer_heads = 32; full.indexer_top_k = 512; full.block_stride = 256; full.max_slots = 135; full.chunk = 64;
+    check(ds41_prefill_attn_chunk(full, 4096) == 960, "w=4096 keeps full attn_chunk=960");
+    check(ds41_prefill_attn_chunk(full, 2048) == 448, "w=2048 caps attn_chunk=448 inside down_b");
+    check(ds41_prefill_attn_chunk(full, 1024) == 192, "w=1024 caps attn_chunk=192 inside down_b");
+    check(ds41_prefill_attn_chunk(full, 512) == 64, "w=512 caps attn_chunk=64 inside down_b");
 }
 }  // namespace
 

@@ -1292,7 +1292,21 @@ static void run() {
             const auto hot = arc.hot_resident_experts(0);
             require(hot.size() == size_t(cap) && hot[0] < 4 && hot[3] < 4, "hot_resident_experts ranks by blended ARC-Heat");
         }
-        std::puts("adaptive ARC-Heat scan-resistant prefill & ranking PASS");
+        // Ping-pong disjoint in_use prefill lots on miss_stream (8 + 8 across the 16 scan slots):
+        cudaStream_t ms = nullptr;
+        require(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking) == cudaSuccess, "create miss stream");
+        arc.set_miss_stream(ms);
+        arc.set_loader_miss_pipeline(true);
+        const auto s_a = arc.prepare_prefill_lot(0, {20, 21, 22, 23, 24, 25, 26, 27}, 0, true);
+        arc.wait_misses();
+        const auto s_b = arc.prepare_prefill_lot(0, {28, 29, 30, 31, 32, 33, 34, 35}, 0, true);
+        arc.wait_misses();
+        // s_b must have landed in slots disjoint from s_a (ping-pong overlap with MMQ on s_a).
+        for (int a : s_a) for (int b : s_b)
+            require(a != b, "ping-pong prefill lot overlapped in-use slots of previous lot");
+        arc.set_miss_stream(nullptr);
+        cudaStreamDestroy(ms);
+        std::puts("adaptive ARC-Heat scan-resistant prefill, ping-pong disjoint overlap & ranking PASS");
     }
     std::puts("mixed IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS + IQ4_NL/Q2_0 banks: cold/warm/grouped/duplicates/per-expert/eviction/budget/clear PASS");
 }

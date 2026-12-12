@@ -758,7 +758,7 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     w->cand_stride = cand_stride;
     w->batch_cap = std::min(kDs41BatchAssign, win_cap * K);
     w->tiles_cap = max_slots + w->batch_cap;
-    w->attn_chunk = std::min(win_cap, kDs41AttnChunk);
+    w->attn_chunk = ds41_prefill_attn_chunk(work_shape(), win_cap);
     w->h = w->alloc(size_t(win_cap) * hc * H);
     w->pre = w->alloc(size_t(win_cap) * hc);
     w->post = w->alloc(size_t(win_cap) * hc);
@@ -953,6 +953,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                               Ds41PrefillBorrow &borrow) {
     const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used, E = cfg.n_experts;
     const int D = cfg.head_dim, heads = cfg.n_heads;
+    const int req_win = std::min(int(full_total - cached), pf_window);
+    const int attn_chunk = std::min(pf.attn_chunk, ds41_prefill_attn_chunk(work_shape(), std::max(n, req_win)));
     auto &h_all_ids = pf.h_all_ids;
     auto &buckets = pf.buckets;
     uint32_t next_out = 0;
@@ -1020,7 +1022,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 const size_t engram_w = size_t(cols) * size_t(cfg.engram_head_dim);
                 const int64_t *layer_hashes = hashes.data() + size_t(cfg.engram_index(l)) * size_t(n) * cols;
                 const bool pre_dq = dequant_once(w.engram.mat);
-                const size_t eff_q = size_t(std::min(n, pf.attn_chunk)) * heads * D;
+                const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
                 if (size_t(n) * engram_w <= eff_q && size_t(hc + 1) * H <= eff_q) {
                     const size_t eng_elems = size_t(n) * engram_w;
                     if (host_rows.size() < eng_elems) host_rows.resize(eng_elems);
@@ -1062,7 +1064,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 
             if (cfg.is_kv_source(l)) {
                 const int ik_dim = cfg.indexer_head_dim;
-                const size_t eff_q = size_t(std::min(n, pf.attn_chunk)) * heads * D;
+                const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
                 const bool fit_comp = size_t(n) * size_t(2 * D) <= eff_q &&
                                       size_t(n) * size_t(std::max(D, ik_dim)) <= eff_q;
                 if (fit_comp) {
@@ -1082,8 +1084,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             // Attention sublayer Pass 2: qb, SWA+sparse attention, oa, ob in super-chunks of pf.attn_chunk.
             float *ring = swa.row(local_layer, true, 0);
             const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
-            for (int d = 0; d < n; d += pf.attn_chunk) {
-                const int ns = std::min(pf.attn_chunk, n - d);
+            for (int d = 0; d < n; d += attn_chunk) {
+                const int ns = std::min(attn_chunk, n - d);
                 project(w.qb.mat, pf.qr + size_t(d) * cfg.q_lora_rank, pf.q, ns);
                 ds41_rope_tail(pf.q, heads, D, rd, freq, wpos + d, 1, false, ns, s());
                 const int swa_step = (ring_rows >= int(capacity))
@@ -1144,7 +1146,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 f32_to_half_rows(pf.y, pf.xh, n, H, s());
                 if (cfg.n_expert_shared) {
                     const int sh_w = F * cfg.n_expert_shared;
-                    const size_t eff_q = size_t(std::min(n, pf.attn_chunk)) * heads * D;
+                    const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
                     const int sh_step = int(eff_q / size_t(sh_w));
                     if (sh_step >= 1) {
                         for (int d = 0; d < n; d += sh_step) {

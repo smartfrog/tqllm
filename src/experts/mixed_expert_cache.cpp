@@ -66,13 +66,11 @@ struct MixedExpertCache::State {
         std::vector<uint64_t> ages;
         uint64_t touched = 0;
         cudaEvent_t ready = nullptr; bool pending = false;
-        cudaEvent_t released = nullptr; bool used = false;  // compute stream passed the bank's last routed matvec
-        std::vector<uint8_t> speculative;  // slot filled by prefetch and not yet used by a prepare
-        std::vector<uint8_t> inflight;     // slot written by the bank's pending prefetch (ready not yet waited for)
+        cudaEvent_t released = nullptr, prev_released = nullptr; bool used = false, prev_used = false;
+        std::vector<uint8_t> speculative, inflight, dripping, in_use;  // prefetch / drip / last-compute slot masks
         std::vector<uint64_t> pf_age;      // clock of the slot's last prefetch fill (TQFN_VALUE_VICTIM)
-        std::vector<uint8_t> dripping;     // set_drip_slot_waits: slot written by the drip batch in flight (drip_done)
-        Bank(State & s, int c) : owner(s), cap(c), ids(c, -1), ages(c), speculative(c, 0), inflight(c, 0), pf_age(c, 0), dripping(c, 0) {}
-        ~Bank() { if (ready) cudaEventDestroy(ready); if (released) cudaEventDestroy(released); owner.free(memory); }
+        Bank(State & s, int c) : owner(s), cap(c), ids(c, -1), ages(c), speculative(c, 0), inflight(c, 0), dripping(c, 0), in_use(c, 0), pf_age(c, 0) {}
+        ~Bank() { if (ready) cudaEventDestroy(ready); if (released) cudaEventDestroy(released); if (prev_released) cudaEventDestroy(prev_released); owner.free(memory); }
     };
     int layers, experts, hidden, ff, capacity, active = -1;
     std::vector<int> layer_cap;  // per-layer slots (TQFN_LAYER_SLOTS); empty: capacity for every layer
@@ -617,6 +615,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     if (needed.size() > size_t(capacity)) throw std::invalid_argument("mixed cache: active set exceeds slots");
     if (s.miss_stream && s.active >= 0) {
         auto & prev = *s.banks.at(s.active);
+        if (prev.used) { std::swap(prev.released, prev.prev_released); prev.prev_used = true; }
         if (!prev.released) checked(cudaEventCreateWithFlags(&prev.released, cudaEventDisableTiming));
         checked(cudaEventRecord(prev.released, s.stream)); prev.used = true;
     }
@@ -814,12 +813,16 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     // Split mode: misses upload on the miss stream once the compute stream has released this bank.
     // On GPU repack, H2D lands in private raw_dev[0..1], so only raw_split_stream waits on bank release.
     cudaStream_t up = split ? s.miss_stream : s.stream;
+    const bool disjoint_overlap = prefill_lot && split && !incoming.empty() && bank->used && !s.tier && !s.prepacked;
+    bool waited_cur_release = !disjoint_overlap;
     if (gpu_repack) {
-        if (bank->used) checked(s.raw_repack.wait_event(bank->released));
+        if (disjoint_overlap) { if (bank->prev_used) checked(s.raw_repack.wait_event(bank->prev_released)); }
+        else if (bank->used) checked(s.raw_repack.wait_event(bank->released));
         if (bank->ready) checked(s.raw_repack.wait_event(bank->ready));
-    } else {
-        if (split && !incoming.empty() && bank->used) checked(cudaStreamWaitEvent(up, bank->released, 0));
-        if (split && !incoming.empty() && bank->ready) checked(cudaStreamWaitEvent(up, bank->ready, 0));  // a victim may be an in-flight prefetch
+    } else if (split && !incoming.empty()) {
+        if (disjoint_overlap) { if (bank->prev_used) checked(cudaStreamWaitEvent(up, bank->prev_released, 0)); }
+        else if (bank->used) checked(cudaStreamWaitEvent(up, bank->released, 0));
+        if (bank->ready) checked(cudaStreamWaitEvent(up, bank->ready, 0));  // a victim may be an in-flight prefetch
     }
     bool dma_issued = false, used_staging_up = false, used_staging_stream = false;
     size_t offset = 0;
@@ -977,10 +980,12 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         const bool by_heat = !host_coherent();
         bool skipped_drip = false;
         if (use_adaptive) {
-            target = s.policy.pick_victim(layer, bank->ids, bank->ages, bank->dripping, is_needed, protected_slots, use_prob_lru, skipped_drip);
-        } else for (int j = 0; j < bank->cap; ++j) {
+            target = s.policy.pick_victim(layer, bank->ids, bank->ages, bank->dripping, is_needed, protected_slots, use_prob_lru, skipped_drip,
+                                          disjoint_overlap ? &bank->in_use : nullptr);
+        } else for (int pass = 0; pass < (disjoint_overlap ? 2 : 1) && target < 0; ++pass) for (int j = 0; j < bank->cap; ++j) {
             const int old = bank->ids[j]; if (is_needed(old)) continue;
             if (bank->dripping[size_t(j)]) { skipped_drip = true; continue; }  // the drip batch still writes it
+            if (disjoint_overlap && pass == 0 && bank->in_use[size_t(j)]) continue;
             if (old < 0) { target = j; break; }
             if (by_heat) {
                 const double vj = s.heat_of(layer, old);
@@ -999,6 +1004,10 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             }
         }
         if (target < 0) throw std::logic_error("mixed cache: no unpinned slot");
+        if (!waited_cur_release && bank->in_use[size_t(target)]) {
+            if (gpu_repack) checked(s.raw_repack.wait_event(bank->released)); else checked(cudaStreamWaitEvent(up, bank->released, 0));
+            waited_cur_release = true;
+        }
         bank->inflight[target] = 0;
         if (bank->ids[target] >= 0) ++s.counters.evictions;
         // a parked expert is in VRAM already: a hit with a device-to-device move, not a fetch
@@ -1278,6 +1287,8 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         s.heat[k] = s.heat_of(layer, id) + 1.f; s.heat_at[k] = s.layer_uses[size_t(layer)];
     }
     if (use_adaptive && !temporary_slots) { if (prefill_lot) s.policy.credit_prefill_lot(layer, needed); else s.policy.credit_decode(layer, needed); }
+    std::fill(bank->in_use.begin(), bank->in_use.end(), 0);
+    for (int id : needed) bank->in_use[size_t(s.where[id])] = 1;
     bank->touched = ++s.clock; s.active = layer; return physical;
 }
 
@@ -1553,7 +1564,9 @@ int MixedExpertCache::drip_from_loader(size_t budget) {
             const auto missed = s.missed;
             const auto counters = s.counters;
             const auto policy_snap = s.adaptive_heat ? s.policy.save_layer(layer) : ExpertHeatPolicy::LayerSnapshot{};
+            const auto saved_in_use = bank.in_use;
             const auto slot = prepare(layer, batch);
+            bank.in_use = saved_in_use;
             if (s.adaptive_heat) s.policy.restore_layer(layer, policy_snap);
             for (size_t i = 0; i < batch.size(); ++i) {
                 const size_t k = size_t(layer) * s.experts + size_t(batch[i]);

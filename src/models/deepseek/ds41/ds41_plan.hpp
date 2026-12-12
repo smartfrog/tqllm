@@ -62,6 +62,17 @@ inline int ds41_prefill_candidate_stride(int maximum, int block_size, size_t abs
     return int(std::min<size_t>(size_t(maximum), need));
 }
 
+// Attention super-chunk size that fits 2 * q/attended inside down_b (zero extra workspace on intermediate windows).
+inline int ds41_prefill_attn_chunk(const Ds41WorkShape &s, int w) {
+    if (w <= 0) return 0;
+    const int base = std::max(1, s.chunk);
+    const size_t q_row = size_t(std::max(1, s.n_heads)) * size_t(std::max(1, s.head_dim)) * sizeof(float);
+    const size_t down_b = size_t(w) * size_t(std::max(1, s.top_k)) * size_t(std::max(1, s.hidden)) * 2u;
+    const size_t fit = q_row > 0 ? down_b / (2u * q_row) : size_t(kDs41PlanAttnChunk);
+    const int aligned = int((fit / size_t(base)) * size_t(base));
+    return std::min(w, std::min(kDs41PlanAttnChunk, std::max(base, aligned)));
+}
+
 // Device bytes needed by Ds41PrefillWork for a layer-major window of `w` tokens.
 inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x_bytes, size_t mq_a_bytes) {
     if (w <= 0) return 0;
@@ -75,7 +86,7 @@ inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x
         K * (sizeof(int) + sizeof(float)) +
         size_t(s.indexer_top_k + 1) * sizeof(int) + size_t(s.block_stride);
     const size_t batch_cap = std::min<size_t>(size_t(kDs41PlanBatchAssign), size_t(w) * K);
-    const size_t attn_s = std::min<size_t>(size_t(w), size_t(kDs41PlanAttnChunk));
+    const size_t attn_s = size_t(ds41_prefill_attn_chunk(s, w));
     const size_t q_bytes = attn_s * heads * D * sizeof(float);
     const size_t q_pitch = (q_bytes + 255u) & ~size_t(255u);
     const size_t shared_bytes = std::max(size_t(2) * q_pitch, size_t(w) * K * H * 2);  // q+attended vs down_b
@@ -249,11 +260,14 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     };
 
     if (borrowed) {
-        // Run colder active experts first and hottest last in temporary-bank-sized lots.
+        // Run colder active experts first and hottest last; ping-pong half the temporary bank so
+        // DMA/GPU-repack for lot li+1 overlaps cleanly with MMQ compute for lot li.
         std::vector<int> active_ranked = active;
         std::sort(active_ranked.begin(), active_ranked.end(), hotter);
         std::vector<int> order(active_ranked.rbegin(), active_ranked.rend());
-        pack(order, std::min(slots_bank, std::max(1, temp_slots)));
+        const int eff_temp = std::min(slots_bank, std::max(1, temp_slots));
+        const int borrow_lot = eff_temp >= 16 ? (eff_temp / 2) : eff_temp;
+        pack(order, borrow_lot);
         return out;
     }
 
@@ -289,11 +303,12 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     std::sort(hot_misses.begin(), hot_misses.end(), colder);
 
     // Keep cold lots small enough that MixedExpertCache never has to evict the hot resident set,
-    // without chopping cold-start or post-shift banks (where target_res is small) into tiny scan_slots waves.
+    // and split available scan slots in half (ping-pong) when >= 16 so DMA/split(li+1) overlaps MMQ(li).
     const int protected_res = std::min(hot_res, (slots_bank * 3) / 4);
-    const int cold_lot_cap = (use_proj && scan_slots > 0)
-                                 ? std::max(1, std::min(slots_bank, std::max(scan_slots, slots_bank - target_res)))
-                                 : std::max(1, std::min(slots_bank, std::max(slots_bank - protected_res, slots_bank / 4)));
+    const int avail_scan = (use_proj && scan_slots > 0)
+                               ? std::max(1, std::min(slots_bank, std::max(scan_slots, slots_bank - target_res)))
+                               : std::max(1, std::min(slots_bank, std::max(slots_bank - protected_res, slots_bank / 4)));
+    const int cold_lot_cap = (use_proj && scan_slots > 0 && avail_scan >= 16) ? (avail_scan / 2) : avail_scan;
 
     pack(res_ids, slots_bank);
     out.cold_lot_begin = out.lots.size();
