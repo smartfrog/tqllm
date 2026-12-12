@@ -72,14 +72,16 @@ void ds41_ckv_write(const float * ckv, const float * ik, float * ckv_dst, float 
                     int D, int idx_d, int dst_row0, int n_rows, cudaStream_t s);
 
 // Two-level indexer scoring, optional candidate-block selection / masking, and exact radix top-k selection.
-// scores_scratch: [T, max_valid_stride] float; bmax_scratch: [T, max_blocks_stride] float (only when is_cand_src).
+// scores_scratch: [T, max_valid_stride] float; bmax_scratch: [T, bmax_stride] float (only when is_cand_src).
+// cand_blk_in / cand_blk_out use row pitch max_blocks_stride; bmax_stride defaults to max_blocks_stride.
 void ds41_indexer_select(const float * iq, const float * iw, const float * ik_cache,
                          const uint8_t * cand_blk_in, uint8_t * cand_blk_out,
                          int * topk_out, int * topk_count_out,
                          float * scores_scratch, float * bmax_scratch,
                          int idx_h, int idx_d, int top_k, int cand_blk_size, int cand_top_k_blocks,
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
-                         int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s);
+                         int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
+                         int bmax_stride = -1);
 
 // Sparse SWA + compressed attention for T tokens starting at pos0.
 // SWA window uses ring[(p) % ring_cap] for p in [max(0, pos - win + 1), pos].

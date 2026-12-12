@@ -185,11 +185,12 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         pf_session.offset = 0;
         pf_session.layer_major = use_layer_major(fresh);
         pf_session.win_cap = pf_session.layer_major ? int(std::min<size_t>(fresh, size_t(pf_window))) : chunk;
+        pf_session.cand_stride = pf_session.layer_major ? request_cand_stride(ids.size()) : block_stride;
         pf_session.widx = 0;
         pf_session.start = Clock::now();
         if (pf_session.layer_major) {
-            pf_session.borrow = acquire_prefill_work(pf_session.win_cap);
-            (void)ensure_prefill_work(pf_session.win_cap);
+            pf_session.borrow = acquire_prefill_work(pf_session.win_cap, pf_session.cand_stride);
+            (void)ensure_prefill_work(pf_session.win_cap, pf_session.cand_stride);
         }
     } catch (...) {
         fail_prefill_setup(pf_session.borrow);
@@ -213,7 +214,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
 
     try {
         if (pf_session.layer_major) {
-            Ds41PrefillWork &pf = ensure_prefill_work(pf_session.win_cap);
+            Ds41PrefillWork &pf = ensure_prefill_work(pf_session.win_cap, pf_session.cand_stride);
             const uint32_t tok = prefill_layer_major_window(
                 slice, wpos, n, pf_session.widx, is_last, resume, full_total, pf, pf_session.borrow);
             if (is_last) pending_token = tok;

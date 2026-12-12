@@ -214,7 +214,7 @@ void Ds41Cuda::compress(const Ds41Layer &w, int layer, const float *freq, int po
 
 void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
                                    const float *x_in, const float *qr_in, float *iw_out,
-                                   int *tk_ids, int *tk_counts, uint8_t *cand) {
+                                   int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride) {
     const int ratio = cfg.compress_ratios[layer], source = cfg.kv_src_of[layer], rd = cfg.rope_dim;
     const bool candidate_source = layer == cfg.candidate_source_layer;
     const bool masked = cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer;
@@ -239,14 +239,14 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
         }
         for (int g = 0; g < nd; g += index_group) {
             const int ng = std::min(index_group, nd - g);
-            uint8_t *cand_g = cand ? cand + size_t(d + g) * block_stride : nullptr;
+            uint8_t *cand_g = cand ? cand + size_t(d + g) * size_t(cand_stride) : nullptr;
             ds41_indexer_select(iq + size_t(g) * ih * id, iw_out + size_t(d + g) * ih,
                                 compressed[source].row(0, false, 0), cand_g, cand_g,
                                 tk_ids + size_t(d + g) * cfg.indexer_top_k, tk_counts + d + g,
                                 index_scores, block_max, ih, id, cfg.indexer_top_k,
                                 cfg.candidate_block_size, cfg.candidate_top_k_blocks,
                                 candidate_source, masked, ratio, wpos + d + g,
-                                max_compressed, block_stride, ng, s());
+                                max_compressed, cand_stride, ng, s(), block_stride);
         }
     }
     lap(Ds41Prof::index);
@@ -305,7 +305,7 @@ void Ds41Cuda::attention_at(const Ds41Layer &w, int layer, int pos, int n,
     ds41_swa_write_ring(kv, ring, D, ring_rows, pos, n, s());
 
     if (cfg.is_kv_source(layer)) compress(w, layer, freq, pos, n);
-    if (cfg.is_topk_source(layer)) index_select_window(w, layer, freq, pos, n, x, qr, iw, tk_ids, tk_counts, cand);
+    if (cfg.is_topk_source(layer)) index_select_window(w, layer, freq, pos, n, x, qr, iw, tk_ids, tk_counts, cand, block_stride);
     const float *comp = source < 0 ? nullptr : compressed[source].row(0, true, 0);
     ds41_sparse_attn(q, w.sinks, ring, comp, tk_ids, tk_counts, attended, heads, D, cfg.sliding_window,
                      ring_rows, pos, cfg.indexer_top_k, 1.f / std::sqrt(float(D)), source >= 0, n, s(),
@@ -530,7 +530,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
 }
 
 void Ds41Cuda::relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
-                             float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand) {
+                             float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand, int cand_stride) {
     const int peer = tp->rank() + (send ? 1 : -1);
     auto transfer = [&](void *data, size_t bytes) {
         if (!bytes) return;
@@ -554,12 +554,12 @@ void Ds41Cuda::relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
         transfer(tk_counts, size_t(n) * sizeof(int));
         transfer(tk_ids, size_t(n) * cfg.indexer_top_k * sizeof(int));
     }
-    if (cut.candidates) transfer(cand, size_t(n) * block_stride);
+    if (cut.candidates) transfer(cand, size_t(n) * size_t(cand_stride));
     tp->group_end();
 }
 
 void Ds41Cuda::relay(const Ds41Cut &cut, bool send, int pos, int n) {
-    relay_buffers(cut, send, pos, n, h, pre, topk_counts, topk_ids, candidates);
+    relay_buffers(cut, send, pos, n, h, pre, topk_counts, topk_ids, candidates, block_stride);
 }
 
 uint32_t Ds41Cuda::pick_next_token(uint32_t token_pos, bool need_logits_on_rank0, bool client) {
@@ -737,8 +737,11 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
     }
 }
 
-Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap) {
-    if (pf_work && pf_work->win_cap >= win_cap) return *pf_work;
+Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
+    if (prefill_work_fits(win_cap, cand_stride)) {
+        pf_work->cand_stride = cand_stride;
+        return *pf_work;
+    }
     pf_work.reset();
     const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used, E = cfg.n_experts;
     const int D = cfg.head_dim, heads = cfg.n_heads;
@@ -746,6 +749,7 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap) {
     auto w = std::make_unique<Ds41PrefillWork>();
     w->stream = s();
     w->win_cap = win_cap;
+    w->cand_stride = cand_stride;
     w->batch_cap = std::min(kDs41BatchAssign, win_cap * K);
     w->tiles_cap = max_slots + w->batch_cap;
     w->attn_chunk = std::min(win_cap, kDs41AttnChunk);
@@ -761,18 +765,24 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap) {
     w->iw = w->alloc(size_t(win_cap) * cfg.indexer_heads);
     w->q_floats = size_t(w->attn_chunk) * heads * D;
     w->attended_floats = size_t(w->attn_chunk) * heads * D;
-    w->q = w->alloc(w->q_floats);
-    w->attended = w->alloc(w->attended_floats);
+    // q+attended (attention + shared expert) and down_b (routed expert scatter/sum) have disjoint same-stream lifetimes.
+    const size_t q_bytes = w->q_floats * sizeof(float);
+    const size_t q_pitch = (q_bytes + 255u) & ~size_t(255u);
+    const size_t down_bytes = size_t(win_cap) * K * H * sizeof(__nv_bfloat16);
+    uint8_t *shared_buf = w->alloc<uint8_t>(std::max(size_t(2) * q_pitch, down_bytes));
+    w->q = q_bytes ? reinterpret_cast<float *>(shared_buf) : nullptr;
+    w->attended = q_bytes ? reinterpret_cast<float *>(shared_buf + q_pitch) : nullptr;
     w->o_mid = w->alloc(size_t(w->attn_chunk) * cfg.o_groups * cfg.o_lora_rank);
     w->group_in = w->alloc(size_t(w->attn_chunk) * heads * D / cfg.o_groups);
     w->group_out = w->alloc(size_t(w->attn_chunk) * cfg.o_lora_rank);
     w->xh = w->alloc<__half>(size_t(win_cap) * H);
-    w->down_b = w->alloc<__nv_bfloat16>(size_t(win_cap) * K * H);
+    w->down_b = down_bytes ? reinterpret_cast<__nv_bfloat16 *>(shared_buf) : nullptr;
     w->ids = w->alloc<int>(size_t(win_cap) * K);
     w->weights = w->alloc(size_t(win_cap) * K);
     w->topk_ids = w->alloc<int>(size_t(win_cap) * cfg.indexer_top_k);
     w->topk_counts = w->alloc<int>(size_t(win_cap));
-    w->cand = block_stride ? w->alloc<uint8_t>(size_t(win_cap) * block_stride) : nullptr;
+    w->cand_bytes = cand_stride ? size_t(win_cap) * size_t(cand_stride) : 0;
+    w->cand = w->cand_bytes ? w->alloc<uint8_t>(w->cand_bytes) : nullptr;
     w->batch_xh = w->alloc<__half>(size_t(w->batch_cap) * H);
     w->batch_gate_b = w->alloc<__nv_bfloat16>(size_t(w->batch_cap) * F);
     w->batch_up_b = w->alloc<__nv_bfloat16>(size_t(w->batch_cap) * F);
@@ -792,13 +802,14 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap) {
     return *pf_work;
 }
 
-Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap) {
+Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride) {
     Ds41PrefillBorrow out;
     out.is_borrowed.assign(local.size(), 0);
     if (!bank) return out;
     for (int l = 0; l < int(local.size()); ++l) bank->queue_refill(l, {});  // a new prompt supersedes the last refill
 
-    const size_t need_work = (pf_work && pf_work->win_cap >= win_cap) ? 0 : work_bytes_for(win_cap);
+    if (pf_work && !prefill_work_fits(win_cap, cand_stride)) pf_work.reset();
+    const size_t need_work = prefill_work_fits(win_cap, cand_stride) ? 0 : work_bytes_for(win_cap, cand_stride);
     std::vector<size_t> planned_bytes(local.size(), 0);
     std::vector<uint8_t> built(local.size(), 0);
     size_t unbuilt_bytes = 0, max_temp_bank = 0;
@@ -953,7 +964,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             lap(Ds41Prof::embed);
         } else {
             gate.follow();
-            relay_buffers(incoming, false, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand);
+            relay_buffers(incoming, false, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand, pf.cand_stride);
             lap(Ds41Prof::relay_wait);
         }
 
@@ -1020,7 +1031,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             }
 
             if (cfg.is_topk_source(l))
-                index_select_window(w, l, freq, wpos, n, pf.y, pf.qr, pf.iw, pf.topk_ids, pf.topk_counts, pf.cand);
+                index_select_window(w, l, freq, wpos, n, pf.y, pf.qr, pf.iw, pf.topk_ids, pf.topk_counts, pf.cand, pf.cand_stride);
 
             // Attention sublayer Pass 2: qb, SWA+sparse attention, oa, ob in super-chunks of pf.attn_chunk.
             float *ring = swa.row(local_layer, true, 0);
@@ -1318,7 +1329,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 
         gate.commit();
         if (hi < cfg.n_layer) {
-            relay_buffers(outgoing, true, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand);
+            relay_buffers(outgoing, true, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand, pf.cand_stride);
             lap(Ds41Prof::relay_send);
         }
 
@@ -1354,13 +1365,14 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 
 uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample, uint32_t cached) {
     const int win_cap = std::min(total, pf_window);
+    const int cand_stride = request_cand_stride(size_t(pos) + size_t(total));
     const uint32_t full_total = cached + uint32_t(total);
     uint32_t final_next = 0;
     Ds41PrefillBorrow borrow;
     Ds41PrefillWork *work = nullptr;
     try {
-        borrow = acquire_prefill_work(win_cap);
-        work = &ensure_prefill_work(win_cap);
+        borrow = acquire_prefill_work(win_cap, cand_stride);
+        work = &ensure_prefill_work(win_cap, cand_stride);
     } catch (...) {
         fail_prefill_setup(borrow);
         throw;

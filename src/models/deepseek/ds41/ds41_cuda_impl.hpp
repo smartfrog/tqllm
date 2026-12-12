@@ -77,8 +77,8 @@ struct Ds41Kv {
 
 struct Ds41PrefillWork {
     cudaStream_t stream = nullptr;
-    int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0;
-    size_t q_floats = 0, attended_floats = 0;
+    int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0, cand_stride = 0;
+    size_t q_floats = 0, attended_floats = 0, cand_bytes = 0;
     std::vector<Ds41Allocation> owned;
     Ds41Allocation groups_alloc;
     int *d_groups = nullptr;
@@ -165,6 +165,7 @@ struct Ds41PrefillSession {
     size_t offset = 0;
     bool layer_major = false;
     int win_cap = 0;
+    int cand_stride = 0;
     int widx = 0;
     std::chrono::steady_clock::time_point start;
     Ds41PrefillBorrow borrow;
@@ -293,10 +294,18 @@ struct Ds41Cuda final : Engine {
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
     Ds41WorkShape work_shape() const;
-    size_t work_bytes_for(int w) const;
+    int request_cand_stride(size_t absolute_end) const {
+        return ds41_prefill_candidate_stride(block_stride, cfg.candidate_block_size, absolute_end);
+    }
+    bool prefill_work_fits(int win_cap, int cand_stride) const {
+        if (!pf_work || pf_work->win_cap < win_cap) return false;
+        if (!cand_stride) return true;
+        return pf_work->cand && pf_work->cand_bytes >= size_t(win_cap) * size_t(cand_stride);
+    }
+    size_t work_bytes_for(int w, int cand_stride = -1) const;
     void plan_layer_major(size_t keep_free);
-    Ds41PrefillWork &ensure_prefill_work(int win_cap);
-    Ds41PrefillBorrow acquire_prefill_work(int win_cap);
+    Ds41PrefillWork &ensure_prefill_work(int win_cap, int cand_stride);
+    Ds41PrefillBorrow acquire_prefill_work(int win_cap, int cand_stride);
     void release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refill);
     void seed_refill(int l, const std::vector<int> &experts);  // load the hottest now, queue the rest (drip_refill)
     void fail_prefill_setup(Ds41PrefillBorrow &borrow);
@@ -315,7 +324,7 @@ struct Ds41Cuda final : Engine {
     void compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n);
     void index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
                              const float *x_in, const float *qr_in, float *iw_out,
-                             int *tk_ids, int *tk_counts, uint8_t *cand);
+                             int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride);
     void attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                              float *att, float *mid, float *gin, float *gout, float *y_out);
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
@@ -329,7 +338,7 @@ struct Ds41Cuda final : Engine {
     void trace_prefill_layer(int layer, int pos, int n, const std::vector<int> &ids,
                              const ExpertCacheStats &before) noexcept;
     void relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
-                       float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand);
+                       float *h_buf, float *pre_buf, int *tk_counts, int *tk_ids, uint8_t *cand, int cand_stride);
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
     // client: the request's sampling (spec_* path); otherwise the greedy argmax of step() / Model::generate
     uint32_t pick_next_token(uint32_t token_pos, bool need_logits_on_rank0, bool client);

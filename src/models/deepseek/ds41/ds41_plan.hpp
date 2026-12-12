@@ -54,6 +54,14 @@ struct Ds41WorkShape {
     int chunk = kDs41PlanChunk;
 };
 
+// Request-specific candidate-mask row stride: ceil(absolute_end / block_size), clamped to engine maximum.
+inline int ds41_prefill_candidate_stride(int maximum, int block_size, size_t absolute_end) {
+    if (maximum <= 0 || block_size <= 0 || absolute_end == 0) return 0;
+    const size_t blk = size_t(block_size);
+    const size_t need = (absolute_end - 1) / blk + 1;
+    return int(std::min<size_t>(size_t(maximum), need));
+}
+
 // Device bytes needed by Ds41PrefillWork for a layer-major window of `w` tokens.
 inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x_bytes, size_t mq_a_bytes) {
     if (w <= 0) return 0;
@@ -62,21 +70,23 @@ inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x
     const size_t max_slots = size_t(std::max(0, s.max_slots));
     const size_t per_tok =
         (hc * H + H) * sizeof(float) + H * 2 +  // __half
-        K * H * 2 +                              // __nv_bfloat16
         (hc + hc + hc * hc + hc * (2 + hc)) * sizeof(float) +
         (size_t(s.q_lora_rank) + D + E + size_t(s.indexer_heads)) * sizeof(float) +
         K * (sizeof(int) + sizeof(float)) +
         size_t(s.indexer_top_k + 1) * sizeof(int) + size_t(s.block_stride);
     const size_t batch_cap = std::min<size_t>(size_t(kDs41PlanBatchAssign), size_t(w) * K);
     const size_t attn_s = std::min<size_t>(size_t(w), size_t(kDs41PlanAttnChunk));
+    const size_t q_bytes = attn_s * heads * D * sizeof(float);
+    const size_t q_pitch = (q_bytes + 255u) & ~size_t(255u);
+    const size_t shared_bytes = std::max(size_t(2) * q_pitch, size_t(w) * K * H * 2);  // q+attended vs down_b
     const size_t attn_bytes =
-        attn_s * (size_t(2) * heads * D + size_t(s.o_groups) * size_t(s.o_lora_rank) +
+        attn_s * (size_t(s.o_groups) * size_t(s.o_lora_rank) +
                   (heads * D / size_t(std::max(1, s.o_groups))) + size_t(s.o_lora_rank)) * sizeof(float);
     const size_t batch_bytes =
         batch_cap * (H * 4 + F * 6 + 2 * sizeof(int)) + mq_x_bytes + mq_a_bytes +
         (max_slots + batch_cap) * 8 + max_slots * sizeof(int) +  // int2 = 8 bytes
         max_slots * std::min<size_t>(size_t(w), batch_cap) * sizeof(int);
-    return size_t(w) * per_tok + batch_bytes + attn_bytes + kDs41AllocSlack;
+    return size_t(w) * per_tok + shared_bytes + batch_bytes + attn_bytes + kDs41AllocSlack;
 }
 
 struct Ds41BudgetDecision {

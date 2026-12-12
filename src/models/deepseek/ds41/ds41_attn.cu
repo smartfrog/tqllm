@@ -208,21 +208,21 @@ __global__ void k_idx_score_4(const float * iq, const float * iw, const float * 
 
 __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_t * cand_blk_out,
                                   int cand_blk_size, int cand_top_k_blocks, int ratio, int pos0,
-                                  int max_valid_stride, int max_blocks_stride) {
+                                  int max_valid_stride, int cand_stride, int bmax_stride) {
     __shared__ uint32_t hist[256];
     __shared__ int warp_tot[8];
 
     const int t = blockIdx.x;
-    uint8_t * out_blk = cand_blk_out + size_t(t) * max_blocks_stride;
-    for (int b = threadIdx.x; b < max_blocks_stride; b += 256) out_blk[b] = 0;
+    uint8_t * out_blk = cand_blk_out + size_t(t) * size_t(cand_stride);
+    for (int b = threadIdx.x; b < cand_stride; b += 256) out_blk[b] = 0;
     __syncthreads();
 
     const int valid_len = (pos0 + t + 1) / ratio;
     if (valid_len <= 0) return;
 
-    const int nb = (valid_len + cand_blk_size - 1) / cand_blk_size;
+    const int nb = int((size_t(valid_len) - 1) / size_t(cand_blk_size) + 1);
     const float * sc = scores + size_t(t) * max_valid_stride;
-    float * bmax = bmax_buf + size_t(t) * max_blocks_stride;
+    float * bmax = bmax_buf + size_t(t) * size_t(bmax_stride);
 
     for (int b = threadIdx.x; b < nb; b += 256) {
         if (b == nb - 1) {
@@ -391,11 +391,20 @@ void ds41_indexer_select(const float * iq, const float * iw, const float * ik_ca
                          float * scores_scratch, float * bmax_scratch,
                          int idx_h, int idx_d, int top_k, int cand_blk_size, int cand_top_k_blocks,
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
-                         int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s) {
+                         int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
+                         int bmax_stride) {
     if (T <= 0) return;
     const int max_valid = (pos0 + T) / ratio;
     if (max_valid > max_valid_stride)
         throw std::runtime_error("ds41_indexer_select: max_valid exceeds scratch stride");
+    const int bm_stride = bmax_stride > 0 ? bmax_stride : max_blocks_stride;
+    if (is_cand_src && max_valid > 0) {
+        if (cand_blk_size <= 0)
+            throw std::runtime_error("ds41_indexer_select: invalid candidate block size");
+        const size_t need_blocks = (size_t(max_valid) - 1) / size_t(cand_blk_size) + 1;
+        if (need_blocks > size_t(max_blocks_stride) || need_blocks > size_t(bm_stride))
+            throw std::runtime_error("ds41_indexer_select: candidate blocks exceed stride");
+    }
     if (max_valid > 0 && (is_cand_src || max_valid > top_k)) {
         const int warps_per_blk = 4;
         const bool pack4 = idx_h == kIdxHeads && idx_d == kIdxDim && cand_blk_size == kIdxBlock;
@@ -414,7 +423,7 @@ void ds41_indexer_select(const float * iq, const float * iw, const float * ik_ca
     if (is_cand_src) {
         k_idx_cand_blocks<<<unsigned(T), 256, 0, s>>>(scores_scratch, bmax_scratch, cand_blk_out,
                                                       cand_blk_size, cand_top_k_blocks, ratio, pos0,
-                                                      max_valid_stride, max_blocks_stride);
+                                                      max_valid_stride, max_blocks_stride, bm_stride);
     }
     k_idx_topk<<<unsigned(T), 256, 0, s>>>(scores_scratch, topk_out, topk_count_out,
                                            top_k, ratio, pos0, max_valid_stride);

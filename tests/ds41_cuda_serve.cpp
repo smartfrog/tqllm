@@ -3,7 +3,7 @@
 // ds41_ref.cpp).
 #include "ds41_config.hpp"
 #include "ds41_cpu_ref.hpp"
-#include "ds41_cuda.hpp"
+#include "ds41_cuda_impl.hpp"
 #include "engine.hpp"
 #include "gguf.hpp"
 #include "prefill_observer.hpp"
@@ -450,6 +450,105 @@ void test_cuda_oa_grouped(const std::string &dir) {
 }
 
 }  // namespace
+
+int ds41_cuda_candidate_stride_test(const GgufFile &g, const Ds41Config &cfg, Model *split) {
+    const int before = g_failures;
+    auto engine = make_ds41_engine(g, cfg, 191, {0, uint32_t(cfg.n_layer)});
+    auto &gpu = static_cast<Ds41Cuda &>(*engine);
+    gpu.set_ignore_eos(true);
+    if (gpu.pf_window != 128 || gpu.block_stride != 96 || !ds41_cut(cfg, 4).candidates)
+        throw std::logic_error("expected 128-row IQ candidate relay fixture");
+    std::vector<uint32_t> ids(191);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t((i * 7 + i / 5 + 3) % cfg.vocab);
+    auto read_logits = [&] {
+        std::vector<float> scores(size_t(cfg.vocab));
+        ds41_check(cudaMemcpy(scores.data(), gpu.logits(), scores.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                   "reading candidate stride logits");
+        return scores;
+    };
+
+    // Layer 3 forcibly keeps the newest visible block. Layer 5 reads, but never rewrites, its mask.
+    auto inspect = [&](int pos, int n, int stride) {
+        if (!gpu.pf_work || !gpu.pf_work->cand || gpu.pf_work->win_cap < n)
+            throw std::logic_error("IQ candidate work not retained");
+        check(static_cast<const void *>(gpu.pf_work->q) == static_cast<const void *>(gpu.pf_work->down_b),
+              "disjoint prefill q and down_b share storage");
+        std::vector<uint8_t> bytes(size_t(n) * stride);
+        ds41_check(cudaMemcpy(bytes.data(), gpu.pf_work->cand, bytes.size(), cudaMemcpyDeviceToHost), "reading mask");
+        check(bytes[pos / 2] == 1, "IQ fixture emitted a nonempty candidate mask");
+        bool packed = true;
+        for (int t = 0; t < n; ++t) {
+            const auto *row = bytes.data() + size_t(t) * stride;
+            const int newest = (pos + t) / 2;
+            packed &= row[newest] == 1 && std::count(row, row + newest + 1, 1) == std::min(2, newest + 1) &&
+                      std::count(row + newest + 1, row + stride, 0) == stride - newest - 1;
+        }
+        check(packed, "packed IQ mask pos=" + std::to_string(pos) + " stride=" + std::to_string(stride));
+        const int last = pos + n - 1, row = (n - 1) % gpu.index_group;
+        float newest = 0;
+        ds41_check(cudaMemcpy(&newest, gpu.block_max + row * 96 + last / 2, sizeof(float), cudaMemcpyDeviceToHost),
+                   "reading block maximum");
+        check(newest == INFINITY && gpu.max_compressed == 191 && gpu.work_shape().block_stride == 96,
+              "block maxima and planning retain full pitch");
+    };
+    // Compare these exact rows against the unmodified engine, even if both split and local regress together.
+    auto record = [&](int end, uint32_t token) {
+        const auto scores = read_logits();
+        check(std::all_of(scores.begin(), scores.end(), [](float v) { return std::isfinite(v); }), "finite IQ logits");
+        if (!split) {
+            std::fprintf(stderr, "ds41_candidate end %d token %u", end, token);
+            for (float v : scores) std::fprintf(stderr, " %a", double(v));
+            std::fprintf(stderr, "\n");
+        }
+        return scores;
+    };
+    // 96 x 48 -> 95 x 96 (more bytes) -> 128 x 65 (fewer bytes, more rows).
+    gpu.spec_begin({ids.begin(), ids.begin() + 96}, 1, 0);
+    check(gpu.prefix_reuse(0, ids) == 96, "IQ full-context request resumes at 96");
+    gpu.spec_begin(ids, 1, 0);
+    inspect(96, 95, 96);
+    record(191, gpu.spec_tokens(0).at(0));
+    const uint8_t *grown = nullptr;
+    auto request = [&](int end) {
+        const std::vector<uint32_t> prompt(ids.begin(), ids.begin() + end);
+        const int stride = (end + 1) / 2;
+        gpu.spec_abort(0);
+        gpu.spec_prefill_begin(prompt, 2, 0);
+        if (!gpu.pf_work || gpu.pf_work->win_cap < 128) throw std::logic_error("candidate reuse missed row growth");
+        if (end == 135) grown = gpu.pf_work->cand;
+        if (end == 129 && grown) check(gpu.pf_work->cand == grown, "shrink reuses larger candidate storage");
+        check(gpu.spec_prefill_step(), "IQ first window leaves a tail");
+        inspect(0, 128, stride);
+        check(!gpu.spec_prefill_step(), "IQ second window completes");
+        inspect(128, end - 128, stride);
+        const auto ref = record(end, gpu.spec_tokens(0).at(0));
+        check(gpu.spec_advance() == (end < 191), "IQ decode stops at full context");
+        if (end < 191) record(end + 1, gpu.spec_tokens(0).at(1));
+        if (split) {
+            split->spec_abort(0);
+            split->spec_begin(prompt, 2, 0);
+            std::vector<float> got;
+            check(split->first_logits(got) && got.size() == ref.size() &&
+                  !std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)), "cut 4 IQ logits bits");
+            check(split->spec_advance() == (end < 191) && split->spec_tokens(0) == gpu.spec_tokens(0), "cut 4 IQ tokens");
+        }
+    };
+    for (int end : {129, 135, 129}) request(end);
+    const std::vector<uint32_t> prefix(ids.begin(), ids.begin() + 5), tail(ids.begin() + 5, ids.begin() + 135);
+    gpu.prefill_state(prefix, 0);
+    gpu.prefill_state(tail, 5);
+    inspect(133, 2, 68);
+    const auto token = gpu.step(ids[135], 135, true, nullptr);
+    record(136, token);
+    if (split) {
+        split->prefill_state(prefix, 0);
+        split->prefill_state(tail, 5);
+        check(split->forward(ids[135], 135, true) == token, "cut 4 IQ decode after 5 + 130");
+    }
+    request(191);
+    if (split) split->spec_abort(0);
+    return g_failures - before;
+}
 
 int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_chunked_prefill_and_sampling(iq_path);

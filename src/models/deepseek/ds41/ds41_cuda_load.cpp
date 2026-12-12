@@ -91,7 +91,9 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
       ring_rows(std::min<int64_t>(ctx, int64_t(cfg.sliding_window) + std::max(chunk - 1, kDs41PrefixSlack))),
       max_compressed(std::any_of(cfg.compress_ratios.begin(), cfg.compress_ratios.end(),
                                 [](int ratio) { return ratio == 1; }) ? int(ctx) : int(ctx / 2)),
-      block_stride(cfg.candidate_block_size > 0 ? (max_compressed + cfg.candidate_block_size - 1) / cfg.candidate_block_size : 0),
+      block_stride(cfg.candidate_block_size > 0 && max_compressed > 0
+                       ? int((size_t(max_compressed) - 1) / size_t(cfg.candidate_block_size) + 1)
+                       : 0),
       incoming(ds41_cut(cfg, lo)), outgoing(ds41_cut(cfg, hi)),
       index_group(std::min(chunk, kDs41IndexGroup)) {
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
@@ -331,11 +333,13 @@ Ds41WorkShape Ds41Cuda::work_shape() const {
     };
 }
 
-size_t Ds41Cuda::work_bytes_for(int w) const {
+size_t Ds41Cuda::work_bytes_for(int w, int cand_stride) const {
+    Ds41WorkShape shape = work_shape();
+    if (cand_stride >= 0) shape.block_stride = cand_stride;
     const size_t batch_cap = std::min<size_t>(size_t(kDs41BatchAssign), size_t(w) * size_t(cfg.n_experts_used));
     const size_t mq_x_b = (cfg.hidden % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), cfg.hidden) : 0;
     const size_t mq_a_b = (cfg.ff_exp % 128 == 0) ? tqllm_cuda::mmq_act_bytes(int(batch_cap), cfg.ff_exp) : 0;
-    return ds41_prefill_work_bytes(work_shape(), w, mq_x_b, mq_a_b);
+    return ds41_prefill_work_bytes(shape, w, mq_x_b, mq_a_b);
 }
 
 void Ds41Cuda::plan_layer_major(size_t keep_free) {

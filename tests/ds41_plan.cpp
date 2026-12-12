@@ -72,6 +72,36 @@ void test_budget_and_window() {
     check(tiny == 0, "tiny headroom disables layer-major prefill");
 }
 
+void test_candidate_stride() {
+    using namespace tqllm;
+    const auto stride = ds41_prefill_candidate_stride;  // maximum, block size, absolute exclusive end
+    check(!stride(0, 8, 129) && !stride(96, 0, 129) && !stride(96, -1, 129) && !stride(96, 2, 0),
+          "disabled or empty requests have no candidate mask");
+    check(stride(96, 2, 1) == 1 && stride(96, 2, 128) == 64 && stride(96, 2, 129) == 65 &&
+          stride(96, 2, 5 + 130) == 68 && stride(96, 2, 191) == 96, "absolute end, including partial blocks");
+    // No ratio-1 layers: 191 positions -> 95 compressed rows -> at most 48 blocks.
+    check(stride(48, 2, 95) == 48 && stride(48, 2, 129) == 48 && stride(48, 2, 191) == 48,
+          "all ratio-2 sources clamp to the engine maximum");
+    check(stride(96, 2, SIZE_MAX) == 96 && stride(96, INT32_MAX, 191) == 1,
+          "ceiling and clamp do not overflow or narrow early");
+    Ds41WorkShape shape;
+    shape.block_stride = 51200;
+    const auto full = ds41_prefill_work_bytes(shape, 4096, 0, 0);
+    shape.block_stride = stride(51200, 8, 7918);
+    check(shape.block_stride == 990 && full - ds41_prefill_work_bytes(shape, 4096, 0, 0) == 205660160,
+          "only one byte per unused candidate block per window row is saved");
+    check(stride(51200, 8, 409600) == 51200, "full context retains the planning stride");
+    Ds41WorkShape shared_a, shared_b;
+    shared_a.hidden = shared_b.hidden = 5120;
+    shared_a.top_k = shared_b.top_k = 6;
+    shared_a.head_dim = shared_b.head_dim = 512;
+    shared_a.n_heads = 64;
+    shared_b.n_heads = 0;
+    const size_t o_in_bytes = size_t(kDs41PlanAttnChunk) * 64 * 512 * sizeof(float);
+    check(ds41_prefill_work_bytes(shared_a, 4096, 0, 0) - ds41_prefill_work_bytes(shared_b, 4096, 0, 0) == o_in_bytes,
+          "q and attended share storage with down_b when down_b is larger");
+}
+
 void test_unbuilt_borrow_selection() {
     using namespace tqllm;
     const std::vector<size_t> planned{100, 100, 100, 100, 100};
@@ -196,6 +226,7 @@ void test_tail_hot_across_windows() {
 
 int main() {
     test_budget_and_window();
+    test_candidate_stride();
     test_unbuilt_borrow_selection();
     test_hot_preserving_prefill_lots();
     test_merge_refill();

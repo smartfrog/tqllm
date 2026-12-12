@@ -173,11 +173,12 @@ enum class IndexCase { Plain, All, Sparse, Source, Ties };
 template<int T, int pos0, int ratio, int stride, int blocks>
 void test_indexer(IndexCase mode) {
     constexpr int H = 32, D = 128, B = 8, K = 512, guard = 16, rows = (pos0 + T) / ratio;
+    constexpr int max_blocks = (stride + B - 1) / B;
     constexpr float canary = -0x1p100f;
     const bool masked = mode == IndexCase::All || mode == IndexCase::Sparse;
     const bool ties = mode == IndexCase::Ties;
     struct Result {
-        float scores[size_t(T) * stride + 2 * guard], maxima[size_t(T) * blocks];
+        float scores[size_t(T) * stride + 2 * guard], maxima[size_t(T) * max_blocks];
         uint8_t mask[size_t(T) * blocks];
         int ids[size_t(T) * K], counts[T];
     };
@@ -219,7 +220,7 @@ void test_indexer(IndexCase mode) {
         };
         auto run = [&](Result &r, float *q, float *w, int heads) {
             std::fill_n(r.scores, size_t(T) * stride + 2 * guard, canary);
-            std::fill_n(r.maxima, size_t(T) * blocks, canary);
+            std::fill_n(r.maxima, size_t(T) * max_blocks, canary);
             std::fill_n(r.ids, size_t(T) * K, -1);
             std::fill_n(r.counts, T, -1);
             for (int t = 0; t < T; ++t)
@@ -240,6 +241,8 @@ void test_indexer(IndexCase mode) {
         for (int t = 0; t < T; ++t) {
             const int n = (pos0 + t + 1) / ratio;
             if (a.counts[t] != std::min(n, K)) throw std::runtime_error("wrong index count");
+            if (mode == IndexCase::Source && n && a.mask[size_t(t) * blocks + (n - 1) / B] != 1)
+                throw std::runtime_error("missing newest candidate block");
             const float *row = a.scores + guard + size_t(t) * stride;
             for (int k = 0; k < stride; ++k) {
                 if (k >= n) {
@@ -668,6 +671,8 @@ int main() {
         test_hc_mixes<16, 2>(2);
         test_attention_across_ring_wrap();
         test_indexer<16, 7885, 1, 409600, 51200>(IndexCase::All);
+        test_indexer<16, 7902, 1, 409600, 990>(IndexCase::Source);
+        test_indexer<16, 7902, 1, 409600, 990>(IndexCase::Sparse);
         test_indexer<1, 7900, 1, 409600, 51200>(IndexCase::All);
         test_indexer<1, 7900, 2, 3950, 494>(IndexCase::Plain);
         test_indexer<16, 1529, 3, 519, 64>(IndexCase::Sparse);  // all dropped, short mask, crosses K

@@ -42,7 +42,10 @@
 using namespace tqllm;
 
 #ifdef DS41_TEST_CUDA
+#ifdef DS41_TEST_CUDA
 int ds41_cuda_serve_tests(const std::string &iq_path);  // ds41_cuda_serve.cpp
+int ds41_cuda_candidate_stride_test(const GgufFile &g, const Ds41Config &cfg, Model *split = nullptr);
+#endif
 #endif
 
 namespace {
@@ -1205,6 +1208,7 @@ std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier
     const std::string iq_path = write_2shard_ds41_fixture<true>(dir, multiplier);
     const auto g = gguf_open(iq_path);
     const auto cfg = ds41_parse_config(g);
+    g_failures += ds41_cuda_candidate_stride_test(g, cfg);
     const LayerRange range{0, uint32_t(cfg.n_layer)};
     const size_t one_slot = size_t(cfg.ff_exp) * (2 * 52 + 68);
     auto bounded = make_ds41_engine(g, cfg, 24, range, {}, cfg.n_layer * cfg.n_experts_used * one_slot, false);
@@ -1632,12 +1636,12 @@ void test_cuda_prefix_options(const std::string &path) {
     }
 }
 
-void test_cuda_split_cancel(const std::string &iq_path, int port) {
+void test_cuda_split_cancel(const std::string &iq_path, int port, uint32_t cut = 3) {
     const auto g = gguf_open(iq_path);
     const auto cfg = ds41_parse_config(g);
-    // The prefill window is rounded down to whole chunks, so a full prompt at this context spans multiple windows.
-    constexpr uint32_t context = 312;
-    std::vector<uint32_t> ids_mw(context), ids_lm(136), ids_ch(48);
+    // Cut 4: cancel a compact 128 + 32 run; leave room for an 81-token extension of the recovery prompt.
+    const uint32_t context = cut == 4 ? 191 : 312;
+    std::vector<uint32_t> ids_mw(cut == 4 ? 160 : context), ids_lm(cut == 4 ? 108 : 136), ids_ch(48);
     for (size_t i = 0; i < ids_mw.size(); ++i) ids_mw[i] = uint32_t((i * 11 + 5) % cfg.vocab);
     for (size_t i = 0; i < ids_lm.size(); ++i) ids_lm[i] = uint32_t((i * 7 + 3) % cfg.vocab);
     for (size_t i = 0; i < ids_ch.size(); ++i) ids_ch[i] = uint32_t((i * 5 + 2) % cfg.vocab);
@@ -1646,7 +1650,7 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
     options.split_layers = true;
     options.tp_world = 2;
     options.tp_port = port;
-    options.split_at = {3};
+    options.split_at = {cut};
     options.prompt_cache = options.prompt_cache_set = true;
     auto peer = std::async(std::launch::async, [&] {
         EngineOptions follower = options;
@@ -1660,6 +1664,8 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
     {
         Model model(iq_path, "", context, 1, options);
         model.set_ignore_eos(true);
+        check(model.context() == context, "split preserves full context");
+        if (cut == 4) g_failures += ds41_cuda_candidate_stride_test(g, cfg, &model);
 
         // Baseline layer-major run + live progress check (must report intermediate layer progress < total and reach total)
         std::vector<uint32_t> seen;
@@ -1722,7 +1728,7 @@ void test_cuda_split_cancel(const std::string &iq_path, int port) {
         p2.push_back(ref_tokens[0]);
         for (int i = 0; i < 80; ++i) p2.push_back(uint32_t((i * 9 + 4) % cfg.vocab));
         const uint32_t r2 = model.prefix_reuse(0, p2);
-        check(r2 == ids_lm.size(), "2-GPU prefix_reuse aligns 137 -> 136");
+        check(r2 == ids_lm.size(), "2-GPU prefix_reuse aligns an odd match down");
         uint32_t p2_cached = 0, p2_done = 0;
         {
             PrefillObservation obs([&](uint32_t done, uint32_t total, uint32_t cached) {
@@ -1846,6 +1852,8 @@ int main() {
         test_cuda_split_iq(iq_path, 4, base_port + 7);
         test_cuda_split_cancel(iq_path, base_port + 8);
         test_cuda_split_options(p1, base_port + 9, true);
+        test_cuda_split_cancel(iq_path, base_port + 10, 4);
+        std::fprintf(stderr, "ds41 test: 2-GPU IQ candidate cut 4 completed\n");
     }
 #endif
     check(g.tensors.at("per_layer_token_embd.weight").type == GGML_MXFP8_BLK, "2-shard Engram type-43 -> MXFP8_BLK");
