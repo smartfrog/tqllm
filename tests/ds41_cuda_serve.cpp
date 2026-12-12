@@ -4,6 +4,7 @@
 #include "ds41_config.hpp"
 #include "ds41_cpu_ref.hpp"
 #include "ds41_cuda_impl.hpp"
+#include "ds41_fp4_kv.cuh"
 #include "engine.hpp"
 #include "gguf.hpp"
 #include "prefill_observer.hpp"
@@ -554,5 +555,26 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_chunked_prefill_and_sampling(iq_path);
     test_cuda_borrow_and_cancel(iq_path);
     test_cuda_oa_grouped(std::filesystem::path(iq_path).parent_path().string());
+    {
+        const auto g = gguf_open(iq_path);
+        const auto cfg = ds41_parse_config(g);
+        const LayerRange range{0, uint32_t(cfg.n_layer)};
+        const uint32_t ctx = 256;
+        auto fp32_eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/false);
+        auto fp4_eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true);
+        const size_t b32 = static_cast<Ds41Cuda &>(*fp32_eng).kv_device_bytes();
+        const size_t b4 = static_cast<Ds41Cuda &>(*fp4_eng).kv_device_bytes();
+        size_t expected_saved = 0;
+        const size_t fp32_row = size_t(cfg.head_dim + cfg.indexer_head_dim) * sizeof(float);
+        const size_t fp4_row = tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) +
+                               tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32);
+        for (int l = 0; l < cfg.n_layer; ++l) {
+            if (cfg.is_kv_source(l)) {
+                const size_t rows = size_t(std::max(1, int(ctx) / cfg.compress_ratios[l]));
+                expected_saved += rows * (fp32_row - fp4_row);
+            }
+        }
+        check(b4 < b32 && (b32 - b4) == expected_saved, "reference_quant compacts compressed KV storage");
+    }
     return g_failures;
 }

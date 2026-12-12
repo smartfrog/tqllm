@@ -1,4 +1,5 @@
 #include "ds41_kernels.cuh"
+#include "ds41_fp4_kv.cuh"
 #include "common_kernels.cuh"
 
 #include <cmath>
@@ -115,7 +116,8 @@ __global__ void k_ckv_write(const float * ckv, const float * ik, float * ckv_dst
 }
 
 // One warp per (t, k): caches ik[k] in registers across all idx_h indexer heads.
-__global__ void k_idx_score(const float * iq, const float * iw, const float * ik_cache,
+template <bool IK_FP4>
+__global__ void k_idx_score(const float * iq, const float * iw, const void * ik_cache,
                             const uint8_t * cand_blk_in, float * scores,
                             int idx_h, int idx_d, int cand_blk_size, bool use_cand_mask,
                             int ratio, int pos0, int max_valid_stride, int max_blocks_stride) {
@@ -135,10 +137,16 @@ __global__ void k_idx_score(const float * iq, const float * iw, const float * ik
         }
     }
 
-    const float * ikk = ik_cache + size_t(k) * idx_d;
+    const size_t ik_row_b = IK_FP4 ? ds41_fp4_row_bytes(idx_d, 32) : size_t(idx_d) * sizeof(float);
+    const uint8_t * ikk_b = static_cast<const uint8_t *>(ik_cache) + size_t(k) * ik_row_b;
+    const float * ikk_f = reinterpret_cast<const float *>(ikk_b);
+    auto load_ik = [&](int d) -> float {
+        return IK_FP4 ? ds41_load_ik_fp4_elem(ikk_b, idx_d, d) : ikk_f[d];
+    };
+
     float kv_reg[kMaxElemsPerThread];
     int ne = 0;
-    for (int d = lane; d < idx_d && ne < kMaxElemsPerThread; d += 32, ++ne) kv_reg[ne] = ikk[d];
+    for (int d = lane; d < idx_d && ne < kMaxElemsPerThread; d += 32, ++ne) kv_reg[ne] = load_ik(d);
 
     const float * iq_t = iq + size_t(t) * idx_h * idx_d;
     const float * iw_t = iw + size_t(t) * idx_h;
@@ -148,7 +156,7 @@ __global__ void k_idx_score(const float * iq, const float * iw, const float * ik
         float dot = 0.0f;
         int e = 0;
         for (int d = lane; d < idx_d && e < kMaxElemsPerThread; d += 32, ++e) dot += iqh[d] * kv_reg[e];
-        for (int d = lane + kMaxElemsPerThread * 32; d < idx_d; d += 32) dot += iqh[d] * ikk[d];
+        for (int d = lane + kMaxElemsPerThread * 32; d < idx_d; d += 32) dot += iqh[d] * load_ik(d);
         dot = common::warp_sum(dot);
         if (lane == 0 && dot > 0.0f) acc += dot * iw_t[h];
     }
@@ -159,7 +167,8 @@ constexpr int kIdxHeads = 32, kIdxDim = 128, kIdxBlock = 8, kIdxPack = 4;
 
 // Four adjacent keys share a mask bit and each query load. Interleave independent dots
 // without changing the lane FMA chains, warp reduction or head order of k_idx_score.
-__global__ void k_idx_score_4(const float * iq, const float * iw, const float * ik_cache,
+template <bool IK_FP4>
+__global__ void k_idx_score_4(const float * iq, const float * iw, const void * ik_cache,
                               const uint8_t * cand_blk_in, float * scores, bool use_cand_mask,
                               int ratio, int pos0, int max_valid_stride, int max_blocks_stride) {
     static_assert(kIdxBlock % kIdxPack == 0);
@@ -180,8 +189,22 @@ __global__ void k_idx_score_4(const float * iq, const float * iw, const float * 
     for (int j = 0; j < kIdxPack; ++j) {
         // Reuse a visible row for unused tail slots; never read beyond the cache.
         const size_t row = size_t(first) + (j < left ? j : 0);
-        #pragma unroll
-        for (int e = 0; e < kIdxDim / 32; ++e) key[j][e] = ik_cache[row * kIdxDim + lane + 32 * e];
+        if constexpr (IK_FP4) {
+            constexpr size_t kIkFp4RowBytes = (kIdxDim / 2) + ((kIdxDim / 32 + 15) & ~15);
+            const uint8_t * row_p = static_cast<const uint8_t *>(ik_cache) + row * kIkFp4RowBytes;
+            const uint32_t sc4 = *reinterpret_cast<const uint32_t *>(row_p + (kIdxDim / 2));
+            #pragma unroll
+            for (int e = 0; e < kIdxDim / 32; ++e) {
+                const int d = lane + 32 * e;
+                const uint8_t byte = row_p[d >> 1];
+                const uint32_t nib = (uint32_t(byte) >> ((d & 1) << 2)) & 0xfu;
+                key[j][e] = ds41_decode_e2m1_f32(nib) * ds41_decode_e8m0_f32((sc4 >> (e * 8)) & 0xffu);
+            }
+        } else {
+            const float * ik_f = static_cast<const float *>(ik_cache);
+            #pragma unroll
+            for (int e = 0; e < kIdxDim / 32; ++e) key[j][e] = ik_f[row * kIdxDim + lane + 32 * e];
+        }
     }
     #pragma unroll 4
     for (int h = 0; h < kIdxHeads; ++h) {
@@ -307,7 +330,8 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
     }
 }
 
-__global__ void k_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
+template <bool CKV_FP4>
+__global__ void k_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
                               const int * topk_ids, const int * topk_counts, float * out,
                               int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                               float scale, bool has_ckv) {
@@ -322,6 +346,7 @@ __global__ void k_sparse_attn(const float * q, const float * sinks, const float 
     const float * qh = q + (size_t(t) * nh + h) * D;
     float q_reg[kMaxElemsPerThread];
     float acc[kMaxElemsPerThread];
+    float v_reg[kMaxElemsPerThread];
     int ne = 0;
     for (int d = threadIdx.x; d < D; d += kAttnBlock, ++ne) {
         q_reg[ne] = qh[d];
@@ -332,35 +357,45 @@ __global__ void k_sparse_attn(const float * q, const float * sinks, const float 
     float m = fmaxf(sink, -1e30f);
     float den = expf(sink - m);
 
-    auto attend_row = [&](const float * kv) {
+    auto attend_v = [&]() {
         float dot = 0.0f;
         int e = 0;
-        for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) dot += q_reg[e] * kv[d];
+        for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) dot += q_reg[e] * v_reg[e];
         dot = common::block_sum(dot, red);
         const float s = dot * scale;
         if (s > m) {
             const float r = expf(m - s);
             den = den * r + 1.0f;
             e = 0;
-            for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) acc[e] = acc[e] * r + kv[d];
+            for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) acc[e] = acc[e] * r + v_reg[e];
             m = s;
         } else {
             const float p = expf(s - m);
             den += p;
             e = 0;
-            for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) acc[e] += p * kv[d];
+            for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) acc[e] += p * v_reg[e];
         }
     };
 
     for (int i = 0; i < n_swa; ++i) {
         const int slot = (p_start + i) % ring_cap;
-        attend_row(swa_ring + size_t(slot) * D);
+        const float * kv = swa_ring + size_t(slot) * D;
+        int e = 0;
+        for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) v_reg[e] = kv[d];
+        attend_v();
     }
 
     if (n_comp > 0 && ckv_cache) {
         const int * ids = topk_ids + size_t(t) * max_topk;
+        const size_t ckv_row_b = CKV_FP4 ? ds41_fp4_row_bytes(D, 16) : size_t(D) * sizeof(float);
         for (int i = 0; i < n_comp; ++i) {
-            attend_row(ckv_cache + size_t(ids[i]) * D);
+            const uint8_t * row_b = static_cast<const uint8_t *>(ckv_cache) + size_t(ids[i]) * ckv_row_b;
+            const float * row_f = reinterpret_cast<const float *>(row_b);
+            int e = 0;
+            for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) {
+                v_reg[e] = CKV_FP4 ? ds41_load_ckv_fp4_elem(row_b, D, d) : row_f[d];
+            }
+            attend_v();
         }
     }
 
@@ -385,15 +420,17 @@ void ds41_ckv_write(const float * ckv, const float * ik, float * ckv_dst, float 
     k_ckv_write<<<unsigned((n + 255) / 256), 256, 0, s>>>(ckv, ik, ckv_dst, ik_dst, D, idx_d, dst_row0, n_rows);
 }
 
-void ds41_indexer_select(const float * iq, const float * iw, const float * ik_cache,
+void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cache,
                          const uint8_t * cand_blk_in, uint8_t * cand_blk_out,
                          int * topk_out, int * topk_count_out,
                          float * scores_scratch, float * bmax_scratch,
                          int idx_h, int idx_d, int top_k, int cand_blk_size, int cand_top_k_blocks,
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
-                         int bmax_stride) {
+                         int bmax_stride, bool ik_fp4) {
     if (T <= 0) return;
+    if (ik_fp4 && (idx_d <= 0 || (idx_d % 32) != 0))
+        throw std::runtime_error("ds41_indexer_select: ik_fp4 requires idx_d multiple of 32");
     const int max_valid = (pos0 + T) / ratio;
     if (max_valid > max_valid_stride)
         throw std::runtime_error("ds41_indexer_select: max_valid exceeds scratch stride");
@@ -407,17 +444,29 @@ void ds41_indexer_select(const float * iq, const float * iw, const float * ik_ca
     }
     if (max_valid > 0 && (is_cand_src || max_valid > top_k)) {
         const int warps_per_blk = 4;
-        const bool pack4 = idx_h == kIdxHeads && idx_d == kIdxDim && cand_blk_size == kIdxBlock;
+        const bool pack4 = idx_h == kIdxHeads && idx_d == kIdxDim && cand_blk_size == kIdxBlock &&
+                           (!ik_fp4 || (reinterpret_cast<uintptr_t>(ik_cache) & 15) == 0);
         const int keys_per_blk = warps_per_blk * (pack4 ? kIdxPack : 1);
         const dim3 grid(unsigned(1 + (max_valid - 1) / keys_per_blk), unsigned(T));
         const dim3 block(32, warps_per_blk);
         if (pack4) {
-            k_idx_score_4<<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch, use_cand_mask,
-                                                 ratio, pos0, max_valid_stride, max_blocks_stride);
+            if (ik_fp4) {
+                k_idx_score_4<true><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch, use_cand_mask,
+                                                           ratio, pos0, max_valid_stride, max_blocks_stride);
+            } else {
+                k_idx_score_4<false><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch, use_cand_mask,
+                                                            ratio, pos0, max_valid_stride, max_blocks_stride);
+            }
         } else {
-            k_idx_score<<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch,
-                                               idx_h, idx_d, cand_blk_size, use_cand_mask,
-                                               ratio, pos0, max_valid_stride, max_blocks_stride);
+            if (ik_fp4) {
+                k_idx_score<true><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch,
+                                                         idx_h, idx_d, cand_blk_size, use_cand_mask,
+                                                         ratio, pos0, max_valid_stride, max_blocks_stride);
+            } else {
+                k_idx_score<false><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch,
+                                                          idx_h, idx_d, cand_blk_size, use_cand_mask,
+                                                          ratio, pos0, max_valid_stride, max_blocks_stride);
+            }
         }
     }
     if (is_cand_src) {
@@ -429,21 +478,29 @@ void ds41_indexer_select(const float * iq, const float * iw, const float * ik_ca
                                            top_k, ratio, pos0, max_valid_stride);
 }
 
-void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
+void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
                       const int * topk_ids, const int * topk_counts, float * out,
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                       float scale, bool has_ckv, int T, cudaStream_t s,
-                      float * split_scratch, int split_k) {
+                      float * split_scratch, int split_k, bool ckv_fp4) {
     if (T <= 0 || nh <= 0) return;
     if (D > kAttnBlock * kMaxElemsPerThread)
         throw std::runtime_error("ds41_sparse_attn: head_dim exceeds kernel limit (2048)");
+    if (ckv_fp4 && has_ckv && ckv_cache && (D <= 0 || (D % 32) != 0))
+        throw std::runtime_error("ds41_sparse_attn: ckv_fp4 requires head_dim multiple of 32");
     if (ds41_sparse_attn_mqa(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
                              nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, s,
-                             split_scratch, split_k))
+                             split_scratch, split_k, ckv_fp4))
         return;
-    k_sparse_attn<<<dim3(unsigned(nh), unsigned(T)), kAttnBlock, 0, s>>>(
-        q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
-        nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+    if (ckv_fp4) {
+        k_sparse_attn<true><<<dim3(unsigned(nh), unsigned(T)), kAttnBlock, 0, s>>>(
+            q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+            nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+    } else {
+        k_sparse_attn<false><<<dim3(unsigned(nh), unsigned(T)), kAttnBlock, 0, s>>>(
+            q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+            nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+    }
 }
 
 }  // namespace tqllm_cuda

@@ -200,12 +200,17 @@ void Ds41Cuda::compress_into(const Ds41Layer &w, int layer, const float *freq, i
     common::rmsnorm(ik_out, w.ik_norm, ik_out, nullptr, ik_dim, cfg.rms_eps, s(), count);
     ds41_rope_tail(ik_out, 1, ik_dim, cfg.rope_dim, freq, row * ratio, ratio, false, count, s());
     ds41_rope_tail(lat, 1, D, cfg.rope_dim, freq, row * ratio, ratio, false, count, s());
-    if (reference_quant) {
-        ds41_fp4_round(ik_out, count, ik_dim, 32, false, s());
-        ds41_fp4_round(lat, count, D, 16, true, s());
-    }
     const auto &cache = compressed[layer];
-    ds41_ckv_write(lat, ik_out, cache.row(0, true, 0), cache.row(0, false, 0), D, ik_dim, row, count, s());
+    if (compact_ckv) {
+        ds41_ckv_write_fp4(lat, ik_out, cache.row_raw(0, true, 0), cache.row_raw(0, false, 0),
+                           D, ik_dim, row, count, s());
+    } else {
+        if (reference_quant) {
+            ds41_fp4_round(ik_out, count, ik_dim, 32, false, s());
+            ds41_fp4_round(lat, count, D, 16, true, s());
+        }
+        ds41_ckv_write(lat, ik_out, cache.row(0, true, 0), cache.row(0, false, 0), D, ik_dim, row, count, s());
+    }
 }
 
 void Ds41Cuda::compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n) {
@@ -241,12 +246,12 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
             const int ng = std::min(index_group, nd - g);
             uint8_t *cand_g = cand ? cand + size_t(d + g) * size_t(cand_stride) : nullptr;
             ds41_indexer_select(iq + size_t(g) * ih * id, iw_out + size_t(d + g) * ih,
-                                compressed[source].row(0, false, 0), cand_g, cand_g,
+                                compressed[source].row_raw(0, false, 0), cand_g, cand_g,
                                 tk_ids + size_t(d + g) * cfg.indexer_top_k, tk_counts + d + g,
                                 index_scores, block_max, ih, id, cfg.indexer_top_k,
                                 cfg.candidate_block_size, cfg.candidate_top_k_blocks,
                                 candidate_source, masked, ratio, wpos + d + g,
-                                max_compressed, cand_stride, ng, s(), block_stride);
+                                max_compressed, cand_stride, ng, s(), block_stride, compact_ckv);
         }
     }
     lap(Ds41Prof::index);
@@ -306,10 +311,10 @@ void Ds41Cuda::attention_at(const Ds41Layer &w, int layer, int pos, int n,
 
     if (cfg.is_kv_source(layer)) compress(w, layer, freq, pos, n);
     if (cfg.is_topk_source(layer)) index_select_window(w, layer, freq, pos, n, x, qr, iw, tk_ids, tk_counts, cand, block_stride);
-    const float *comp = source < 0 ? nullptr : compressed[source].row(0, true, 0);
+    const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
     ds41_sparse_attn(q, w.sinks, ring, comp, tk_ids, tk_counts, attended, heads, D, cfg.sliding_window,
                      ring_rows, pos, cfg.indexer_top_k, 1.f / std::sqrt(float(D)), source >= 0, n, s(),
-                     n == 1 ? attn_split_buf : nullptr, n == 1 ? kDs41AttnSplits : 0);
+                     n == 1 ? attn_split_buf : nullptr, n == 1 ? kDs41AttnSplits : 0, compact_ckv);
     attention_output_at(w, freq, pos, n, attended, o_mid, group_input, group_output, y);
 }
 
@@ -538,18 +543,18 @@ void Ds41Cuda::relay_buffers(const Ds41Cut &cut, bool send, int pos, int n,
         else tp->recv(data, bytes, peer, s());
     };
     // Earlier chunks already live on the receiving rank. Only completed rows from this chunk travel.
-    auto rows = [&](const std::vector<int> &sources, bool key, int width) {
+    auto rows = [&](const std::vector<int> &sources, bool key, size_t row_bytes) {
         for (int l : sources) {
             const int ratio = cfg.compress_ratios[l];
             const int row = pos / ratio, count = (pos + n) / ratio - row;
-            if (count) transfer(compressed[l].row(0, key, row), size_t(count) * width * sizeof(float));
+            if (count) transfer(compressed[l].row_raw(0, key, row), size_t(count) * row_bytes);
         }
     };
     tp->group_begin();
     transfer(h_buf, size_t(n) * cfg.hc_mult * cfg.hidden * sizeof(float));
     transfer(pre_buf, size_t(n) * cfg.hc_mult * sizeof(float));
-    rows(cut.kv, true, cfg.head_dim);
-    rows(cut.index_keys, false, cfg.indexer_head_dim);
+    rows(cut.kv, true, ckv_row_bytes);
+    rows(cut.index_keys, false, ik_row_bytes);
     if (cut.topk) {
         transfer(tk_counts, size_t(n) * sizeof(int));
         transfer(tk_ids, size_t(n) * cfg.indexer_top_k * sizeof(int));
@@ -1035,7 +1040,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 
             // Attention sublayer Pass 2: qb, SWA+sparse attention, oa, ob in super-chunks of pf.attn_chunk.
             float *ring = swa.row(local_layer, true, 0);
-            const float *comp = source < 0 ? nullptr : compressed[source].row(0, true, 0);
+            const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
             for (int d = 0; d < n; d += pf.attn_chunk) {
                 const int ns = std::min(pf.attn_chunk, n - d);
                 project(w.qb.mat, pf.qr + size_t(d) * cfg.q_lora_rank, pf.q, ns);
@@ -1047,7 +1052,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                      pf.topk_ids + size_t(d + sub) * cfg.indexer_top_k, pf.topk_counts + d + sub,
                                      pf.attended + size_t(sub) * heads * D, heads, D, cfg.sliding_window,
                                      ring_rows, wpos + d + sub, cfg.indexer_top_k,
-                                     1.f / std::sqrt(float(D)), source >= 0, nsub, s());
+                                     1.f / std::sqrt(float(D)), source >= 0, nsub, s(), nullptr, 0, compact_ckv);
                 }
                 attention_output_at(w, freq, wpos + d, ns, pf.attended, pf.o_mid, pf.group_in, pf.group_out,
                                     pf.y + size_t(d) * H);

@@ -70,6 +70,7 @@ struct Ds41Kv {
     std::unique_ptr<KvPool> pool;
     std::unique_ptr<KvStore> store;
     void init(KvMemory &memory, int layers, int rows, size_t key, size_t value = 0);
+    void *row_raw(int layer, bool key, int pos) const { return store->row(layer, key, pos); }
     float *row(int layer, bool key, int pos) const {
         return static_cast<float *>(store->row(layer, key, pos));
     }
@@ -209,7 +210,8 @@ struct Ds41Cuda final : Engine {
     const uint32_t capacity;
     const int lo, hi;
     const std::shared_ptr<TpComm> tp;
-    const bool reference_quant, prompt_reuse;
+    const bool reference_quant, prompt_reuse, compact_ckv;
+    const size_t ckv_row_bytes, ik_row_bytes;
     const int chunk, ring_rows, max_compressed, block_stride;
     const Ds41Cut incoming, outgoing;
     const int index_group;

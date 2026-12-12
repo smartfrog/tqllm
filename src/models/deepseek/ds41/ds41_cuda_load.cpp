@@ -1,4 +1,5 @@
 #include "ds41_cuda_impl.hpp"
+#include "ds41_fp4_kv.cuh"
 
 #include "debug.hpp"
 #include "dequant.hpp"
@@ -86,7 +87,12 @@ const void *Ds41Cuda::upload(const void *src, size_t bytes) {
 Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRange range,
                    std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
-      tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse), chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
+      tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse),
+      compact_ckv(quant && (cfg.head_dim % 32 == 0) && (cfg.indexer_head_dim % 32 == 0)),
+      ckv_row_bytes(compact_ckv ? tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) : size_t(cfg.head_dim) * sizeof(float)),
+      ik_row_bytes(compact_ckv ? tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32)
+                               : size_t(cfg.indexer_head_dim) * sizeof(float)),
+      chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
       // The window for the first query must survive bulk writes for the rest of the chunk, plus slack for prefix reuse.
       ring_rows(std::min<int64_t>(ctx, int64_t(cfg.sliding_window) + std::max(chunk - 1, kDs41PrefixSlack))),
       max_compressed(std::any_of(cfg.compress_ratios.begin(), cfg.compress_ratios.end(),
@@ -388,7 +394,7 @@ void Ds41Cuda::allocate_state() {
         if (!owner && !has_layer(incoming.kv, l)) continue;
         const int ratio = cfg.compress_ratios[l];
         compressed[l].init(*kv_memory, 1, std::max(1, int(capacity) / ratio),
-                           size_t(D) * sizeof(float), keys ? size_t(index_d) * sizeof(float) : 0);
+                           ckv_row_bytes, keys ? ik_row_bytes : 0);
         if (owner && ratio == 2) {
             pending_values[l] = alloc(D);
             pending_gates[l] = alloc(D);

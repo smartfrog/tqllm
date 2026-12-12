@@ -1,5 +1,6 @@
 #include "common_kernels.cuh"
 #include "device_caps.hpp"
+#include "ds41_fp4_kv.cuh"
 #include "ds41_kernels.cuh"
 #include "gguf.hpp"
 #include "moe_common.cuh"
@@ -658,6 +659,291 @@ void test_oa_grouped_f32() {
     }
 }
 
+void test_fp4_compact_kv() {
+    auto bits_of = [](float x) -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &x, sizeof(u));
+        return u;
+    };
+    auto decode_e2m1_host = [](uint32_t c) -> float {
+        const uint32_t m = c & 7u;
+        const uint32_t mag = m <= 1u ? (m ? 0x3f000000u : 0u) : (0x3f000000u + (m << 22));
+        const uint32_t u = ((c & 8u) << 28) | mag;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    auto decode_e4m3_host = [](uint32_t u) -> float {
+        if (u == 127u) return INFINITY;
+        const uint32_t e = u >> 3;
+        const uint32_t m = u & 7u;
+        if (e == 0u) return float(m) * (1.0f / 512.0f);
+        const uint32_t bits = ((e + 120u) << 23) | (m << 20);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+    auto decode_e8m0_host = [](uint32_t u) -> float {
+        const uint32_t bits = (u & 0xffu) << 23;
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+
+    // 1. Exhaustive E4M3FN scales (1..126 + Inf sentinel), E2M1 grid + ties + -0.0f + NaN + Inf,
+    //    and E8M0 scales across 2^-126..2^126 + Inf.
+    {
+        const int D = 512, idx_d = 128, n_rows = 8, dst_row0 = 3, total_rows = dst_row0 + n_rows;
+        std::vector<float> h_ckv(size_t(n_rows) * D, 0.0f);
+        std::vector<float> h_ik(size_t(n_rows) * idx_d, 0.0f);
+        const float grid[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+                                -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+        // Cover all 126 positive E4M3 scales in blocks 0..125, plus special cases in remaining blocks.
+        for (int blk = 0; blk < 126; ++blk) {
+            const float sc = decode_e4m3_host(uint32_t(blk + 1));
+            for (int j = 0; j < 16; ++j) h_ckv[size_t(blk) * 16 + j] = grid[j] * sc;
+        }
+        // Tie-to-even midpoints (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0) and -0.0f in block 126.
+        const float ties[16] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f, 6.0f,
+                                -0.25f, -0.75f, -1.25f, -1.75f, -2.5f, -3.5f, -5.0f, -0.0f};
+        for (int j = 0; j < 16; ++j) h_ckv[126 * 16 + j] = ties[j];
+        // Nonfinite block 127: +Inf scale with finite + -0.0 + Inf elements; block 128: NaN mixed with finite.
+        h_ckv[127 * 16 + 0] = INFINITY;
+        h_ckv[127 * 16 + 1] = -INFINITY;
+        h_ckv[127 * 16 + 2] = 1.0f;
+        h_ckv[127 * 16 + 3] = -0.0f;
+        h_ckv[128 * 16 + 0] = NAN;
+        h_ckv[128 * 16 + 1] = 2.0f;
+        // Fill remaining CKV blocks and IK blocks with wide dynamic range + E8M0 extremes.
+        std::mt19937 rng(0x4f4b56u);
+        std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+        for (size_t i = 129 * 16; i < h_ckv.size(); ++i) h_ckv[i] = dist(rng);
+        for (int b = 0; b < n_rows * (idx_d / 32); ++b) {
+            const float sc = (b == 0) ? std::ldexp(1.0f, -126) :
+                             (b == 1) ? std::ldexp(1.0f, 126) :
+                             (b == 2) ? INFINITY :
+                             std::ldexp(1.0f, (b * 9) % 40 - 20);
+            for (int j = 0; j < 32; ++j) {
+                h_ik[size_t(b) * 32 + j] = (b == 2 && j == 0) ? INFINITY :
+                                           (b == 2 && j == 1) ? 1.0f :
+                                           (b == 3 && j == 0) ? NAN :
+                                           (b == 2 ? -0.0f : grid[j & 15] * sc);
+            }
+        }
+
+        const size_t ckv_rb = tqllm_cuda::ds41_fp4_row_bytes(D, 16);
+        const size_t ik_rb = tqllm_cuda::ds41_fp4_row_bytes(idx_d, 32);
+        if (ckv_rb != 288u || ik_rb != 80u) throw std::runtime_error("unexpected packed FP4 row bytes");
+
+        float *d_ckv_in = nullptr, *d_ik_in = nullptr, *d_ckv_ref = nullptr, *d_ik_ref = nullptr;
+        uint8_t *d_ckv_fp4 = nullptr, *d_ik_fp4 = nullptr;
+        check(cudaMalloc(&d_ckv_in, h_ckv.size() * sizeof(float)));
+        check(cudaMalloc(&d_ik_in, h_ik.size() * sizeof(float)));
+        check(cudaMalloc(&d_ckv_ref, size_t(total_rows) * D * sizeof(float)));
+        check(cudaMalloc(&d_ik_ref, size_t(total_rows) * idx_d * sizeof(float)));
+        check(cudaMalloc(&d_ckv_fp4, size_t(total_rows) * ckv_rb));
+        check(cudaMalloc(&d_ik_fp4, size_t(total_rows) * ik_rb));
+        check(cudaMemset(d_ckv_fp4, 0xa5, size_t(total_rows) * ckv_rb));
+        check(cudaMemset(d_ik_fp4, 0xa5, size_t(total_rows) * ik_rb));
+        check(cudaMemcpy(d_ckv_in, h_ckv.data(), h_ckv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_ik_in, h_ik.data(), h_ik.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        tqllm_cuda::ds41_ckv_write_fp4(d_ckv_in, d_ik_in, d_ckv_fp4, d_ik_fp4, D, idx_d, dst_row0, n_rows, nullptr);
+        tqllm_cuda::ds41_fp4_round(d_ckv_in, n_rows, D, 16, true, nullptr);
+        tqllm_cuda::ds41_fp4_round(d_ik_in, n_rows, idx_d, 32, false, nullptr);
+        tqllm_cuda::ds41_ckv_write(d_ckv_in, d_ik_in, d_ckv_ref, d_ik_ref, D, idx_d, dst_row0, n_rows, nullptr);
+        check(cudaDeviceSynchronize());
+
+        std::vector<float> ref_ckv(size_t(total_rows) * D), ref_ik(size_t(total_rows) * idx_d);
+        std::vector<uint8_t> got_ckv(size_t(total_rows) * ckv_rb), got_ik(size_t(total_rows) * ik_rb);
+        check(cudaMemcpy(ref_ckv.data(), d_ckv_ref, ref_ckv.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(ref_ik.data(), d_ik_ref, ref_ik.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_ckv.data(), d_ckv_fp4, got_ckv.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_ik.data(), d_ik_fp4, got_ik.size(), cudaMemcpyDeviceToHost));
+
+        // Guard untouched prefix rows [0, dst_row0).
+        for (size_t i = 0; i < size_t(dst_row0) * ckv_rb; ++i)
+            if (got_ckv[i] != 0xa5) throw std::runtime_error("ckv_fp4 overwrote rows before dst_row0");
+        for (size_t i = 0; i < size_t(dst_row0) * ik_rb; ++i)
+            if (got_ik[i] != 0xa5) throw std::runtime_error("ik_fp4 overwrote rows before dst_row0");
+
+        for (int r = dst_row0; r < total_rows; ++r) {
+            const uint8_t *rc = got_ckv.data() + size_t(r) * ckv_rb;
+            for (int d = 0; d < D; ++d) {
+                const uint32_t nib = (uint32_t(rc[d >> 1]) >> ((d & 1) << 2)) & 0xfu;
+                const float dec = decode_e2m1_host(nib) * decode_e4m3_host(rc[(D >> 1) + (d >> 4)]);
+                const float exp = ref_ckv[size_t(r) * D + d];
+                if (std::isnan(exp) ? !std::isnan(dec) : bits_of(dec) != bits_of(exp))
+                    throw std::runtime_error("ckv_fp4 bit mismatch at row=" + std::to_string(r) + " d=" + std::to_string(d));
+            }
+            const uint8_t *ri = got_ik.data() + size_t(r) * ik_rb;
+            for (int d = 0; d < idx_d; ++d) {
+                const uint32_t nib = (uint32_t(ri[d >> 1]) >> ((d & 1) << 2)) & 0xfu;
+                const float dec = decode_e2m1_host(nib) * decode_e8m0_host(ri[(idx_d >> 1) + (d >> 5)]);
+                const float exp = ref_ik[size_t(r) * idx_d + d];
+                if (std::isnan(exp) ? !std::isnan(dec) : bits_of(dec) != bits_of(exp))
+                    throw std::runtime_error("ik_fp4 bit mismatch at row=" + std::to_string(r) + " d=" + std::to_string(d));
+            }
+            for (size_t p = size_t(idx_d / 32); p < tqllm_cuda::ds41_fp4_scales_padded(idx_d, 32); ++p)
+                if (ri[(idx_d >> 1) + p] != 0) throw std::runtime_error("ik_fp4 trailing scale padding not zeroed");
+        }
+        check(cudaFree(d_ckv_in)); check(cudaFree(d_ik_in));
+        check(cudaFree(d_ckv_ref)); check(cudaFree(d_ik_ref));
+        check(cudaFree(d_ckv_fp4)); check(cudaFree(d_ik_fp4));
+    }
+
+    // 2. Indexer bit-identity: W4 k_idx_score_4 (idx_h=32, idx_d=128, blk=8) and generic k_idx_score (idx_h=4, idx_d=64).
+    auto run_idx_case = [&](int idx_h, int idx_d, int cand_blk, int T, int pos0, int ratio, bool src, bool mask) {
+        const int max_valid = (pos0 + T) / ratio;
+        const int top_k = std::min(16, max_valid);
+        const int stride_blk = (max_valid + cand_blk - 1) / cand_blk;
+        const size_t ik_rb = tqllm_cuda::ds41_fp4_row_bytes(idx_d, 32);
+        std::mt19937 rng(uint32_t(idx_h * 1009 + idx_d * 17 + pos0 + int(src) * 3 + int(mask) * 7));
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> h_iq(size_t(T) * idx_h * idx_d), h_iw(size_t(T) * idx_h), h_ik(size_t(max_valid) * idx_d);
+        for (float &v : h_iq) v = dist(rng);
+        for (float &v : h_iw) v = 0.25f + std::fabs(dist(rng));
+        for (float &v : h_ik) v = dist(rng);
+        std::vector<uint8_t> h_mask(size_t(T) * stride_blk, 0);
+        for (size_t i = 0; i < h_mask.size(); ++i) h_mask[i] = uint8_t((i * 5 + 1) % 3 != 0);
+
+        float *d_iq = nullptr, *d_iw = nullptr, *d_ik = nullptr, *d_sc0 = nullptr, *d_sc1 = nullptr;
+        float *d_bm0 = nullptr, *d_bm1 = nullptr;
+        uint8_t *d_ik4 = nullptr, *d_m0 = nullptr, *d_m1 = nullptr;
+        int *d_id0 = nullptr, *d_id1 = nullptr, *d_c0 = nullptr, *d_c1 = nullptr;
+        check(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)));
+        check(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)));
+        check(cudaMalloc(&d_ik, h_ik.size() * sizeof(float)));
+        check(cudaMalloc(&d_ik4, size_t(max_valid) * ik_rb));
+        check(cudaMalloc(&d_sc0, size_t(T) * max_valid * sizeof(float)));
+        check(cudaMalloc(&d_sc1, size_t(T) * max_valid * sizeof(float)));
+        check(cudaMalloc(&d_bm0, size_t(T) * stride_blk * sizeof(float)));
+        check(cudaMalloc(&d_bm1, size_t(T) * stride_blk * sizeof(float)));
+        check(cudaMalloc(&d_m0, h_mask.size())); check(cudaMalloc(&d_m1, h_mask.size()));
+        check(cudaMalloc(&d_id0, size_t(T) * top_k * sizeof(int)));
+        check(cudaMalloc(&d_id1, size_t(T) * top_k * sizeof(int)));
+        check(cudaMalloc(&d_c0, size_t(T) * sizeof(int)));
+        check(cudaMalloc(&d_c1, size_t(T) * sizeof(int)));
+        check(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_m0, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_m1, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice));
+
+        tqllm_cuda::ds41_ckv_write_fp4(nullptr, d_ik, nullptr, d_ik4, 0, idx_d, 0, max_valid, nullptr);
+        tqllm_cuda::ds41_fp4_round(d_ik, max_valid, idx_d, 32, false, nullptr);
+        tqllm_cuda::ds41_indexer_select(d_iq, d_iw, d_ik, d_m0, d_m0, d_id0, d_c0, d_sc0, d_bm0,
+                                        idx_h, idx_d, top_k, cand_blk, std::max(1, stride_blk / 2),
+                                        src, mask, ratio, pos0, max_valid, stride_blk, T, nullptr, stride_blk, false);
+        tqllm_cuda::ds41_indexer_select(d_iq, d_iw, d_ik4, d_m1, d_m1, d_id1, d_c1, d_sc1, d_bm1,
+                                        idx_h, idx_d, top_k, cand_blk, std::max(1, stride_blk / 2),
+                                        src, mask, ratio, pos0, max_valid, stride_blk, T, nullptr, stride_blk, true);
+        check(cudaDeviceSynchronize());
+
+        std::vector<uint32_t> sc0(size_t(T) * max_valid), sc1(size_t(T) * max_valid);
+        std::vector<int> id0(size_t(T) * top_k), id1(size_t(T) * top_k), c0(T), c1(T);
+        std::vector<uint8_t> m0(h_mask.size()), m1(h_mask.size());
+        check(cudaMemcpy(sc0.data(), d_sc0, sc0.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(sc1.data(), d_sc1, sc1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(id0.data(), d_id0, id0.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(id1.data(), d_id1, id1.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(c0.data(), d_c0, c0.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(c1.data(), d_c1, c1.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(m0.data(), d_m0, m0.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(m1.data(), d_m1, m1.size(), cudaMemcpyDeviceToHost));
+        if (sc0 != sc1 || id0 != id1 || c0 != c1 || m0 != m1)
+            throw std::runtime_error("indexer ik_fp4 differs from rounded FP32");
+
+        check(cudaFree(d_iq)); check(cudaFree(d_iw)); check(cudaFree(d_ik)); check(cudaFree(d_ik4));
+        check(cudaFree(d_sc0)); check(cudaFree(d_sc1)); check(cudaFree(d_bm0)); check(cudaFree(d_bm1));
+        check(cudaFree(d_m0)); check(cudaFree(d_m1)); check(cudaFree(d_id0)); check(cudaFree(d_id1));
+        check(cudaFree(d_c0)); check(cudaFree(d_c1));
+    };
+    run_idx_case(32, 128, 8, 5, 53, 1, true, false);   // W4 pack4 source with non-multiple-of-4 tail
+    run_idx_case(32, 128, 8, 5, 111, 2, false, true);  // W4 pack4 masked consumer
+    run_idx_case(4, 64, 4, 4, 37, 1, true, false);     // generic k_idx_score<true>
+
+    // 3. Sparse attention bit-identity across all paths:
+    //    pack4 D=512, non-pack4 D=512, Split-K D=512, Split-K D=64, MQA D=64, scalar nh=2 D=512.
+    auto run_attn_case = [&](int nh, int D, int T, int win, int ring_cap, int pos0, int max_topk, int n_comp,
+                             int split_k, bool misalign_fp4) {
+        const int n_ckv_rows = std::max(max_topk + 13, 64);
+        const size_t ckv_rb = tqllm_cuda::ds41_fp4_row_bytes(D, 16);
+        std::mt19937 rng(uint32_t(nh * 313 + D * 19 + T * 7 + split_k * 5 + int(misalign_fp4)));
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+        std::vector<float> h_q(size_t(T) * nh * D), h_sinks(nh), h_ring(size_t(ring_cap) * D);
+        std::vector<float> h_ckv(size_t(n_ckv_rows) * D);
+        for (float &v : h_q) v = dist(rng);
+        for (float &v : h_sinks) v = dist(rng);
+        h_sinks[0] = -INFINITY;
+        for (float &v : h_ring) v = dist(rng);
+        for (float &v : h_ckv) v = dist(rng);
+        std::vector<int> h_ids(size_t(T) * max_topk), h_cnt(T, n_comp);
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < max_topk; ++i) h_ids[size_t(t) * max_topk + i] = (t * 7 + i * 3) % n_ckv_rows;
+
+        float *d_q = nullptr, *d_s = nullptr, *d_r = nullptr, *d_c = nullptr;
+        float *d_o0 = nullptr, *d_o1 = nullptr, *d_sp = nullptr;
+        uint8_t *d_c4_base = nullptr;
+        int *d_ids = nullptr, *d_cnt = nullptr;
+        check(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+        check(cudaMalloc(&d_s, h_sinks.size() * sizeof(float)));
+        check(cudaMalloc(&d_r, h_ring.size() * sizeof(float)));
+        check(cudaMalloc(&d_c, h_ckv.size() * sizeof(float)));
+        check(cudaMalloc(&d_c4_base, size_t(n_ckv_rows) * ckv_rb + 16));
+        check(cudaMalloc(&d_o0, h_q.size() * sizeof(float)));
+        check(cudaMalloc(&d_o1, h_q.size() * sizeof(float)));
+        check(cudaMalloc(&d_ids, h_ids.size() * sizeof(int)));
+        check(cudaMalloc(&d_cnt, h_cnt.size() * sizeof(int)));
+        if (split_k > 0) check(cudaMalloc(&d_sp, size_t(split_k) * nh * (D + 2) * sizeof(float)));
+        check(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_s, h_sinks.data(), h_sinks.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_r, h_ring.data(), h_ring.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_c, h_ckv.data(), h_ckv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_cnt, h_cnt.data(), h_cnt.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+        uint8_t *d_c4 = d_c4_base + (misalign_fp4 ? 4 : 0);
+        tqllm_cuda::ds41_ckv_write_fp4(d_c, nullptr, d_c4, nullptr, D, 0, 0, n_ckv_rows, nullptr);
+        tqllm_cuda::ds41_fp4_round(d_c, n_ckv_rows, D, 16, true, nullptr);
+        const float scale = 1.0f / std::sqrt(float(D));
+        tqllm_cuda::ds41_sparse_attn(d_q, d_s, d_r, d_c, d_ids, d_cnt, d_o0,
+                                     nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, d_sp, split_k, false);
+        tqllm_cuda::ds41_sparse_attn(d_q, d_s, d_r, d_c4, d_ids, d_cnt, d_o1,
+                                     nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, d_sp, split_k, true);
+        check(cudaDeviceSynchronize());
+
+        std::vector<uint32_t> o0(h_q.size()), o1(h_q.size());
+        check(cudaMemcpy(o0.data(), d_o0, o0.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(o1.data(), d_o1, o1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (misalign_fp4) {
+            // Misaligned FP4 falls back from MQA warp_sum to scalar block_sum, so allow tiny FP32 reassociation diff.
+            std::vector<float> f0(h_q.size()), f1(h_q.size());
+            std::memcpy(f0.data(), o0.data(), o0.size() * sizeof(uint32_t));
+            std::memcpy(f1.data(), o1.data(), o1.size() * sizeof(uint32_t));
+            for (size_t i = 0; i < f0.size(); ++i)
+                if (!std::isfinite(f1[i]) || std::fabs(f0[i] - f1[i]) > 1e-5f)
+                    throw std::runtime_error("misaligned ckv_fp4 fallback mismatch");
+        } else if (o0 != o1) {
+            throw std::runtime_error("sparse_attn ckv_fp4 bit mismatch (nh=" + std::to_string(nh) +
+                                     " D=" + std::to_string(D) + " T=" + std::to_string(T) +
+                                     " split=" + std::to_string(split_k) + ")");
+        }
+        check(cudaFree(d_q)); check(cudaFree(d_s)); check(cudaFree(d_r)); check(cudaFree(d_c));
+        check(cudaFree(d_c4_base)); check(cudaFree(d_o0)); check(cudaFree(d_o1));
+        check(cudaFree(d_ids)); check(cudaFree(d_cnt));
+        if (d_sp) check(cudaFree(d_sp));
+    };
+    run_attn_case(64, 512, 7, 11, 23, 19, 13, 11, 0, false);       // pack4 D=512 wrapped SWA + CKV seam
+    run_attn_case(13, 512, 1, 11, 23, 19, 13, 11, 0, false);       // non-pack4 MQA D=512 (T=1 unsplit)
+    run_attn_case(13, 512, 2, 11, 23, 19, 520, 17, 0, false);      // non-pack4 MQA D=512 (max_topk > 512)
+    run_attn_case(64, 512, 1, 128, 256, 300, 192, 160, 16, false); // Split-K D=512
+    run_attn_case(13, 64, 1, 128, 256, 300, 192, 160, 8, false);   // Split-K D=64
+    run_attn_case(13, 64, 5, 11, 23, 19, 13, 11, 0, false);        // generic MQA D=64
+    run_attn_case(2, 512, 3, 11, 23, 19, 13, 11, 0, false);        // scalar k_sparse_attn<true> (nh=2)
+    run_attn_case(8, 512, 3, 11, 23, 19, 13, 11, 0, true);         // misaligned ckv_fp4 -> scalar fallback
+}
+
 }  // namespace
 
 int main() {
@@ -682,6 +968,7 @@ int main() {
         test_partial_warp_fp4();
         test_sqrt_softplus_epsilon();
         test_oa_grouped_f32();
+        test_fp4_compact_kv();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

@@ -37,6 +37,11 @@ void ds41_fp8_round(float * data, int rows, int width, cudaStream_t s);
 // FP4 E2M1 activation rounding in place: e4m3_scale=true -> blk 16 E4M3; false -> blk 32 E8M0.
 void ds41_fp4_round(float * data, int rows, int width, int blk, bool e4m3_scale, cudaStream_t s);
 
+// Quantize and pack n_rows of ckv[n_rows, D] (E2M1 + blk-16 E4M3FN) and ik[n_rows, idx_d] (E2M1 + blk-32 E8M0)
+// into compressed KV caches starting at row dst_row0. Bit-identical to ds41_fp4_round + ds41_ckv_write.
+void ds41_ckv_write_fp4(const float * ckv, const float * ik, void * ckv_dst, void * ik_dst,
+                        int D, int idx_d, int dst_row0, int n_rows, cudaStream_t s);
+
 // Pairwise softmax compression for ratio 2, starting with the pending token when has_pend is set.
 void ds41_compress_pairs(const float * kvc, const float * sc, const float * pend_kvc, const float * pend_sc,
                          bool has_pend, float * out, int D, int T, cudaStream_t s);
@@ -74,31 +79,31 @@ void ds41_ckv_write(const float * ckv, const float * ik, float * ckv_dst, float 
 // Two-level indexer scoring, optional candidate-block selection / masking, and exact radix top-k selection.
 // scores_scratch: [T, max_valid_stride] float; bmax_scratch: [T, bmax_stride] float (only when is_cand_src).
 // cand_blk_in / cand_blk_out use row pitch max_blocks_stride; bmax_stride defaults to max_blocks_stride.
-void ds41_indexer_select(const float * iq, const float * iw, const float * ik_cache,
+void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cache,
                          const uint8_t * cand_blk_in, uint8_t * cand_blk_out,
                          int * topk_out, int * topk_count_out,
                          float * scores_scratch, float * bmax_scratch,
                          int idx_h, int idx_d, int top_k, int cand_blk_size, int cand_top_k_blocks,
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
-                         int bmax_stride = -1);
+                         int bmax_stride = -1, bool ik_fp4 = false);
 
 // Sparse SWA + compressed attention for T tokens starting at pos0.
 // SWA window uses ring[(p) % ring_cap] for p in [max(0, pos - win + 1), pos].
 // Optional split_scratch ([split_k, nh, D + 2] floats) enables Split-K FlashDecoding when T == 1.
-void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
+void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
                       const int * topk_ids, const int * topk_counts, float * out,
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                       float scale, bool has_ckv, int T, cudaStream_t s,
-                      float * split_scratch = nullptr, int split_k = 0);
+                      float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false);
 
 // ---- ds41_attn_mqa.cu ----
 
 // Multi-head MQA shared-KV variant of ds41_sparse_attn; returns false when geometry/alignment falls back to ds41_attn.cu.
-bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
+bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
                           const int * topk_ids, const int * topk_counts, float * out,
                           int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                           float scale, bool has_ckv, int T, cudaStream_t s,
-                          float * split_scratch = nullptr, int split_k = 0);
+                          float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false);
 
 }  // namespace tqllm_cuda

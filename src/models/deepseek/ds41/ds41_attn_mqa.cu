@@ -1,4 +1,5 @@
 #include "ds41_kernels.cuh"
+#include "ds41_fp4_kv.cuh"
 #include "common.cuh"
 #include "common_kernels.cuh"
 #include "device_caps.hpp"
@@ -56,9 +57,9 @@ __device__ __forceinline__ void consume_512(const float * kv, const float * q, f
 // Multi-head MQA sparse attention: 8 warps (8 heads) per block share TILE_K KV rows loaded cooperatively via float4
 // into 16-byte-aligned shared memory, using warp_sum (zero per-row block barriers). FP32 online softmax (differs only
 // by FP32 associative reduction order from k_sparse_attn's block_sum).
-template <int ELEMS_PER_LANE, int TILE_K, bool PACK4 = false>
+template <int ELEMS_PER_LANE, int TILE_K, bool PACK4 = false, bool CKV_FP4 = false>
 __global__ void k_sparse_attn_mqa(const float * __restrict__ q, const float * __restrict__ sinks,
-                                  const float * __restrict__ swa_ring, const float * __restrict__ ckv_cache,
+                                  const float * __restrict__ swa_ring, const void * __restrict__ ckv_cache,
                                   const int * __restrict__ topk_ids, const int * __restrict__ topk_counts,
                                   float * __restrict__ out, int nh, int D, int win, int ring_cap,
                                   int pos0, int max_topk, float scale, bool has_ckv, int pos_mod = 0) {
@@ -142,40 +143,79 @@ __global__ void k_sparse_attn_mqa(const float * __restrict__ q, const float * __
         if (first < 0) first += ring_cap;
         if (first >= ring_cap) first -= ring_cap;
         const int total = n_swa + n_comp;
-        // Each half-block copies one row at a time. A tile can straddle the SWA / compressed boundary.
-        auto stage = [&](int buf, int base) {
-            constexpr int row4 = 512 / 4;
-            float4 * dst = kv_s4 + buf * TILE_K * row4;
-            #pragma unroll
-            for (int i = 0; i < TILE_K * row4; i += kMqaBlock) {
-                const unsigned idx = i + threadIdx.x;
-                const int k = base + idx / row4;
-                if (k >= total) continue;
-                const float * src;
-                if (k < n_swa) {
-                    int slot = first + k;
-                    if (slot >= ring_cap) slot -= ring_cap;
-                    src = swa_ring + size_t(slot) * 512;
-                } else {
-                    src = ckv_cache + size_t(ids[k - n_swa]) * 512;
+        if constexpr (CKV_FP4) {
+            constexpr size_t kCkvFp4RowBytes = (512 / 2) + ((512 / 16 + 15) & ~15);
+            for (int base = 0; base < total; base += TILE_K) {
+                const int r = threadIdx.x >> 6;
+                const int tr = threadIdx.x & 63;
+                const int k = base + r;
+                if (k < total) {
+                    if (k < n_swa) {
+                        int slot = first + k;
+                        if (slot >= ring_cap) slot -= ring_cap;
+                        const float4 * src4 = reinterpret_cast<const float4 *>(swa_ring + size_t(slot) * 512);
+                        kv_s4[r * 128 + tr] = src4[tr];
+                        kv_s4[r * 128 + tr + 64] = src4[tr + 64];
+                    } else {
+                        const uint8_t * ptr =
+                            static_cast<const uint8_t *>(ckv_cache) + size_t(ids[k - n_swa]) * kCkvFp4RowBytes;
+                        const uint32_t pack = reinterpret_cast<const uint32_t *>(ptr)[tr];
+                        const float sc = ds41_decode_e4m3_pos_f32(ptr[256 + (tr >> 1)]);
+                        float4 v0, v1;
+                        ds41_unpack8_e2m1_f4(pack, sc, v0, v1);
+                        kv_s4[r * 128 + tr * 2 + 0] = v0;
+                        kv_s4[r * 128 + tr * 2 + 1] = v1;
+                    }
                 }
-                tqllm_dev::cp_async_cg16(dst + idx, src + (idx % row4) * 4);
+                __syncthreads();
+                if (h < nh) {
+                    const float * kv = kv_s + lane;
+                    if (base + TILE_K <= total) {
+                        consume_512<TILE_K>(kv, q_reg, scale, m, den, acc);
+                    } else {
+                        for (int j = 0; j < total - base; ++j)
+                            consume_512<1>(kv + j * 512, q_reg, scale, m, den, acc);
+                    }
+                }
+                __syncthreads();
             }
-            tqllm_dev::cp_async_commit();
-        };
-        stage(0, 0);
-        int buf = 0;
-        for (int base = 0; base < total; base += TILE_K, buf ^= 1) {
-            tqllm_dev::cp_async_wait<0>();
-            __syncthreads();  // current copy visible; all warps finished reading the other buffer
-            if (base + TILE_K < total) stage(buf ^ 1, base + TILE_K);
-            if (h < nh) {
-                const float * kv = kv_s + buf * TILE_K * 512 + lane;
-                if (base + TILE_K <= total) {
-                    consume_512<TILE_K>(kv, q_reg, scale, m, den, acc);
-                } else {
-                    for (int r = 0; r < total - base; ++r)
-                        consume_512<1>(kv + r * 512, q_reg, scale, m, den, acc);
+        } else {
+            // Each half-block copies one row at a time. A tile can straddle the SWA / compressed boundary.
+            const float * ckv_f = static_cast<const float *>(ckv_cache);
+            auto stage = [&](int buf, int base) {
+                constexpr int row4 = 512 / 4;
+                float4 * dst = kv_s4 + buf * TILE_K * row4;
+                #pragma unroll
+                for (int i = 0; i < TILE_K * row4; i += kMqaBlock) {
+                    const unsigned idx = i + threadIdx.x;
+                    const int k = base + idx / row4;
+                    if (k >= total) continue;
+                    const float * src;
+                    if (k < n_swa) {
+                        int slot = first + k;
+                        if (slot >= ring_cap) slot -= ring_cap;
+                        src = swa_ring + size_t(slot) * 512;
+                    } else {
+                        src = ckv_f + size_t(ids[k - n_swa]) * 512;
+                    }
+                    tqllm_dev::cp_async_cg16(dst + idx, src + (idx % row4) * 4);
+                }
+                tqllm_dev::cp_async_commit();
+            };
+            stage(0, 0);
+            int buf = 0;
+            for (int base = 0; base < total; base += TILE_K, buf ^= 1) {
+                tqllm_dev::cp_async_wait<0>();
+                __syncthreads();  // current copy visible; all warps finished reading the other buffer
+                if (base + TILE_K < total) stage(buf ^ 1, base + TILE_K);
+                if (h < nh) {
+                    const float * kv = kv_s + buf * TILE_K * 512 + lane;
+                    if (base + TILE_K <= total) {
+                        consume_512<TILE_K>(kv, q_reg, scale, m, den, acc);
+                    } else {
+                        for (int r = 0; r < total - base; ++r)
+                            consume_512<1>(kv + r * 512, q_reg, scale, m, den, acc);
+                    }
                 }
             }
         }
@@ -195,16 +235,39 @@ __global__ void k_sparse_attn_mqa(const float * __restrict__ q, const float * __
 
         if (n_comp > 0) {
             const int * ids = topk_ids + size_t(t) * max_topk;
-            for (int base = 0; base < n_comp; base += TILE_K) {
-                const int count = min(TILE_K, n_comp - base);
-                const int total_f4 = count * d4;
-                for (int idx = threadIdx.x; idx < total_f4; idx += kMqaBlock) {
-                    const int r = idx / d4;
-                    const int c4 = idx - r * d4;
-                    const int row = ids[base + r];
-                    kv_s4[r * d4 + c4] = reinterpret_cast<const float4 *>(ckv_cache + size_t(row) * D)[c4];
+            if constexpr (CKV_FP4) {
+                const int d8 = D >> 3;
+                const size_t row_bytes = ds41_fp4_row_bytes(D, 16);
+                for (int base = 0; base < n_comp; base += TILE_K) {
+                    const int count = min(TILE_K, n_comp - base);
+                    const int total_u32 = count * d8;
+                    for (int idx = threadIdx.x; idx < total_u32; idx += kMqaBlock) {
+                        const int r = idx / d8;
+                        const int c8 = idx - r * d8;
+                        const uint8_t * ptr =
+                            static_cast<const uint8_t *>(ckv_cache) + size_t(ids[base + r]) * row_bytes;
+                        const uint32_t pack = reinterpret_cast<const uint32_t *>(ptr)[c8];
+                        const float sc = ds41_decode_e4m3_pos_f32(ptr[(D >> 1) + (c8 >> 1)]);
+                        float4 v0, v1;
+                        ds41_unpack8_e2m1_f4(pack, sc, v0, v1);
+                        kv_s4[r * d4 + c8 * 2 + 0] = v0;
+                        kv_s4[r * d4 + c8 * 2 + 1] = v1;
+                    }
+                    process_tile(count);
                 }
-                process_tile(count);
+            } else {
+                const float * ckv_f = static_cast<const float *>(ckv_cache);
+                for (int base = 0; base < n_comp; base += TILE_K) {
+                    const int count = min(TILE_K, n_comp - base);
+                    const int total_f4 = count * d4;
+                    for (int idx = threadIdx.x; idx < total_f4; idx += kMqaBlock) {
+                        const int r = idx / d4;
+                        const int c4 = idx - r * d4;
+                        const int row = ids[base + r];
+                        kv_s4[r * d4 + c4] = reinterpret_cast<const float4 *>(ckv_f + size_t(row) * D)[c4];
+                    }
+                    process_tile(count);
+                }
             }
         }
     }
@@ -221,9 +284,9 @@ __global__ void k_sparse_attn_mqa(const float * __restrict__ q, const float * __
 
 // Split-K FlashDecoding for T == 1: splits the n_swa + n_comp KV rows across `splits` blocks per head group
 // so all SMs saturate memory bandwidth on single-token decode (128 blocks vs 8 blocks on RTX 3090).
-template <int ELEMS_PER_LANE, int TILE_K>
+template <int ELEMS_PER_LANE, int TILE_K, bool CKV_FP4 = false>
 __global__ void k_sparse_attn_mqa_split(const float * __restrict__ q, const float * __restrict__ sinks,
-                                        const float * __restrict__ swa_ring, const float * __restrict__ ckv_cache,
+                                        const float * __restrict__ swa_ring, const void * __restrict__ ckv_cache,
                                         const int * __restrict__ topk_ids, const int * __restrict__ topk_counts,
                                         float * __restrict__ part_acc, float * __restrict__ part_md,
                                         int nh, int D, int win, int ring_cap, int pos0,
@@ -267,15 +330,42 @@ __global__ void k_sparse_attn_mqa_split(const float * __restrict__ q, const floa
 
     for (int base = k0; base < k1; base += TILE_K) {
         const int count = min(TILE_K, k1 - base);
-        const int total_f4 = count * d4;
-        for (int idx = threadIdx.x; idx < total_f4; idx += kMqaBlock) {
-            const int r = idx / d4;
-            const int c4 = idx - r * d4;
-            const int k = base + r;
-            const float * src = (k < n_swa)
-                ? (swa_ring + size_t((p_start + k) % ring_cap) * D)
-                : (ckv_cache + size_t(topk_ids[k - n_swa]) * D);
-            kv_s4[r * d4 + c4] = reinterpret_cast<const float4 *>(src)[c4];
+        if constexpr (CKV_FP4) {
+            const int d8 = D >> 3;
+            const size_t row_bytes = ds41_fp4_row_bytes(D, 16);
+            const int total_u32 = count * d8;
+            for (int idx = threadIdx.x; idx < total_u32; idx += kMqaBlock) {
+                const int r = idx / d8;
+                const int c8 = idx - r * d8;
+                const int k = base + r;
+                if (k < n_swa) {
+                    const float4 * src4 =
+                        reinterpret_cast<const float4 *>(swa_ring + size_t((p_start + k) % ring_cap) * D);
+                    kv_s4[r * d4 + c8 * 2 + 0] = src4[c8 * 2 + 0];
+                    kv_s4[r * d4 + c8 * 2 + 1] = src4[c8 * 2 + 1];
+                } else {
+                    const uint8_t * ptr =
+                        static_cast<const uint8_t *>(ckv_cache) + size_t(topk_ids[k - n_swa]) * row_bytes;
+                    const uint32_t pack = reinterpret_cast<const uint32_t *>(ptr)[c8];
+                    const float sc = ds41_decode_e4m3_pos_f32(ptr[(D >> 1) + (c8 >> 1)]);
+                    float4 v0, v1;
+                    ds41_unpack8_e2m1_f4(pack, sc, v0, v1);
+                    kv_s4[r * d4 + c8 * 2 + 0] = v0;
+                    kv_s4[r * d4 + c8 * 2 + 1] = v1;
+                }
+            }
+        } else {
+            const float * ckv_f = static_cast<const float *>(ckv_cache);
+            const int total_f4 = count * d4;
+            for (int idx = threadIdx.x; idx < total_f4; idx += kMqaBlock) {
+                const int r = idx / d4;
+                const int c4 = idx - r * d4;
+                const int k = base + r;
+                const float * src = (k < n_swa)
+                    ? (swa_ring + size_t((p_start + k) % ring_cap) * D)
+                    : (ckv_f + size_t(topk_ids[k - n_swa]) * D);
+                kv_s4[r * d4 + c4] = reinterpret_cast<const float4 *>(src)[c4];
+            }
         }
         __syncthreads();
         if (h < nh) {
@@ -360,11 +450,11 @@ __global__ void k_sparse_attn_mqa_reduce(const float * __restrict__ part_acc, co
 
 }  // namespace
 
-bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * swa_ring, const float * ckv_cache,
+bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
                           const int * topk_ids, const int * topk_counts, float * out,
                           int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                           float scale, bool has_ckv, int T, cudaStream_t s,
-                          float * split_scratch, int split_k) {
+                          float * split_scratch, int split_k, bool ckv_fp4) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
     if (nh < 4 || (D & 31) != 0 || !aligned16) return false;
@@ -375,13 +465,25 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * sw
         float * part_acc = split_scratch;
         float * part_md = split_scratch + size_t(split_k) * size_t(nh) * size_t(D);
         if (D == 512) {
-            k_sparse_attn_mqa_split<16, kMqaTileK><<<grid, kMqaBlock, smem, s>>>(
-                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
-                nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, split_k);
+            if (ckv_fp4) {
+                k_sparse_attn_mqa_split<16, kMqaTileK, true><<<grid, kMqaBlock, smem, s>>>(
+                    q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
+                    nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, split_k);
+            } else {
+                k_sparse_attn_mqa_split<16, kMqaTileK, false><<<grid, kMqaBlock, smem, s>>>(
+                    q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
+                    nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, split_k);
+            }
         } else {
-            k_sparse_attn_mqa_split<8, kMqaTileK><<<grid, kMqaBlock, smem, s>>>(
-                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
-                nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, split_k);
+            if (ckv_fp4) {
+                k_sparse_attn_mqa_split<8, kMqaTileK, true><<<grid, kMqaBlock, smem, s>>>(
+                    q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
+                    nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, split_k);
+            } else {
+                k_sparse_attn_mqa_split<8, kMqaTileK, false><<<grid, kMqaBlock, smem, s>>>(
+                    q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
+                    nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, split_k);
+            }
         }
         k_sparse_attn_mqa_reduce<<<unsigned(nh), 256, 0, s>>>(part_acc, part_md, out, nh, D, split_k);
         return true;
@@ -391,20 +493,38 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * sw
         if (T > 1 && T <= 65535 && pos0 >= 0 && pos0 <= INT_MAX - T && win > 0 &&
             ring_cap >= win && ring_cap >= T && ring_cap <= INT_MAX / 2 &&
             max_topk >= 0 && max_topk <= kMqaMaxIds && tqllm::has_mma_m16n8()) {
-            k_sparse_attn_mqa<16, kMqaTileK, true><<<grid, kMqaBlock, 2 * smem, s>>>(
-                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
-                nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
+            if (ckv_fp4) {
+                k_sparse_attn_mqa<16, kMqaTileK, true, true><<<grid, kMqaBlock, smem, s>>>(
+                    q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+                    nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
+            } else {
+                k_sparse_attn_mqa<16, kMqaTileK, true, false><<<grid, kMqaBlock, 2 * smem, s>>>(
+                    q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+                    nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
+            }
             return true;
         }
-        k_sparse_attn_mqa<16, kMqaTileK><<<grid, kMqaBlock, smem, s>>>(
-            q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
-            nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+        if (ckv_fp4) {
+            k_sparse_attn_mqa<16, kMqaTileK, false, true><<<grid, kMqaBlock, smem, s>>>(
+                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+                nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+        } else {
+            k_sparse_attn_mqa<16, kMqaTileK, false, false><<<grid, kMqaBlock, smem, s>>>(
+                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+                nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+        }
         return true;
     }
     if (D <= 256) {
-        k_sparse_attn_mqa<8, kMqaTileK><<<grid, kMqaBlock, smem, s>>>(
-            q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
-            nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+        if (ckv_fp4) {
+            k_sparse_attn_mqa<8, kMqaTileK, false, true><<<grid, kMqaBlock, smem, s>>>(
+                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+                nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+        } else {
+            k_sparse_attn_mqa<8, kMqaTileK, false, false><<<grid, kMqaBlock, smem, s>>>(
+                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+                nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+        }
         return true;
     }
     return false;

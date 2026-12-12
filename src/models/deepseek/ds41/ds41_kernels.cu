@@ -1,4 +1,5 @@
 #include "ds41_kernels.cuh"
+#include "ds41_fp4_kv.cuh"
 #include "common_kernels.cuh"
 
 #include <cmath>
@@ -57,6 +58,31 @@ __device__ __forceinline__ float round_e2m1_dev(float x) {
         }
     }
     return copysignf(kGrid[best], x);
+}
+
+__device__ __forceinline__ uint8_t encode_e2m1_dev(float x) {
+    static constexpr float kGrid[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float a = fabsf(x);
+    int best = 0;
+    float best_d = fabsf(a - kGrid[0]);
+    for (int i = 1; i < 8; ++i) {
+        const float d = fabsf(a - kGrid[i]);
+        if (d < best_d || (d == best_d && (best & 1) == 1)) {
+            best = i;
+            best_d = d;
+        }
+    }
+    const uint32_t sign = (__float_as_uint(x) >> 31) & 1u;
+    return uint8_t((sign << 3) | uint32_t(best));
+}
+
+__device__ __forceinline__ uint8_t encode_e4m3_pos_dev(float s) {
+    if (!isfinite(s)) return 127u;
+    if (s < ldexpf(1.0f, -6)) return uint8_t(rintf(ldexpf(s, 9)));
+    const uint32_t u = __float_as_uint(s);
+    const uint32_t e = ((u >> 23) & 0xffu) - 120u;
+    const uint32_t m = (u >> 20) & 7u;
+    return uint8_t((e << 3) | m);
 }
 
 __global__ void k_init_pre(float * pre, int hc, int T) {
@@ -245,6 +271,49 @@ __global__ void k_fp4_round(float * data, size_t total_blocks, int blk, bool e4m
     p[off] = round_e2m1_dev(fminf(fmaxf(x / s, -6.0f), 6.0f)) * s;
 }
 
+template <int BLK, bool E4M3>
+__global__ void k_fp4_pack_rows(const float * __restrict__ src, uint8_t * __restrict__ dst,
+                                int dim, int dst_row0, int n_rows) {
+    constexpr int blocks_per_warp = 32 / BLK;
+    const size_t blocks_per_row = size_t(dim / BLK);
+    const size_t total_blocks = size_t(n_rows) * blocks_per_row;
+    const size_t warp_id = size_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int sub = lane / BLK;
+    const int off = lane % BLK;
+    const size_t b = warp_id * size_t(blocks_per_warp) + size_t(sub);
+    const unsigned active = __ballot_sync(0xffffffffu, b < total_blocks);
+    if (b >= total_blocks) return;
+
+    const size_t row = b / blocks_per_row;
+    const size_t blk_in_row = b % blocks_per_row;
+    const float x = src[row * size_t(dim) + blk_in_row * size_t(BLK) + size_t(off)];
+    float amax = fabsf(x);
+    #pragma unroll
+    for (int o = BLK >> 1; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(active, amax, o, BLK));
+
+    const float s = E4M3
+                        ? round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f)
+                        : exp2f(ceilf(log2f(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f)));
+    const uint8_t scale_byte = E4M3 ? encode_e4m3_pos_dev(s) : uint8_t(__float_as_uint(s) >> 23);
+    const uint32_t code = encode_e2m1_dev(fminf(fmaxf(x / s, -6.0f), 6.0f));
+    const uint32_t hi_code = __shfl_down_sync(active, code, 1, BLK);
+
+    const size_t row_bytes = ds41_fp4_row_bytes(dim, BLK);
+    uint8_t * dst_row = dst + size_t(dst_row0 + row) * row_bytes;
+    if ((off & 1) == 0) {
+        dst_row[blk_in_row * size_t(BLK / 2) + size_t(off >> 1)] = uint8_t(code | (hi_code << 4));
+    }
+    if (off == 0) {
+        uint8_t * scales = dst_row + size_t(dim >> 1);
+        scales[blk_in_row] = scale_byte;
+        if (blk_in_row + 1 == blocks_per_row) {
+            const size_t pad_end = ds41_fp4_scales_padded(dim, BLK);
+            for (size_t p = blocks_per_row; p < pad_end; ++p) scales[p] = 0;
+        }
+    }
+}
+
 __global__ void k_compress_pairs(const float * kvc, const float * sc, const float * pend_kvc, const float * pend_sc,
                                  int has_pend, float * out, int D, int n_pairs) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -413,6 +482,25 @@ void ds41_fp4_round(float * data, int rows, int width, int blk, bool e4m3_scale,
     const size_t warps = (blocks + size_t(blocks_per_warp) - 1) / size_t(blocks_per_warp);
     const int warps_per_cta = 8;
     k_fp4_round<<<unsigned((warps + warps_per_cta - 1) / warps_per_cta), warps_per_cta * 32, 0, s>>>(data, blocks, blk, e4m3_scale);
+}
+
+void ds41_ckv_write_fp4(const float * ckv, const float * ik, void * ckv_dst, void * ik_dst,
+                        int D, int idx_d, int dst_row0, int n_rows, cudaStream_t s) {
+    if (n_rows <= 0) return;
+    constexpr int warps_per_cta = 8;
+    if (ckv && ckv_dst && D > 0) {
+        if (D % 32 != 0) throw std::runtime_error("ds41_ckv_write_fp4: D must be a multiple of 32");
+        const size_t blocks = size_t(n_rows) * size_t(D / 16);
+        const size_t warps = (blocks + 1) / 2;
+        k_fp4_pack_rows<16, true><<<unsigned((warps + warps_per_cta - 1) / warps_per_cta), warps_per_cta * 32, 0, s>>>(
+            ckv, static_cast<uint8_t *>(ckv_dst), D, dst_row0, n_rows);
+    }
+    if (ik && ik_dst && idx_d > 0) {
+        if (idx_d % 32 != 0) throw std::runtime_error("ds41_ckv_write_fp4: idx_d must be a multiple of 32");
+        const size_t warps = size_t(n_rows) * size_t(idx_d / 32);
+        k_fp4_pack_rows<32, false><<<unsigned((warps + warps_per_cta - 1) / warps_per_cta), warps_per_cta * 32, 0, s>>>(
+            ik, static_cast<uint8_t *>(ik_dst), idx_d, dst_row0, n_rows);
+    }
 }
 
 void ds41_compress_pairs(const float * kvc, const float * sc, const float * pend_kvc, const float * pend_sc,
