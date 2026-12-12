@@ -271,6 +271,7 @@ struct Ds41Cuda final : Engine {
     float *route_scores, *route_weights, *shared, *gate_f, *up_f, *act_f, *down_f, *scores = nullptr;
     float *attn_split_buf = nullptr;
     int *expert_ids, *decode_asg_ids = nullptr, *topk_ids, *topk_counts, *next_token;
+    const int *o_group_ids = nullptr;
     int *pinned_experts = nullptr, *pinned_slots = nullptr, *pinned_asg = nullptr;
     float *pinned_embed = nullptr, *pinned_engram = nullptr;
     uint8_t *candidates;

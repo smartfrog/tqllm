@@ -382,6 +382,11 @@ void Ds41Cuda::allocate_state() {
     attn_split_buf = alloc(size_t(kDs41AttnSplits) * size_t(heads) * (size_t(D) + 2));
     group_input = alloc(size_t(chunk) * heads * D / cfg.o_groups);
     group_output = alloc(chunk * cfg.o_lora_rank);
+    if (cfg.o_groups > 1) {
+        std::vector<int> group_ids(static_cast<size_t>(cfg.o_groups));
+        std::iota(group_ids.begin(), group_ids.end(), 0);
+        o_group_ids = static_cast<const int *>(upload(group_ids.data(), group_ids.size() * sizeof(int)));
+    }
     const int engram_width = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
     if (engram_width) {
         engram_input = alloc(size_t(chunk) * engram_width);
@@ -411,8 +416,10 @@ void Ds41Cuda::allocate_state() {
     down_b = alloc<__nv_bfloat16>(size_t(assign) * H);
     decode_tmp_b = alloc<__nv_bfloat16>(size_t(cfg.n_experts_used) * H);
     expert_input = alloc<__half>(size_t(chunk) * H); expert_act = alloc<__half>(size_t(assign) * F);
-    input_half_elems = size_t(chunk) * std::max({hc * H, engram_width, Fsh, cfg.o_groups * cfg.o_lora_rank,
-                                                 cfg.q_lora_rank, heads * D / cfg.o_groups});
+    input_half_elems = std::max(
+        size_t(chunk) * std::max({hc * H, engram_width, Fsh, cfg.o_groups * cfg.o_lora_rank,
+                                  cfg.q_lora_rank, heads * D / cfg.o_groups}),
+        size_t(heads) * size_t(D));
     input_half = alloc<__half>(input_half_elems);
     size_t dequant = 0;
     for (const auto &w : local) {

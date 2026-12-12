@@ -1,10 +1,19 @@
+#include "common_kernels.cuh"
+#include "device_caps.hpp"
 #include "ds41_kernels.cuh"
+#include "gguf.hpp"
 #include "moe_common.cuh"
+#include "quant_kernels.cuh"
+#include "u4h_grouped_f32.hpp"
+#include "weight_format.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -315,6 +324,238 @@ void test_mqa_sparse_attn_512() {
     run_split(13, 96, 160, 200, 220, 64, 0, false, 16, NAN);
 }
 
+void test_oa_grouped_f32() {
+    if (!tqllm::has_mma_m16n8()) return;
+
+    struct DevBuf {
+        void *p = nullptr;
+        explicit DevBuf(size_t bytes) { check(cudaMalloc(&p, bytes)); }
+        DevBuf(const DevBuf &) = delete;
+        DevBuf &operator=(const DevBuf &) = delete;
+        ~DevBuf() { if (p) cudaFree(p); }
+    };
+    struct TiledGuard {
+        bool prev;
+        TiledGuard() : prev(tqllm_cuda::is_tiled_experts()) {}
+        ~TiledGuard() { tqllm_cuda::set_tiled_experts(prev); }
+    };
+
+    auto make_raw = [](uint32_t ggml_type, int rows, int cols, uint32_t seed) {
+        const size_t blk_bytes = ggml_type == tqllm::GGML_Q6_K ? 210u :
+                                 ggml_type == tqllm::GGML_Q5_K ? 176u : 144u;
+        const size_t nb = size_t(rows) * size_t(cols / 256);
+        std::vector<char> raw(nb * blk_bytes);
+        std::mt19937 rng(seed);
+        for (size_t b = 0; b < nb; ++b) {
+            auto *p = reinterpret_cast<uint8_t *>(raw.data() + b * blk_bytes);
+            for (size_t i = 0; i < blk_bytes; ++i) p[i] = uint8_t(rng());
+            if (ggml_type == tqllm::GGML_Q6_K) {
+                p[209] = uint8_t((p[209] & 0x83u) | 0x04u);  // bounded finite signed FP16 d
+            } else {
+                p[1] = 0x06u;  // bounded finite FP16 d
+                p[3] = 0x16u;  // bounded finite FP16 dmin
+            }
+        }
+        return raw;
+    };
+
+    auto verify_case = [&](uint32_t ggml_type, int groups, int rank, int width, bool toggle_tiled, uint32_t seed) {
+        const int total_rows = groups * rank;
+        const int total_in = groups * width;
+        const auto *loader = tqllm::weight_format(ggml_type);
+        if (!loader) throw std::runtime_error("missing production weight format loader");
+        const auto raw = make_raw(ggml_type, total_rows, width, seed);
+        std::vector<std::unique_ptr<DevBuf>> owned;
+        auto up = [&](const void *src, size_t bytes) -> const void * {
+            owned.push_back(std::make_unique<DevBuf>(bytes));
+            check(cudaMemcpy(owned.back()->p, src, bytes, cudaMemcpyHostToDevice));
+            return owned.back()->p;
+        };
+        const tqllm::Mat mat = loader->load(raw, total_rows, width, up, nullptr);
+        const size_t rb = mat.fmt->row_bytes(width), ab = mat.fmt->aux_row_bytes(width);
+        if (!rb || !ab) throw std::runtime_error("loaded OA test matrix is not row-sliceable");
+
+        std::vector<float> hx(static_cast<size_t>(total_in));
+        std::mt19937 rng(seed + 99u);
+        for (int i = 0; i < total_in; ++i)
+            hx[size_t(i)] = float(int(rng() >> 8) - 8388608) / 4194304.f;
+        for (int g = 0; g < groups; ++g) {
+            float *p = hx.data() + size_t(g) * width;
+            p[0] = float(g + 1);
+            p[1] = 1.f + 1.f / 2048.f;
+            p[width - 2] = 1.f / 16777216.f;
+            p[width - 1] = float(g + 1) * -0.75f;
+        }
+        std::vector<int> hids(static_cast<size_t>(groups));
+        std::iota(hids.begin(), hids.end(), 0);
+
+        DevBuf d_att(size_t(total_in) * sizeof(float));
+        DevBuf d_gin(size_t(width) * sizeof(float));
+        DevBuf d_gout(size_t(rank) * sizeof(float));
+        DevBuf d_xh(size_t(total_in) * sizeof(__half));
+        DevBuf d_ids(size_t(groups) * sizeof(int));
+        DevBuf d_ref(3 * size_t(total_rows) * sizeof(float));
+        DevBuf d_got(3 * size_t(total_rows) * sizeof(float));
+        check(cudaMemcpy(d_att.p, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_ids.p, hids.data(), hids.size() * sizeof(int), cudaMemcpyHostToDevice));
+        check(cudaMemset(d_ref.p, 0xff, 3 * size_t(total_rows) * sizeof(float)));
+        check(cudaMemset(d_got.p, 0xff, 3 * size_t(total_rows) * sizeof(float)));
+
+        auto *att = static_cast<const float *>(d_att.p);
+        auto *gin = static_cast<float *>(d_gin.p);
+        auto *gout = static_cast<float *>(d_gout.p);
+        auto *xh = static_cast<__half *>(d_xh.p);
+        auto *ids = static_cast<const int *>(d_ids.p);
+        auto *ref_mid = static_cast<float *>(d_ref.p) + total_rows;
+        auto *got_mid = static_cast<float *>(d_got.p) + total_rows;
+
+        // Reference: production per-group gather -> f32_to_half -> sliced matvec_f32 -> scatter.
+        for (int g = 0; g < groups; ++g) {
+            tqllm::Mat slice = mat;
+            slice.rows = rank;
+            slice.p = static_cast<const char *>(mat.p) + size_t(g) * size_t(rank) * rb;
+            slice.aux = static_cast<const char *>(mat.aux) + size_t(g) * size_t(rank) * ab;
+            tqllm_cuda::common::gather_cols(att, total_in, g * width, width, 1, gin, nullptr);
+            tqllm_cuda::common::f32_to_half(gin, xh, width, nullptr);
+            slice.fmt->matvec_f32(slice, xh, gout, 1, nullptr);
+            tqllm_cuda::ds41_scatter_cols(gout, rank, total_rows, g * rank, 1, ref_mid, nullptr);
+        }
+
+        // Candidate: one f32_to_half + one grouped FP32 launch (also with set_tiled_experts toggled on).
+        TiledGuard tiled_guard;
+        if (toggle_tiled) tqllm_cuda::set_tiled_experts(true);
+        check(cudaMemset(d_xh.p, 0xff, size_t(total_in) * sizeof(__half)));
+        tqllm_cuda::common::f32_to_half(att, xh, total_in, nullptr);
+        if (!tqllm::u4h_grouped_matvec_f32_supported(mat, groups, rank, xh, got_mid, ids))
+            throw std::runtime_error("u4h_grouped_matvec_f32_supported unexpectedly rejected valid Q5_K/Q6_K OA");
+        if (!tqllm::u4h_grouped_matvec_f32(mat, xh, got_mid, groups, rank, ids, nullptr))
+            throw std::runtime_error("u4h_grouped_matvec_f32 unexpectedly failed on valid Q5_K/Q6_K OA");
+        check(cudaDeviceSynchronize());
+
+        std::vector<uint32_t> ref_bits(3 * size_t(total_rows)), got_bits(3 * size_t(total_rows));
+        check(cudaMemcpy(ref_bits.data(), d_ref.p, ref_bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_bits.data(), d_got.p, got_bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < ref_bits.size(); ++i) {
+            const bool is_guard = i < size_t(total_rows) || i >= 2 * size_t(total_rows);
+            const uint32_t want = is_guard ? 0xffffffffu : ref_bits[i];
+            if (got_bits[i] != want || (!is_guard && (got_bits[i] & 0x7f800000u) == 0x7f800000u)) {
+                throw std::runtime_error("OA grouped FP32 mismatch type=" + std::to_string(ggml_type) +
+                                         " tiled=" + std::to_string(int(toggle_tiled)) +
+                                         " idx=" + std::to_string(i));
+            }
+        }
+    };
+
+    // Cover NW=2 (256), NW=4 (512), NW=8 (768 and production 4096), tail ranks, and set_tiled_experts(true).
+    for (uint32_t type : {uint32_t(tqllm::GGML_Q6_K), uint32_t(tqllm::GGML_Q5_K)}) {
+        verify_case(type, 8, 1024, 4096, false, 4101u + type);
+        verify_case(type, 8, 1024, 4096, true,  4101u + type);
+        verify_case(type, 8, 19,   256,  true,  4201u + type);
+        verify_case(type, 3, 33,   512,  true,  4301u + type);
+        verify_case(type, 2, 16,   768,  false, 4401u + type);
+    }
+
+    // Guards and fallback checks: unsupported formats, tiled dense, max_matvec_cols, geometry, alignments, capabilities.
+    {
+        constexpr int G = 4, R = 16, K = 256;
+        std::vector<std::unique_ptr<DevBuf>> owned;
+        auto up = [&](const void *src, size_t bytes) -> const void * {
+            owned.push_back(std::make_unique<DevBuf>(bytes));
+            check(cudaMemcpy(owned.back()->p, src, bytes, cudaMemcpyHostToDevice));
+            return owned.back()->p;
+        };
+        const tqllm::Mat k6 = tqllm::weight_format(tqllm::GGML_Q6_K)->load(make_raw(tqllm::GGML_Q6_K, G * R, K, 5001u), G * R, K, up, nullptr);
+        const tqllm::Mat k5 = tqllm::weight_format(tqllm::GGML_Q5_K)->load(make_raw(tqllm::GGML_Q5_K, G * R, K, 5002u), G * R, K, up, nullptr);
+        const tqllm::Mat k4 = tqllm::weight_format(tqllm::GGML_Q4_K)->load(make_raw(tqllm::GGML_Q4_K, G * R, K, 5003u), G * R, K, up, nullptr);
+        tqllm::Mat k6_tiled = tqllm::weight_format(tqllm::GGML_Q6_K)->load(make_raw(tqllm::GGML_Q6_K, G * R, K, 5004u), G * R, K, up, nullptr);
+        if (!tqllm::tile_dense(k6_tiled)) throw std::runtime_error("tile_dense unexpectedly failed on K6");
+        const std::vector<char> bf16_raw(size_t(G * R) * K * sizeof(uint16_t), 0);
+        const tqllm::Mat bf16 = tqllm::weight_format(tqllm::GGML_BF16)->load(bf16_raw, G * R, K, up, nullptr);
+
+        DevBuf d_xh(size_t(G * K + 8) * sizeof(__half));
+        DevBuf d_y(size_t(G * R + 4) * sizeof(float));
+        DevBuf d_ids(size_t(G + 4) * sizeof(int));
+        auto *xh = static_cast<const __half *>(d_xh.p);
+        auto *y = static_cast<float *>(d_y.p);
+        auto *ids = static_cast<const int *>(d_ids.p);
+
+        auto expect_reject = [&](const tqllm::Mat &m, int g, int r, const __half *xp, float *yp, const int *ip,
+                                 const char *why) {
+            check(cudaMemset(d_y.p, 0xff, size_t(G * R) * sizeof(float)));
+            if (tqllm::u4h_grouped_matvec_f32(m, xp, yp, g, r, ip, nullptr))
+                throw std::runtime_error(std::string("u4h_grouped_matvec_f32 should reject: ") + why);
+            check(cudaDeviceSynchronize());
+            std::vector<uint32_t> bits(size_t(G * R));
+            check(cudaMemcpy(bits.data(), d_y.p, bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            for (uint32_t v : bits)
+                if (v != 0xffffffffu)
+                    throw std::runtime_error(std::string("rejected call modified output: ") + why);
+        };
+
+        // Unsupported formats & untiled-only contract.
+        expect_reject(k4, G, R, xh, y, ids, "Q4_K (u4h_id=1)");
+        expect_reject(bf16, G, R, xh, y, ids, "BF16 (u4h_id=-1)");
+        expect_reject(k6_tiled, G, R, xh, y, ids, "DenseTiled K6T");
+        tqllm::Mat f32 = k6;
+        f32.fmt = nullptr;
+        expect_reject(f32, G, R, xh, y, ids, "null WeightFormat (F32)");
+
+        // Wrapper honoring max_matvec_cols() and basis().
+        struct WrapFormat final : tqllm::WeightFormat {
+            const tqllm::WeightFormat *base;
+            int max_cols;
+            tqllm::Basis b;
+            WrapFormat(const tqllm::WeightFormat *f, int mc, tqllm::Basis bs) : base(f), max_cols(mc), b(bs) {}
+            const char *name() const override { return base->name(); }
+            tqllm::Basis basis() const override { return b; }
+            int u4h_id() const override { return base->u4h_id(); }
+            int max_matvec_cols() const override { return max_cols; }
+            size_t row_bytes(int cols) const override { return base->row_bytes(cols); }
+            size_t aux_row_bytes(int cols) const override { return base->aux_row_bytes(cols); }
+            tqllm::Mat load(const std::vector<char> &, int, int, const tqllm::Upload &, cudaStream_t) const override { return {}; }
+            void matvec(const tqllm::Mat &, const __half *, __nv_bfloat16 *, int, cudaStream_t) const override {}
+            void dequant_h(const tqllm::Mat &, __half *, cudaStream_t) const override {}
+        };
+        WrapFormat zero_cols(k6.fmt, 0, tqllm::Basis::Plain);
+        WrapFormat rot_basis(k6.fmt, 8, tqllm::Basis::Tq4Rot128);
+        tqllm::Mat k6_zero_cols = k6; k6_zero_cols.fmt = &zero_cols;
+        tqllm::Mat k6_rot = k6; k6_rot.fmt = &rot_basis;
+        expect_reject(k6_zero_cols, G, R, xh, y, ids, "max_matvec_cols() == 0");
+        expect_reject(k6_rot, G, R, xh, y, ids, "non-Plain basis");
+
+        // Geometry guards.
+        expect_reject(k6, 0, R, xh, y, ids, "groups == 0");
+        expect_reject(k6, 65536, 1, xh, y, ids, "groups > 65535");
+        expect_reject(k6, G, 0, xh, y, ids, "rows_per_group == 0");
+        expect_reject(k6, G, R - 1, xh, y, ids, "groups * rows_per_group != w.rows");
+        tqllm::Mat bad_cols = k6; bad_cols.cols = 128;
+        expect_reject(bad_cols, G, R, xh, y, ids, "cols % 256 != 0");
+
+        // Alignment & null pointer guards.
+        expect_reject(k6, G, R, xh + 1, y, ids, "misaligned xh (2B)");
+        expect_reject(k6, G, R, nullptr, y, ids, "null xh");
+        expect_reject(k6, G, R, xh, nullptr, ids, "null y");
+        expect_reject(k6, G, R, xh, y, nullptr, "null group_ids");
+        tqllm::Mat k6_bad_p = k6; k6_bad_p.p = static_cast<const char *>(k6.p) + 4;
+        expect_reject(k6_bad_p, G, R, xh, y, ids, "misaligned K6 w.p (4B)");
+        tqllm::Mat k6_bad_a = k6; k6_bad_a.aux = static_cast<const char *>(k6.aux) + 2;
+        expect_reject(k6_bad_a, G, R, xh, y, ids, "misaligned K6 w.aux (2B)");
+        tqllm::Mat k5_bad_p = k5; k5_bad_p.p = static_cast<const char *>(k5.p) + 2;
+        expect_reject(k5_bad_p, G, R, xh, y, ids, "misaligned K5 w.p (2B)");
+        tqllm::Mat k5_bad_a = k5; k5_bad_a.aux = static_cast<const char *>(k5.aux) + 8;
+        expect_reject(k5_bad_a, G, R, xh, y, ids, "misaligned K5 w.aux (8B)");
+
+        // Native device capability guard (sm_70 / sm_75 rejected; sm_80 / sm_86 accepted).
+        if (tqllm::u4h_grouped_matvec_f32_can_run(k6, G, R, tqllm::device_caps_of(70), xh, y, ids) ||
+            tqllm::u4h_grouped_matvec_f32_can_run(k6, G, R, tqllm::device_caps_of(75), xh, y, ids) ||
+            tqllm::u4h_grouped_matvec_f32_can_run(k5, G, R, tqllm::device_caps_of(70), xh, y, ids))
+            throw std::runtime_error("capability guard failed to reject sm_70/sm_75");
+        if (!tqllm::u4h_grouped_matvec_f32_can_run(k6, G, R, tqllm::device_caps_of(80), xh, y, ids) ||
+            !tqllm::u4h_grouped_matvec_f32_can_run(k5, G, R, tqllm::device_caps_of(86), xh, y, ids))
+            throw std::runtime_error("capability guard failed to accept sm_80/sm_86");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -330,6 +571,7 @@ int main() {
         test_mqa_sparse_attn_512();
         test_partial_warp_fp4();
         test_sqrt_softplus_epsilon();
+        test_oa_grouped_f32();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

@@ -2,12 +2,21 @@
 // prefill on lent expert banks with a cancel at every prefill check. Part of test-ds41-cuda-parity (fixture from
 // ds41_ref.cpp).
 #include "ds41_config.hpp"
+#include "ds41_cpu_ref.hpp"
 #include "ds41_cuda.hpp"
 #include "engine.hpp"
 #include "gguf.hpp"
 #include "prefill_observer.hpp"
+#include "quant_kernels.cuh"
 
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -188,10 +197,263 @@ void test_cuda_borrow_and_cancel(const std::string &iq_path) {
     check(banks_at_plan(), "banks are back at their planned size after the requests");
 }
 
+// Minimal GGUF v3 writer for standalone OA parity fixtures.
+struct OaGgufBuilder {
+    std::string kv;
+    uint64_t n_kv = 0;
+    struct Rec { std::string name; uint32_t type; std::vector<uint64_t> ne; std::vector<uint8_t> data; };
+    std::vector<Rec> tensors;
+    template <class T> static void put(std::string &s, T v) { s.append(reinterpret_cast<const char *>(&v), sizeof(v)); }
+    static void put_str(std::string &s, const std::string &x) { put<uint64_t>(s, x.size()); s += x; }
+    void kv_str(const std::string &k, const std::string &v) { put_str(kv, k); put<uint32_t>(kv, 8); put_str(kv, v); ++n_kv; }
+    void kv_u32(const std::string &k, uint32_t v) { put_str(kv, k); put<uint32_t>(kv, 4); put<uint32_t>(kv, v); ++n_kv; }
+    void kv_f32(const std::string &k, float v) { put_str(kv, k); put<uint32_t>(kv, 6); put<float>(kv, v); ++n_kv; }
+    void kv_bool(const std::string &k, bool v) { put_str(kv, k); put<uint32_t>(kv, 7); put<uint8_t>(kv, v ? 1 : 0); ++n_kv; }
+    template <class T> void kv_arr(const std::string &k, uint32_t et, const std::vector<T> &v) {
+        put_str(kv, k); put<uint32_t>(kv, 9); put<uint32_t>(kv, et); put<uint64_t>(kv, v.size());
+        for (const auto &x : v) put<T>(kv, x);
+        ++n_kv;
+    }
+    void add_raw(const std::string &name, uint32_t type, std::vector<uint64_t> ne, std::vector<uint8_t> data) {
+        tensors.push_back({name, type, std::move(ne), std::move(data)});
+    }
+    void add_f32(const std::string &name, std::vector<uint64_t> ne, const std::vector<float> &vals) {
+        std::vector<uint8_t> b(vals.size() * sizeof(float));
+        std::memcpy(b.data(), vals.data(), b.size());
+        add_raw(name, GGML_F32, std::move(ne), std::move(b));
+    }
+    void write(const std::string &path) const {
+        constexpr uint32_t align = 32;
+        std::string hdr = "GGUF";
+        put<uint32_t>(hdr, 3);
+        put<uint64_t>(hdr, tensors.size());
+        put<uint64_t>(hdr, n_kv);
+        hdr += kv;
+        uint64_t off = 0;
+        std::vector<uint64_t> offs;
+        for (const auto &t : tensors) {
+            off = (off + align - 1) / align * align;
+            offs.push_back(off);
+            put_str(hdr, t.name);
+            put<uint32_t>(hdr, uint32_t(t.ne.size()));
+            for (uint64_t d : t.ne) put<uint64_t>(hdr, d);
+            put<uint32_t>(hdr, t.type);
+            put<uint64_t>(hdr, off);
+            off += t.data.size();
+        }
+        const uint64_t data_start = (hdr.size() + align - 1) / align * align;
+        hdr.resize(size_t(data_start), '\0');
+        std::string payload;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            if (payload.size() < offs[i]) payload.resize(size_t(offs[i]), '\0');
+            payload.append(reinterpret_cast<const char *>(tensors[i].data.data()), tensors[i].data.size());
+        }
+        std::ofstream out(path, std::ios::binary);
+        out.write(hdr.data(), std::streamsize(hdr.size()));
+        out.write(payload.data(), std::streamsize(payload.size()));
+        if (!out) throw std::runtime_error("failed writing " + path);
+    }
+};
+
+// End-to-end DS4.1 OA grouped projection parity: Q6_K (3-D), Q5_K (2-D), Q4_K (fallback), and BF16 (fallback)
+// with tail rank (19), o_groups=4, width=256, tiny ctx < o_groups, and set_tiled_experts(true) active.
+void test_cuda_oa_grouped(const std::string &dir) {
+    auto det = [](size_t n, uint32_t seed, float scale = 0.12f) {
+        std::vector<float> out(n);
+        uint64_t s = uint64_t(seed) * 6364136223846793005ull + 1442695040888963407ull;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            out[i] = float(int32_t((s >> 33) & 0xFFFFu) - 32768) / 32768.0f * scale;
+        }
+        return out;
+    };
+    auto make_kquant = [](uint32_t type, int rows, int cols, uint32_t seed) {
+        const size_t blk_bytes = type == GGML_Q6_K ? 210u : type == GGML_Q5_K ? 176u : 144u;
+        const size_t nb = size_t(rows) * size_t(cols / 256);
+        std::vector<uint8_t> raw(nb * blk_bytes);
+        uint64_t s = uint64_t(seed) * 6364136223846793005ull + 1442695040888963407ull;
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t *p = raw.data() + b * blk_bytes;
+            for (size_t i = 0; i < blk_bytes; ++i) {
+                s = s * 6364136223846793005ull + 1442695040888963407ull;
+                p[i] = uint8_t(s >> 56);
+            }
+            if (type == GGML_Q6_K) {
+                for (int j = 0; j < 16; ++j) p[192 + j] = uint8_t(int8_t(int(p[192 + j] % 31) - 15));
+                p[208] = uint8_t(0x40 + (b & 0x3f));
+                p[209] = uint8_t((p[209] & 0x80) | 0x0c);  // bounded finite FP16 scale (~2^-12)
+            } else {
+                p[0] = uint8_t(0x30 + (b & 0x3f));
+                p[1] = 0x08;  // bounded finite FP16 d (~2^-13)
+                p[2] = uint8_t(0x20 + ((b * 3) & 0x3f));
+                p[3] = 0x08;  // bounded finite FP16 dmin (~2^-13)
+            }
+        }
+        return raw;
+    };
+
+    constexpr int L = 4, H = 64, V = 16, nh = 8, D = 128, rd = 8, qr = 32, og = 4, orank = 19;
+    constexpr int width = nh * D / og, hc = 2, idx_h = 1, idx_d = 32, E = 2, K = 1, F = 64;
+    OaGgufBuilder b;
+    b.kv_str("general.architecture", "deepseek41");
+    b.kv_u32("deepseek41.block_count", L);
+    b.kv_u32("deepseek41.embedding_length", H);
+    b.kv_u32("deepseek41.attention.head_count", nh);
+    b.kv_u32("deepseek41.attention.head_count_kv", 1);
+    b.kv_u32("deepseek41.attention.key_length", D);
+    b.kv_u32("deepseek41.attention.value_length", D);
+    b.kv_u32("deepseek41.rope.dimension_count", rd);
+    b.kv_f32("deepseek41.rope.freq_base", 10000.0f);
+    b.kv_f32("deepseek41.attention.compress_rope_freq_base", 160000.0f);
+    b.kv_f32("deepseek41.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.kv_u32("deepseek41.attention.q_lora_rank", qr);
+    b.kv_u32("deepseek41.attention.sliding_window", 8);
+    b.kv_u32("deepseek41.attention.output_group_count", og);
+    b.kv_u32("deepseek41.attention.output_lora_rank", orank);
+    b.kv_u32("deepseek41.hyper_connection.count", hc);
+    b.kv_u32("deepseek41.hyper_connection.sinkhorn_iterations", 4);
+    b.kv_f32("deepseek41.hyper_connection.epsilon", 1e-6f);
+    b.kv_u32("deepseek41.attention.indexer.head_count", idx_h);
+    b.kv_u32("deepseek41.attention.indexer.key_length", idx_d);
+    b.kv_u32("deepseek41.attention.indexer.top_k", 2);
+    b.kv_arr<int32_t>("deepseek41.attention.compress_ratios", 5, std::vector<int32_t>(L, 0));
+    b.kv_arr<int32_t>("deepseek41.attention.kv_source_layers", 5, {});
+    b.kv_arr<int32_t>("deepseek41.attention.indexer.source_layers", 5, {});
+    b.kv_u32("deepseek41.expert_count", E);
+    b.kv_u32("deepseek41.expert_used_count", K);
+    b.kv_u32("deepseek41.expert_shared_count", 0);
+    b.kv_u32("deepseek41.expert_feed_forward_length", F);
+    b.kv_u32("deepseek41.expert_gating_func", 4);
+    b.kv_f32("deepseek41.expert_weights_scale", 1.0f);
+    b.kv_bool("deepseek41.expert_weights_norm", true);
+
+    uint32_t seed = 4100;
+    b.add_f32("token_embd.weight", {H, V}, det(H * V, ++seed, 0.25f));
+    b.add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    b.add_f32("output.weight", {H, V}, det(H * V, ++seed, 0.25f));
+    for (int l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        b.add_f32(p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        b.add_f32(p + "attn_sinks.weight", {nh}, det(nh, ++seed, 0.2f));
+        b.add_f32(p + "attn_q_a.weight", {H, qr}, det(H * qr, ++seed));
+        b.add_f32(p + "attn_q_a_norm.weight", {qr}, std::vector<float>(qr, 1.0f));
+        b.add_f32(p + "attn_q_b.weight", {qr, nh * D}, det(qr * nh * D, ++seed));
+        b.add_f32(p + "attn_kv.weight", {H, D}, det(H * D, ++seed));
+        b.add_f32(p + "attn_kv_a_norm.weight", {D}, std::vector<float>(D, 1.0f));
+        if (l == 0) {
+            b.add_raw(p + "attn_output_a.weight", GGML_Q6_K, {width, orank, og},
+                      make_kquant(GGML_Q6_K, og * orank, width, ++seed));
+        } else if (l == 1) {
+            b.add_raw(p + "attn_output_a.weight", GGML_Q5_K, {width, og * orank},
+                      make_kquant(GGML_Q5_K, og * orank, width, ++seed));
+        } else if (l == 2) {
+            b.add_raw(p + "attn_output_a.weight", GGML_Q4_K, {width, orank, og},
+                      make_kquant(GGML_Q4_K, og * orank, width, ++seed));
+        } else {
+            const auto vals = det(size_t(og * orank) * width, ++seed, 0.1f);
+            std::vector<uint8_t> bf16(vals.size() * sizeof(uint16_t));
+            for (size_t j = 0; j < vals.size(); ++j) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &vals[j], sizeof(bits));
+                const uint16_t rounded = uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+                std::memcpy(bf16.data() + j * sizeof(rounded), &rounded, sizeof(rounded));
+            }
+            b.add_raw(p + "attn_output_a.weight", GGML_BF16, {width, og * orank}, std::move(bf16));
+        }
+        b.add_f32(p + "attn_output_b.weight", {og * orank, H}, det(size_t(og * orank) * H, ++seed));
+        const uint64_t hc_dim = hc * H, hc_mix = (2 + hc) * hc;
+        b.add_f32(p + "hc_attn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++seed, 0.05f));
+        b.add_f32(p + "hc_attn_base.weight", {hc_mix}, det(hc_mix, ++seed, 0.1f));
+        b.add_f32(p + "hc_attn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+        b.add_f32(p + "hc_ffn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++seed, 0.05f));
+        b.add_f32(p + "hc_ffn_base.weight", {hc_mix}, det(hc_mix, ++seed, 0.1f));
+        b.add_f32(p + "hc_ffn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+        b.add_f32(p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        b.add_f32(p + "ffn_gate_inp.weight", {H, E}, det(H * E, ++seed, 0.2f));
+        b.add_f32(p + "exp_probs_b.bias", {E}, {2.0f, -2.0f});
+        b.add_f32(p + "ffn_gate_exps.weight", {H, F, E}, det(size_t(H) * F * E, ++seed));
+        b.add_f32(p + "ffn_up_exps.weight", {H, F, E}, det(size_t(H) * F * E, ++seed));
+        b.add_f32(p + "ffn_down_exps.weight", {F, H, E}, det(size_t(F) * H * E, ++seed));
+    }
+    const std::string path = dir + "/ds41_oa_grouped.gguf";
+    b.write(path);
+
+    const auto g = gguf_open(path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const std::vector<uint32_t> tokens = {1, 5, 11, 3, 7};
+    const std::vector<int32_t> signed_tokens(tokens.begin(), tokens.end());
+
+    auto read_logits = [](Engine &eng) {
+        std::vector<float> out(eng.vocab());
+        const auto st = cudaMemcpy(out.data(), eng.logits(), out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        if (st != cudaSuccess) throw std::runtime_error(cudaGetErrorString(st));
+        return out;
+    };
+    auto max_diff = [](const std::vector<float> &a, const float *b) {
+        float e = 0.f;
+        for (size_t i = 0; i < a.size(); ++i)
+            e = std::isfinite(a[i]) ? std::max(e, std::abs(a[i] - b[i])) : INFINITY;
+        return e;
+    };
+
+    for (bool quant : {false, true}) {
+        const std::string tag = quant ? "ref" : "fp32";
+        Ds41CpuRef cpu(g, cfg, quant ? Ds41ActQuant::Reference : Ds41ActQuant::None);
+        const auto cpu_all = cpu.forward_sequence(signed_tokens);
+        auto pf = make_ds41_engine(g, cfg, 16, range, {}, 0, quant, 0, nullptr, false);
+        auto dec = make_ds41_engine(g, cfg, 16, range, {}, 0, quant, 0, nullptr, false);
+        pf->spec_begin(tokens, 1, 0);
+        for (uint32_t t = 0; t < tokens.size(); ++t) dec->step(tokens[t], t, t + 1 == tokens.size(), nullptr);
+        const auto pf_lg = read_logits(*pf);
+        const auto dec_lg = read_logits(*dec);
+        const float *cpu_last = cpu_all.data() + (tokens.size() - 1) * cfg.vocab;
+        const float diff_main = max_diff(dec_lg, cpu_last);
+        std::fprintf(stderr, "OA grouped (%s) Q6_K/Q5_K/Q4_K/BF16 T=1 vs CPU ref: max_abs_diff=%.6g\n",
+                     tag.c_str(), diff_main);
+        const float cpu_tol = quant ? 0.1f : 5e-3f;
+        check(diff_main <= cpu_tol, "OA grouped (" + tag + ") Q6_K/Q5_K/Q4_K/BF16 T=1 logits match CPU ref");
+        check(std::max_element(dec_lg.begin(), dec_lg.end()) - dec_lg.begin() ==
+                  std::max_element(cpu_last, cpu_last + cfg.vocab) - cpu_last,
+              "OA grouped (" + tag + ") Q6_K/Q5_K/Q4_K/BF16 greedy token agrees with CPU ref");
+        check(std::memcmp(dec_lg.data(), pf_lg.data(), size_t(cfg.vocab) * sizeof(float)) == 0,
+              "OA grouped (" + tag + ") T=1 decode logits match T>1 prefill bitwise");
+
+        struct TiledGuard {
+            bool prev;
+            TiledGuard() : prev(tqllm_cuda::is_tiled_experts()) {}
+            ~TiledGuard() { tqllm_cuda::set_tiled_experts(prev); }
+        } tiled_guard;
+        tqllm_cuda::set_tiled_experts(true);
+        for (uint32_t t = 0; t < tokens.size(); ++t) dec->step(tokens[t], t, t + 1 == tokens.size(), nullptr);
+        const auto tiled_lg = read_logits(*dec);
+        tqllm_cuda::set_tiled_experts(tiled_guard.prev);
+        check(std::memcmp(tiled_lg.data(), pf_lg.data(), size_t(cfg.vocab) * sizeof(float)) == 0,
+              "OA grouped (" + tag + ") T=1 decode logits stay bitwise identical with set_tiled_experts(true)");
+
+        // Tiny context (ctx=2 < o_groups=4) where chunk * max_width < heads * D: checks input_half sizing and fallback safety.
+        const std::vector<uint32_t> tiny_tokens = {1, 5};
+        auto tiny_pf = make_ds41_engine(g, cfg, 2, range, {}, 0, quant, 0, nullptr, false);
+        auto tiny_dec = make_ds41_engine(g, cfg, 2, range, {}, 0, quant, 0, nullptr, false);
+        tiny_pf->spec_begin(tiny_tokens, 1, 0);
+        tiny_dec->step(tiny_tokens[0], 0, false, nullptr);
+        tiny_dec->step(tiny_tokens[1], 1, true, nullptr);
+        const auto tiny_pf_lg = read_logits(*tiny_pf);
+        const auto tiny_dec_lg = read_logits(*tiny_dec);
+        const float diff_tiny = max_diff(tiny_dec_lg, cpu_all.data() + cfg.vocab);
+        std::fprintf(stderr, "OA grouped (%s) tiny-ctx T=1 vs CPU ref: max_abs_diff=%.6g\n",
+                     tag.c_str(), diff_tiny);
+        check(diff_tiny <= cpu_tol, "OA grouped (" + tag + ") tiny-ctx T=1 matches CPU ref");
+        check(std::memcmp(tiny_dec_lg.data(), tiny_pf_lg.data(), size_t(cfg.vocab) * sizeof(float)) == 0,
+              "OA grouped (" + tag + ") tiny-ctx T=1 matches T=2 prefill bitwise");
+    }
+}
+
 }  // namespace
 
 int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_chunked_prefill_and_sampling(iq_path);
     test_cuda_borrow_and_cancel(iq_path);
+    test_cuda_oa_grouped(std::filesystem::path(iq_path).parent_path().string());
     return g_failures;
 }
