@@ -150,20 +150,30 @@ void Ds41Cuda::project(const Mat &w, const float *input, float *output, int n) {
 }
 
 void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
-                            float *post_out, float *comb_out, int n) {
+                            float *post_out, float *comb_out, int n, bool overlap) {
     ds41_hc_pre(h_in, pre_io, x_out, cfg.hc_mult, cfg.hidden, n, s());
+    const auto mix_stream = overlap ? mhc_stream.get() : s();
+    if (overlap) {
+        // The previous post has produced h and this pre has consumed the lagged pre_io.
+        ds41_check(cudaEventRecord(mhc_ready.get(), s()), "recording mHC input");
+        ds41_check(cudaStreamWaitEvent(mix_stream, mhc_ready.get(), 0), "waiting for mHC input");
+    }
     common::rmsnorm(x_out, w.norm, x_out, nullptr, cfg.hidden, cfg.rms_eps, s(), n);
-    project(w.fn.mat, h_in, mix_out, n);
+    const auto &fn = w.fn.mat;
+    if (overlap)
+        common::mv_f32(static_cast<const float *>(fn.p), h_in, mix_out, fn.rows, fn.cols, n, mix_stream);
+    else
+        project(fn, h_in, mix_out, n);
     ds41_hc_mixes(h_in, mix_out, w.scale, w.base, pre_io, post_out, comb_out, cfg.hc_mult, cfg.hidden,
-                  cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, n, s());
+                  cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, n, mix_stream);
+    if (overlap) {
+        ds41_check(cudaGetLastError(), "launching mHC mixes");
+        ds41_check(cudaEventRecord(mhc_done.get(), mix_stream), "recording mHC mixes");
+    }
 }
 
 void Ds41Cuda::prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n) {
     prepare_into(w, h_in, pre_io, x, mix, post_out, comb_out, n);
-}
-
-void Ds41Cuda::prepare(const Ds41Mhc &w, int n) {
-    prepare_at(w, h, pre, post, comb, n);
 }
 
 void Ds41Cuda::compress_into(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
@@ -593,9 +603,31 @@ uint32_t Ds41Cuda::pick_next_token(uint32_t token_pos, bool need_logits_on_rank0
 
 uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, float *capture,
                            bool is_prefill, bool need_logits_on_rank0, bool client) {
+    require_usable();
     const int H = cfg.hidden, hc = cfg.hc_mult;
+    const bool decode = !is_prefill && n == 1;
     valid = false;
     Ds41CancelGate gate{tp.get(), is_prefill};
+    auto fail = [&]() noexcept {
+        valid = false;
+        cached_tokens.clear();
+        // Ready may be downstream of a peer receive. Signal the split before blocking on either stream.
+        if (tp) tp->shutdown();
+        if (decode) {
+            first_logits_ready = false;
+            const bool drained = drain_streams();
+            unusable = !drained || tp;
+        }
+    };
+    auto sublayer = [&](const Ds41Mhc &mhc, auto compute) {
+        // Only a raw FP32 matvec needs neither the main stream's format scratch nor its BLAS handle.
+        const bool overlap = decode && mhc.raw_f32();
+        prepare_into(mhc, h, pre, x, mix, post, comb, n, overlap);
+        compute();
+        if (overlap) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
+        ds41_hc_post(y, h, post, comb, h_next, hc, H, n, s());
+        std::swap(h, h_next);
+    };
     try {
         if (pos == 0) history.clear();
         if (lo == 0) {
@@ -623,7 +655,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
         } else {
             gate.follow();
             // Hide background refill of borrowed banks behind the upstream rank's forward pass during decode.
-            if (!is_prefill && n == 1) drip_refill_quietly(peer_drip_bytes);
+            if (decode) drip_refill_quietly(peer_drip_bytes);
             relay(incoming, false, pos, n);
             lap(Ds41Prof::relay_wait);
         }
@@ -661,15 +693,9 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                 ds41_engram_apply(h, engram_output, w.engram_gate, hc, H, cfg.rms_eps, n, s());
                 lap(Ds41Prof::embed);
             }
-            prepare(w.attn, n);
-            attention(w, l, pos, n);
-            ds41_hc_post(y, h, post, comb, h_next, hc, H, n, s());
-            std::swap(h, h_next);
+            sublayer(w.attn, [&] { attention(w, l, pos, n); });
             lap(Ds41Prof::attn);
-            prepare(w.ffn, n);
-            moe(w, l, pos, n, is_prefill);
-            ds41_hc_post(y, h, post, comb, h_next, hc, H, n, s());
-            std::swap(h, h_next);
+            sublayer(w.ffn, [&] { moe(w, l, pos, n, is_prefill); });
             lap(Ds41Prof::expert);
             if (capture && l + 1 < cfg.n_layer) {
                 ds41_hc_pre(h, pre, x, hc, H, 1, s());
@@ -682,7 +708,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             relay(outgoing, true, pos, n);
             lap(Ds41Prof::relay_send);
             // Downstream rank is now running its layers; refill empty slots of borrowed banks in parallel.
-            if (!is_prefill && n == 1) drip_refill_quietly(peer_drip_bytes);
+            if (decode) drip_refill_quietly(peer_drip_bytes);
         }
         uint32_t next = 0;
         if (hi == cfg.n_layer && (sample || capture)) {
@@ -702,12 +728,11 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
         valid = true;
         return next;
     } catch (const PrefillCancelled &) {
-        finish_prefill_cancel(gate.broadcast);
+        if (is_prefill) finish_prefill_cancel(gate.broadcast);
+        else fail();
         throw;
     } catch (...) {
-        valid = false;
-        cached_tokens.clear();
-        if (tp) tp->shutdown();
+        fail();
         throw;
     }
 }

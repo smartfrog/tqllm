@@ -19,7 +19,7 @@
 #ifdef DS41_TEST_CUDA
 #include "cuda_runtime.h"
 #include "device_caps.hpp"
-#include "ds41_cuda.hpp"
+#include "ds41_cuda_impl.hpp"
 #include "ds41_split.hpp"
 #include "engine.hpp"
 #include "prefill_observer.hpp"
@@ -1152,6 +1152,55 @@ void test_cuda_parity(const GgufFile &g, const Ds41Config &cfg) {
     }
 }
 
+void test_cuda_mhc_decode(GgufFile g, const Ds41Config &cfg, const std::vector<uint32_t> &ids, size_t budget) {
+    // Alternate FP32/FP32 and FP32/BF16 mHC pairs. Use a different layer's
+    // same-shaped projection so swapping attention and FFN weights is observable.
+    for (int l = 0; l + 1 < cfg.n_layer; l += 2)
+        g.tensors.at("blk." + std::to_string(l) + ".hc_ffn_fn.weight") =
+            g.tensors.at("blk." + std::to_string(l + 1) + ".hc_attn_fn.weight");
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    auto ref = make_ds41_engine(g, cfg, 24, range, {}, budget, false);
+    auto gpu = make_ds41_engine(g, cfg, 24, range, {}, budget, false);
+    auto &serial = static_cast<Ds41Cuda &>(*ref);
+    auto &decode = static_cast<Ds41Cuda &>(*gpu);
+
+    // Trigger the host width guard after attention mHC prepare but before post.
+    // Layer 2 follows two routed layers and has no pending Engram upload.
+    decode.prefill_state({ids[0], ids[1]}, 0);
+    check(decode.prefix_reuse(0, ids) == 2, "mHC prefix available before fault");
+    auto &qa = decode.local.at(2).qa.mat;
+    if (!qa.fmt) throw std::logic_error("expected BF16 QA for the projection guard");
+    const int cols = qa.cols;
+    qa.cols = int(decode.input_half_elems) + 1;
+    bool guarded = false;
+    try {
+        decode.step(ids[2], 2, false, nullptr);
+    } catch (const std::runtime_error &e) {
+        if (std::string(e.what()).find("projection width exceeds input_half buffer") == std::string::npos) throw;
+        guarded = true;
+    }
+    qa.cols = cols;
+    check(guarded && decode.prefix_reuse(0, ids) == 0, "failed mHC decode invalidates the prefix");
+    check_throws([&] { decode.step(ids[2], 2, false, nullptr); }, "failed mHC decode requires restart");
+
+    // One-token prefill is the serial oracle. Capture reads each layer's
+    // carried pre; also run without intermediate copies that could mask a race.
+    auto exact = [](const std::vector<float> &a, const std::vector<float> &b) {
+        return a.size() == b.size() && std::all_of(a.begin(), a.end(), [](float v) { return std::isfinite(v); }) &&
+               std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    for (uint32_t p = 0; p < ids.size(); ++p) {
+        std::vector<float> want(size_t(cfg.n_layer) * cfg.hidden, NAN), got = want;
+        const bool capture = p % 2 == 0;
+        // Restart on the same buffers before doing any work on the reference.
+        const auto next = decode.step(ids[p], p, true, capture ? got.data() : nullptr);
+        const auto token = serial.forward(&ids[p], int(p), 1, true, want.data(), /*is_prefill=*/true);
+        const auto pos = " at position " + std::to_string(p);
+        if (capture) check(exact(want, got), "mHC hidden bits" + pos);
+        check(next == token && exact(gpu_logits(serial), gpu_logits(decode)), "mHC token and logits" + pos);
+    }
+}
+
 std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier) {
     const std::string iq_path = write_2shard_ds41_fixture<true>(dir, multiplier);
     const auto g = gguf_open(iq_path);
@@ -1222,6 +1271,7 @@ std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier
     {
         const auto gb = gguf_open(write_2shard_ds41_fixture<true, false, true>(dir, multiplier));
         const auto cfgb = ds41_parse_config(gb);
+        test_cuda_mhc_decode(gb, cfgb, ids, cfgb.n_layer * cfgb.n_experts_used * one_slot);
         std::vector<uint32_t> long320(320);
         for (size_t i = 0; i < long320.size(); ++i) long320[i] = uint32_t((i * 11 + i / 7 + 1) % cfgb.vocab);
         auto lm = make_ds41_engine(gb, cfgb, 640, range, {}, cfgb.n_layer * cfgb.n_experts_used * one_slot, false);

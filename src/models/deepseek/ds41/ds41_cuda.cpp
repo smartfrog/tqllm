@@ -43,6 +43,7 @@ void Ds41Cuda::set_penalties(float repeat, float frequency) {
 // Between requests: refill the lent banks for at most kDs41IdleDrainMs (the server holds the generation lock meanwhile,
 // so a request arriving now waits at most that long); what is left drips in during the next decode.
 void Ds41Cuda::drain_idle() {
+    if (unusable) return;
     const auto start = Clock::now();
     while (drip_refill_quietly(peer_drip_bytes) > 0 &&
            elapsed_us(start, Clock::now()) < uint64_t(kDs41IdleDrainMs) * 1000) {}
@@ -58,6 +59,7 @@ uint32_t Ds41Cuda::prefill_chunk(const uint32_t *ids, int index, int pos, int n,
 }
 
 void Ds41Cuda::validate(const uint32_t *ids, uint32_t pos, size_t n) const {
+    require_usable();
     if (pos > capacity || n > capacity - pos)
         throw std::invalid_argument("deepseek41: tokens exceed context capacity");
     if (pos && (!valid || pos != position))
@@ -200,6 +202,7 @@ bool Ds41Cuda::spec_prefill_step() { return prefill_step(/*defer_hook_error=*/fa
 
 bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     if (!pf_session.active) return false;
+    require_usable();
     const size_t total = pf_session.fresh;
     const uint32_t resume = pf_session.resume;
     const uint32_t full_total = uint32_t(pf_session.prompt.size());

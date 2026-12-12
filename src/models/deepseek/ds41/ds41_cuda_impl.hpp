@@ -50,6 +50,7 @@ struct Ds41Matrix {
 struct Ds41Mhc {
     Ds41Matrix fn;
     const float *norm, *scale, *base;
+    bool raw_f32() const { return !fn.mat.fmt && fn.mat.type == GGML_F32; }
 };
 
 struct Ds41Layer {
@@ -224,6 +225,10 @@ struct Ds41Cuda final : Engine {
     uint32_t eos_id = 0, position = 0, pending_token = 0, generation_limit = 0;
     uint32_t swa_retained_from = 0;
     bool valid = true, ignore_eos = false, first_logits_ready = false, full_logits_ = false;
+    bool unusable = false;  // Unlike an invalid prefix, this also prevents restarting at position zero.
+    void require_usable() const {
+        if (unusable) throw std::runtime_error("deepseek41: cannot restart after a failed stream drain or split shutdown");
+    }
     SamplingParams samp{};
     std::vector<uint32_t> generated;
     std::vector<uint32_t> cached_tokens;
@@ -239,11 +244,11 @@ struct Ds41Cuda final : Engine {
     struct StreamFree { void operator()(cudaStream_t s) const { cudaStreamDestroy(s); } };
     struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream;
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> miss_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     cudaStream_t s() const { return stream.get(); }
+    bool drain_streams() noexcept;
     std::vector<Ds41Allocation> memory;
     std::vector<Ds41HostAllocation> host_memory;
     std::unique_ptr<KvMemory> kv_memory;
@@ -303,9 +308,8 @@ struct Ds41Cuda final : Engine {
     void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized);
     void project(const Mat &w, const float *input, float *output, int n);
     void prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
-                      float *post_out, float *comb_out, int n);
+                      float *post_out, float *comb_out, int n, bool overlap = false);
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
-    void prepare(const Ds41Mhc &w, int n);
     void compress_into(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
                        const float *x_in, float *vals, float *gates, float *lat, float *ik_out);
     void compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n);

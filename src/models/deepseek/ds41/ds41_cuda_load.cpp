@@ -96,15 +96,19 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
       index_group(std::min(chunk, kDs41IndexGroup)) {
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
-    cudaStream_t new_stream = nullptr;
-    ds41_check(cudaStreamCreateWithFlags(&new_stream, cudaStreamNonBlocking), "creating CUDA stream");
-    stream.reset(new_stream);
-    cudaStream_t new_miss_stream = nullptr;
-    ds41_check(cudaStreamCreateWithFlags(&new_miss_stream, cudaStreamNonBlocking), "creating expert miss CUDA stream");
-    miss_stream.reset(new_miss_stream);
-    cudaEvent_t new_route_ev = nullptr;
-    ds41_check(cudaEventCreateWithFlags(&new_route_ev, cudaEventDisableTiming), "creating router CUDA event");
-    route_ev.reset(new_route_ev);
+    auto make_stream = [](auto &owner, const char *what) {
+        cudaStream_t st = nullptr;
+        ds41_check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), what);
+        owner.reset(st);
+    };
+    auto make_event = [](auto &owner, const char *what) {
+        cudaEvent_t ev = nullptr;
+        ds41_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), what);
+        owner.reset(ev);
+    };
+    make_stream(stream, "creating CUDA stream");
+    make_stream(miss_stream, "creating expert miss CUDA stream");
+    make_event(route_ev, "creating router CUDA event");
     cublasHandle_t new_blas = nullptr;
     if (cublasCreate(&new_blas) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("deepseek41: creating cuBLAS handle failed");
@@ -112,6 +116,11 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     if (cublasSetStream(blas.get(), s()) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("deepseek41: binding cuBLAS stream failed");
     load_weights(g);
+    if (std::any_of(local.begin(), local.end(), [](const Ds41Layer &w) { return w.attn.raw_f32() || w.ffn.raw_f32(); })) {
+        make_stream(mhc_stream, "creating mHC CUDA stream");
+        make_event(mhc_ready, "creating mHC ready event");
+        make_event(mhc_done, "creating mHC done event");
+    }
     allocate_state();
     decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
     setup_experts(g, expert_budget, keep_free);
@@ -122,8 +131,18 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                      tp ? tp->rank() : -1);
 }
 
+bool Ds41Cuda::drain_streams() noexcept {
+    // A failed launch/record/wait can leave the side stream outside the main stream's fence.
+    const auto main = cudaStreamSynchronize(s());
+    const auto side = mhc_stream ? cudaStreamSynchronize(mhc_stream.get()) : cudaSuccess;
+    if (main == cudaSuccess && side == cudaSuccess) return true;
+    std::fprintf(stderr, "deepseek41: stream drain failed (main: %s, mHC: %s)\n",
+                 cudaGetErrorString(main), cudaGetErrorString(side));
+    return false;
+}
+
 Ds41Cuda::~Ds41Cuda() {
-    if (stream) cudaStreamSynchronize(stream.get());
+    drain_streams();
     if (bank && miss_stream) bank->release_miss_stream(miss_stream.get());
 }
 
