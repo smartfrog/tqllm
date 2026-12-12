@@ -27,6 +27,9 @@ void set_expert_mt(int fmt, int mt) {
     g_expert_mt[fmt] = mt;
 }
 
+// host copy of c_tiled_experts (defined early so k_expert_matvec / k_expert_matvec2 can forward it)
+static bool g_tiled_experts = false;
+
 void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
                      __nv_bfloat16 * y, int rows, int cols, const int * ids, int n, int topk,
                      bool per_expert_input, cudaStream_t stream) {
@@ -36,6 +39,8 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     if (!w || !aux || !x || !y || !ids || rows <= 0 || cols <= 0 ||
         cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec: invalid shape");
+    if (n == 1 && k_iq_vec_matvec(fmt, w, aux, x, y, rows, cols, ids, topk, per_expert_input, g_tiled_experts, stream))
+        return;
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk));
     const auto * scales = static_cast<const __half2 *>(aux);
     // Whole u4h family, not just K4/K5/K6: GROUPED is an indexing change in the same
@@ -98,7 +103,6 @@ void set_dedup_mt(int fmt, int paired_mt, int single_mt) {
 // the decode dedup kernel of quant_u4h_dedup.inc (IQ3_XXS, IQ2_S; the same bits as u4h_matvec_k) for tiled expert banks
 // (the layout it was measured on: untiled IQ3_XXS ran 4-10 % slower): on unless calibrate_dedup_pf timed it slower on this GPU
 // or set_dedup_fast turned it off
-static bool g_tiled_experts = false;  // host copy of c_tiled_experts
 static bool g_dedup_fast_off[32] = {};
 void set_dedup_fast(int fmt, bool on) { if (fmt >= 0 && fmt < 32) g_dedup_fast_off[fmt] = !on; }
 bool dedup_fast_enabled(int fmt) { return fmt >= 0 && fmt < 32 && dedup_fast_fmt(fmt) && !g_dedup_fast_off[fmt]; }
@@ -190,6 +194,8 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
     if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || cols <= 0 ||
         cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec2: invalid shape");
+    if (n == 1 && k_iq_vec_matvec2(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, topk, g_tiled_experts, stream))
+        return;
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 2u);
     const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
 #define TQ_PAIR(F) u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 1, nullptr, 0, ids, topk, false, wb, sb, yb)

@@ -39,51 +39,91 @@ __device__ __forceinline__ int block_excl_scan_256(int flag, int * warp_totals, 
 }
 
 // Exact 4x8-bit MSB radix threshold selection for top-K largest floats in arr[0..N-1] (blockDim.x == 256).
+// Uses warp-aggregated __match_any_sync histogramming, parallel 8-warp descending scan, and exact early-exit
+// when the chosen bin contains exactly the remaining K elements (bitwise identical to running all 4 passes).
 // Outputs thresh (sortable u32 of K-th largest) and eq_take (how many ties at thresh to take, lower index first).
 __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t * hist,
                                      uint32_t & thresh_out, int & eq_take_out) {
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_mask;
+    __shared__ uint32_t s_warp[8];
     __shared__ int s_rem;
     __shared__ int s_gt;
-    if (threadIdx.x == 0) {
+    __shared__ int s_done;
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (tid == 0) {
         s_prefix = 0u;
         s_mask = 0u;
         s_rem = K;
         s_gt = 0;
+        s_done = 0;
     }
     __syncthreads();
 
     for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[threadIdx.x] = 0u;
+        hist[tid] = 0u;
         __syncthreads();
         const uint32_t pref = s_prefix;
         const uint32_t msk = s_mask;
-        for (int k = threadIdx.x; k < N; k += 256) {
-            const uint32_t u = float_to_sortable_u32(arr[k]);
-            if ((u & msk) == pref) atomicAdd(&hist[(u >> shift) & 0xFFu], 1u);
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            int rem = s_rem;
-            int gt = s_gt;
-            uint32_t chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
-                const int cnt = int(hist[b]);
-                if (rem > cnt) {
-                    rem -= cnt;
-                    gt += cnt;
-                } else {
-                    chosen = uint32_t(b);
-                    break;
+        for (int base = 0; base < N; base += 256) {
+            const int k = base + tid;
+            bool active = false;
+            uint32_t bin = 0u;
+            if (k < N) {
+                const uint32_t u = float_to_sortable_u32(arr[k]);
+                if ((u & msk) == pref) {
+                    active = true;
+                    bin = (u >> shift) & 0xFFu;
                 }
             }
-            s_prefix |= (chosen << shift);
-            s_mask |= (0xFFu << shift);
-            s_rem = rem;
-            s_gt = gt;
+            const unsigned act_mask = __ballot_sync(0xffffffffu, active);
+            if (active) {
+                const unsigned peer = __match_any_sync(act_mask, bin);
+                if (lane == __ffs(peer) - 1) atomicAdd(&hist[bin], uint32_t(__popc(peer)));
+            }
         }
         __syncthreads();
+
+        // Parallel 8-warp descending suffix scan over hist[255..0]: thread `tid` owns bin `b = 255 - tid`.
+        const int b = 255 - tid;
+        const uint32_t v = hist[b];
+        uint32_t scan = v;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xffffffffu, scan, o);
+            if (lane >= o) scan += up;
+        }
+        if (lane == 31) s_warp[warp] = scan;
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t wv = lane < 8 ? s_warp[lane] : 0u;
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xffffffffu, wv, o);
+                if (lane >= o) wv += up;
+            }
+            if (lane < 8) s_warp[lane] = wv;
+        }
+        __syncthreads();
+
+        const uint32_t woff = warp > 0 ? s_warp[warp - 1] : 0u;
+        const uint32_t incl = woff + scan;
+        const uint32_t excl = incl - v;
+        const int rem = s_rem;
+        if (excl < uint32_t(rem) && incl >= uint32_t(rem)) {
+            const uint32_t pref_new = pref | (uint32_t(b) << shift);
+            const int new_gt = s_gt + int(excl);
+            const int new_rem = rem - int(excl);
+            s_prefix = pref_new;
+            s_mask = msk | (0xFFu << shift);
+            s_gt = new_gt;
+            s_rem = new_rem;
+            if (int(v) == new_rem) s_done = 1;
+        }
+        __syncthreads();
+        if (s_done) break;
     }
     thresh_out = s_prefix;
     eq_take_out = K - s_gt;

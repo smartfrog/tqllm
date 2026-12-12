@@ -29,51 +29,50 @@ __device__ __forceinline__ double block_sum_f64(double v, double * red) {
 }
 
 __device__ __forceinline__ float round_e4m3fn_dev(float x) {
-    if (!isfinite(x)) return x;
-    const float ax = fminf(fabsf(x), 448.0f);
-    float best = 0.0f;
-    if (ax >= ldexpf(1.0f, -6)) {
-        int exp = 0;
-        (void)frexpf(ax, &exp);
-        const int e = exp - 1;
-        const float q = rintf(ldexpf(ax, 3 - e));
-        best = fminf(ldexpf(q, e - 3), 448.0f);
-    } else {
-        const float q = rintf(ldexpf(ax, 9));
-        best = ldexpf(q, -9);
+    const uint32_t u = __float_as_uint(x);
+    const uint32_t au = u & 0x7FFFFFFFu;
+    if (__builtin_expect(au >= 0x7F800000u, 0)) return x;  // NaN / Inf
+    const uint32_t sign = u & 0x80000000u;
+    if (au >= 0x43E00000u) return __uint_as_float(sign | 0x43E00000u);  // clamp to +-448.0f
+    if (au >= 0x3C800000u) {
+        // Normal E4M3 range [2^-6, 448): round mantissa to 3 bits (ties-to-even); carry increments exponent cleanly.
+        uint32_t rounded = (au + 0x0007FFFFu + ((au >> 20) & 1u)) & 0xFFF00000u;
+        if (rounded > 0x43E00000u) rounded = 0x43E00000u;
+        return __uint_as_float(sign | rounded);
     }
-    return copysignf(best, x);
+    const float best = rintf(__uint_as_float(au) * 512.0f) * 0.001953125f;
+    return __uint_as_float(sign | __float_as_uint(best));
+}
+
+// Exact E8M0 power-of-2 ceiling scale s = 2^ceil(log2(q)) and exact reciprocal inv_s = 1/s
+// for finite positive normal floats q in [2^-126, 2^126) (covers every finite amax in FP8/FP4 quantization).
+__device__ __forceinline__ void ceil_pow2_scale_inv(float q, float & s, float & inv_s) {
+    const uint32_t qu = __float_as_uint(q);
+    if (__builtin_expect(qu >= 0x00800000u && qu < 0x7E800000u, 1)) {
+        const uint32_t su = (qu + 0x007FFFFFu) & 0x7F800000u;
+        s = __uint_as_float(su);
+        inv_s = __uint_as_float(0x7F000000u - su);
+    } else {
+        s = exp2f(ceilf(log2f(q)));
+        inv_s = 1.0f / s;
+    }
+}
+
+// Branchless nearest-even E2M1 magnitude index for a = |x| on {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
+__device__ __forceinline__ int e2m1_idx_dev(float a) {
+    return int(a > 0.25f) + int(a >= 0.75f) + int(a > 1.25f) + int(a >= 1.75f) +
+           int(a > 2.50f) + int(a >= 3.50f) + int(a > 5.00f);
 }
 
 __device__ __forceinline__ float round_e2m1_dev(float x) {
     static constexpr float kGrid[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const float a = fabsf(x);
-    int best = 0;
-    float best_d = fabsf(a - kGrid[0]);
-    for (int i = 1; i < 8; ++i) {
-        const float d = fabsf(a - kGrid[i]);
-        if (d < best_d || (d == best_d && (best & 1) == 1)) {
-            best = i;
-            best_d = d;
-        }
-    }
-    return copysignf(kGrid[best], x);
+    return copysignf(kGrid[e2m1_idx_dev(fabsf(x))], x);
 }
 
 __device__ __forceinline__ uint8_t encode_e2m1_dev(float x) {
-    static constexpr float kGrid[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const float a = fabsf(x);
-    int best = 0;
-    float best_d = fabsf(a - kGrid[0]);
-    for (int i = 1; i < 8; ++i) {
-        const float d = fabsf(a - kGrid[i]);
-        if (d < best_d || (d == best_d && (best & 1) == 1)) {
-            best = i;
-            best_d = d;
-        }
-    }
+    const uint32_t best = uint32_t(e2m1_idx_dev(fabsf(x)));
     const uint32_t sign = (__float_as_uint(x) >> 31) & 1u;
-    return uint8_t((sign << 3) | uint32_t(best));
+    return uint8_t((sign << 3) | best);
 }
 
 __device__ __forceinline__ uint8_t encode_e4m3_pos_dev(float s) {
@@ -110,6 +109,38 @@ __global__ void k_hc_pre(const float * h, const float * pre, float * out, int hc
     float acc = 0.0f;
     for (int s = 0; s < hc; ++s) acc += pt[s] * ht[size_t(s) * H];
     out[idx] = acc;
+}
+
+template <int HC>
+__global__ void k_hc_pre_f4(const float4 * h, const float * __restrict__ pre, float4 * out, int hc_in, int H4) {
+    const int d4 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (d4 >= H4) return;
+    const int t = int(blockIdx.y);
+    const int hc = HC > 0 ? HC : hc_in;
+    const float * pt = pre + size_t(t) * size_t(hc);
+    const float4 * ht = h + size_t(t) * size_t(hc) * size_t(H4) + size_t(d4);
+    float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+    if constexpr (HC > 0) {
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            const float ps = pt[s];
+            const float4 v = ht[size_t(s) * size_t(H4)];
+            ax += ps * v.x;
+            ay += ps * v.y;
+            az += ps * v.z;
+            aw += ps * v.w;
+        }
+    } else {
+        for (int s = 0; s < hc; ++s) {
+            const float ps = pt[s];
+            const float4 v = ht[size_t(s) * size_t(H4)];
+            ax += ps * v.x;
+            ay += ps * v.y;
+            az += ps * v.z;
+            aw += ps * v.w;
+        }
+    }
+    out[size_t(t) * size_t(H4) + size_t(d4)] = make_float4(ax, ay, az, aw);
 }
 
 constexpr unsigned kHc4Mask = 0xffffu;
@@ -250,6 +281,36 @@ __global__ void k_hc_post_fixed(const float * y, const float * res, const float 
     }
 }
 
+template <int HC>
+__global__ void k_hc_post_fixed_f4(const float4 * y, const float4 * res, const float * __restrict__ post,
+                                   const float * __restrict__ comb, float4 * out, int H4) {
+    const int d4 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (d4 >= H4) return;
+    const int t = int(blockIdx.y);
+    const float4 yd = y[size_t(t) * size_t(H4) + size_t(d4)];
+    const float * pt = post + size_t(t) * HC;
+    const float * ct = comb + size_t(t) * HC * HC;
+    const float4 * rt = res + size_t(t) * HC * size_t(H4) + size_t(d4);
+    float4 rv[HC];
+#pragma unroll
+    for (int r = 0; r < HC; ++r) rv[r] = rt[size_t(r) * size_t(H4)];
+    float4 * ot = out + size_t(t) * HC * size_t(H4) + size_t(d4);
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float pc = pt[c];
+        float ax = pc * yd.x, ay = pc * yd.y, az = pc * yd.z, aw = pc * yd.w;
+#pragma unroll
+        for (int r = 0; r < HC; ++r) {
+            const float cr = ct[r * HC + c];
+            ax += cr * rv[r].x;
+            ay += cr * rv[r].y;
+            az += cr * rv[r].z;
+            aw += cr * rv[r].w;
+        }
+        ot[size_t(c) * size_t(H4)] = make_float4(ax, ay, az, aw);
+    }
+}
+
 __global__ void k_hc_post_gen(const float * y, const float * res, const float * post, const float * comb,
                               float * out, int hc, int H, int T) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -298,10 +359,12 @@ __global__ void k_fp8_round(float * data, size_t total_blocks) {
     float * p = data + b * 32;
     const float x = p[lane];
     float amax = fabsf(x);
+#pragma unroll
     for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     amax = fmaxf(amax, 1e-4f);
-    const float s = exp2f(ceilf(log2f(amax / 448.0f)));
-    p[lane] = round_e4m3fn_dev(fminf(fmaxf(x / s, -448.0f), 448.0f)) * s;
+    float s = 0.0f, inv_s = 0.0f;
+    ceil_pow2_scale_inv(amax / 448.0f, s, inv_s);
+    p[lane] = round_e4m3fn_dev(fminf(fmaxf(x * inv_s, -448.0f), 448.0f)) * s;
 }
 
 __global__ void k_fp8_round_to_half(const float * __restrict__ in, __half * __restrict__ out, size_t total_blocks) {
@@ -311,10 +374,12 @@ __global__ void k_fp8_round_to_half(const float * __restrict__ in, __half * __re
     const size_t idx = b * 32 + size_t(lane);
     const float x = in[idx];
     float amax = fabsf(x);
+#pragma unroll
     for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     amax = fmaxf(amax, 1e-4f);
-    const float s = exp2f(ceilf(log2f(amax / 448.0f)));
-    out[idx] = __float2half_rn(round_e4m3fn_dev(fminf(fmaxf(x / s, -448.0f), 448.0f)) * s);
+    float s = 0.0f, inv_s = 0.0f;
+    ceil_pow2_scale_inv(amax / 448.0f, s, inv_s);
+    out[idx] = __float2half_rn(round_e4m3fn_dev(fminf(fmaxf(x * inv_s, -448.0f), 448.0f)) * s);
 }
 
 __global__ void k_fp4_round(float * data, size_t total_blocks, int blk, bool e4m3_scale) {
@@ -330,10 +395,16 @@ __global__ void k_fp4_round(float * data, size_t total_blocks, int blk, bool e4m
     const float x = p[off];
     float amax = fabsf(x);
     for (int o = blk >> 1; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(active, amax, o, blk));
-    const float s = e4m3_scale
-                        ? round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f)
-                        : exp2f(ceilf(log2f(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f)));
-    p[off] = round_e2m1_dev(fminf(fmaxf(x / s, -6.0f), 6.0f)) * s;
+    float s = 0.0f, scaled = 0.0f;
+    if (e4m3_scale) {
+        s = round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f);
+        scaled = x / s;
+    } else {
+        float inv_s = 0.0f;
+        ceil_pow2_scale_inv(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f, s, inv_s);
+        scaled = x * inv_s;
+    }
+    p[off] = round_e2m1_dev(fminf(fmaxf(scaled, -6.0f), 6.0f)) * s;
 }
 
 template <int BLK, bool E4M3>
@@ -357,11 +428,17 @@ __global__ void k_fp4_pack_rows(const float * __restrict__ src, uint8_t * __rest
     #pragma unroll
     for (int o = BLK >> 1; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(active, amax, o, BLK));
 
-    const float s = E4M3
-                        ? round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f)
-                        : exp2f(ceilf(log2f(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f)));
+    float s = 0.0f, scaled = 0.0f;
+    if constexpr (E4M3) {
+        s = round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f);
+        scaled = x / s;
+    } else {
+        float inv_s = 0.0f;
+        ceil_pow2_scale_inv(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f, s, inv_s);
+        scaled = x * inv_s;
+    }
     const uint8_t scale_byte = E4M3 ? encode_e4m3_pos_dev(s) : uint8_t(__float_as_uint(s) >> 23);
-    const uint32_t code = encode_e2m1_dev(fminf(fmaxf(x / s, -6.0f), 6.0f));
+    const uint32_t code = encode_e2m1_dev(fminf(fmaxf(scaled, -6.0f), 6.0f));
     const uint32_t hi_code = __shfl_down_sync(active, code, 1, BLK);
 
     const size_t row_bytes = ds41_fp4_row_bytes(dim, BLK);
@@ -509,7 +586,23 @@ void ds41_broadcast_embed(const float * src, float * dst, int hc, int H, int T, 
 
 void ds41_hc_pre(const float * h, const float * pre, float * out, int hc, int H, int T, cudaStream_t s) {
     const size_t n = size_t(T) * H;
-    if (!n) return;
+    if (!n || hc <= 0) return;
+    if (T <= 65535 && (H & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(h) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+        const int H4 = H >> 2;
+        const size_t n4 = size_t(T) * size_t(H4);
+        const unsigned blk = n4 <= 16384u ? 64u : 256u;
+        const dim3 grd(unsigned((size_t(H4) + blk - 1u) / blk), unsigned(T));
+        if (hc == 4) {
+            k_hc_pre_f4<4><<<grd, blk, 0, s>>>(reinterpret_cast<const float4 *>(h), pre,
+                                               reinterpret_cast<float4 *>(out), 4, H4);
+        } else {
+            k_hc_pre_f4<0><<<grd, blk, 0, s>>>(reinterpret_cast<const float4 *>(h), pre,
+                                               reinterpret_cast<float4 *>(out), hc, H4);
+        }
+        return;
+    }
     k_hc_pre<<<unsigned((n + 255) / 256), 256, 0, s>>>(h, pre, out, hc, H, T);
 }
 
@@ -532,6 +625,19 @@ void ds41_hc_post(const float * y, const float * res, const float * post, const 
     const size_t n = size_t(T) * size_t(H);
     if (!n || hc <= 0) return;
     if (hc > kMaxHc) throw std::runtime_error("ds41_hc_post: hc out of range");
+    if (hc == 4 && T <= 65535 && (H & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(y) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(res) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+        const int H4 = H >> 2;
+        const size_t n4 = size_t(T) * size_t(H4);
+        const unsigned blk = n4 <= 16384u ? 64u : 256u;
+        const dim3 grd(unsigned((size_t(H4) + blk - 1u) / blk), unsigned(T));
+        k_hc_post_fixed_f4<4><<<grd, blk, 0, s>>>(reinterpret_cast<const float4 *>(y),
+                                                  reinterpret_cast<const float4 *>(res),
+                                                  post, comb, reinterpret_cast<float4 *>(out), H4);
+        return;
+    }
     const unsigned blk = n <= 16384u ? 64u : 256u;
     const unsigned grd = unsigned((n + blk - 1u) / blk);
     if (hc == 4) {
