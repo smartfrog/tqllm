@@ -94,6 +94,8 @@ public:
     void set_async_batch_source(AsyncBatchSource);
     // Opt in for the DS41 raw GGUF source: overlap CPU load_into() with H2D on the bound miss stream.
     void set_loader_miss_pipeline(bool enabled);
+    // Opt in for 16-row x 4-block lane-contiguous tiled bank layout on loader/GPU-repack paths.
+    void set_tiled_experts(bool enabled);
     // Opt in for dual-timescale scan-resistant victim policy (ARC-Heat, expert_heat_policy.hpp).
     void set_adaptive_heat(bool enabled);
     std::vector<float> begin_prefill_window(int layer, const std::vector<int> & tail_counts,

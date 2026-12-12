@@ -4,6 +4,7 @@
 #include "expert_bank_plan.hpp"
 #include "expert_heat_policy.hpp"
 #include "moe_kernels.cuh"
+#include "quant_kernels.cuh"
 #include "udq_gpu_repack.cuh"
 #include "debug.hpp"
 #include "device_free_cuda.hpp"
@@ -157,7 +158,14 @@ struct MixedExpertCache::State {
     char * staging_alt = nullptr; size_t staging_alt_bytes = 0;
     cudaEvent_t staging_ready = nullptr, staging_alt_ready = nullptr, staging_join = nullptr;
     bool staged_misses = false;
-    bool pipeline_loader_misses = false, repack_pool_unavailable = false;
+    bool pipeline_loader_misses = false, repack_pool_unavailable = false, tiled_experts = false;
+    static void tile_buf_if(bool on, const WeightFormat * wf, char * dst, size_t bytes, int rows, int cols) {
+        if (!on || (rows & 15) || (cols & 127)) return;
+        const int bpb = tqllm_cuda::tiled_block_bytes(wf->expert_kernel_id());
+        if (bpb <= 0) return;
+        std::vector<char> tmp(dst, dst + bytes);
+        tqllm_cuda::tile_expert_rows(tmp.data(), dst, rows, cols, bpb);
+    }
     bool loader_drip = false;  // set_loader_drip: drip_refill also serves a GGUF loader source (DS41)
     std::unique_ptr<CpuPool> repack_pool;  // persistent workers for loader repacks (no per-wave thread spawn)
     CpuPool * start_repack_pool() {
@@ -886,6 +894,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             }
             if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type)
                 throw std::invalid_argument("mixed cache: per-expert runtime format changed");
+            State::tile_buf_if(s.tiled_experts, m.fmt, const_cast<char *>(static_cast<const char *>(m.p)), stride, rows, cols);
             repacked[k].p[size_t(p)] = m.p; repacked[k].aux[size_t(p)] = m.aux;
         };
         if (auto * pool = all_load_into ? s.start_repack_pool() : nullptr) {
@@ -902,7 +911,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             const int rows = p == 2 ? s.hidden : s.ff;
             const auto & payload = incoming[0].payload[p];
             if (!expert_weight_format(payload.type)->has_row_split_load_into() ||
-                rows < 2 || (rows % 2) != 0 ||
+                rows < 2 || (rows % 2) != 0 || (s.tiled_experts && (rows % 32) != 0) ||
                 (payload.bytes.size % 2) != 0 ||
                 (bank->stride[p] % 2) != 0 ||
                 (bank->aux_stride[p] % 2) != 0) {
@@ -930,6 +939,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 throw std::logic_error("mixed cache: load_into refused matching bank layout");
             if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type || m.p != dst_p || m.aux != dst_aux)
                 throw std::invalid_argument("mixed cache: per-expert runtime format changed");
+            State::tile_buf_if(s.tiled_experts, m.fmt, dst_p, half_w, rows, cols);
             repacked[0].p[size_t(p)] = m.p; repacked[0].aux[size_t(p)] = m.aux;
         });
     };
@@ -1116,11 +1126,13 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             tqllm_cuda::UdqSplitJob job{};
             for (int p = 0; p < 3; ++p) {
                 const auto & destination = bank->matrices[p];
+                const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
+                const bool ptiled = s.tiled_experts && (rows % 16) == 0 && (cols % 128) == 0;
                 job.plane[p] = {
                     s.raw_repack.dev[slot_h] + gpu_raw_off[size_t(p)],
                     static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p],
                     static_cast<char *>(const_cast<void *>(destination.aux)) + size_t(target) * bank->aux_stride[p],
-                    gpu_repack_blocks[size_t(p)], gpu_repack_kind[size_t(p)],
+                    gpu_repack_blocks[size_t(p)], gpu_repack_kind[size_t(p)], cols / 256, ptiled,
                 };
             }
             checked(s.raw_repack.submit_slot(slot_h, gpu_raw_slot_bytes, up, job));
@@ -1201,6 +1213,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 std::vector<char>(payload[p].bytes.data, payload[p].bytes.data + payload[p].bytes.size), rows, cols, stage, nullptr);
             const auto & destination = bank->matrices[p];
             if (m.fmt != destination.fmt || m.type != destination.type) throw std::invalid_argument("mixed cache: per-expert runtime format changed");
+            State::tile_buf_if(s.tiled_experts, m.fmt, const_cast<char *>(static_cast<const char *>(m.p)), bank->stride[p], rows, cols);
             checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p],
                                     m.p, bank->stride[p], cudaMemcpyHostToDevice, s.stream));
             used_staging_stream = true;
@@ -1650,6 +1663,7 @@ bool MixedExpertCache::full_bank(int layer, std::vector<int> & slot_of) const {
 void MixedExpertCache::set_batch_source(BatchSource source) { state_->batch_source = std::move(source); }
 void MixedExpertCache::set_async_batch_source(AsyncBatchSource source) { state_->async_batch_source = std::move(source); }
 void MixedExpertCache::set_loader_miss_pipeline(bool enabled) { state_->pipeline_loader_misses = enabled && !state_->repack_pool_unavailable; }
+void MixedExpertCache::set_tiled_experts(bool enabled) { state_->tiled_experts = enabled; }
 void MixedExpertCache::set_adaptive_heat(bool enabled) {
     auto & s = *state_; if (enabled && s.policy.layers != s.layers) s.policy.init(s.layers, s.experts); s.adaptive_heat = enabled;
 }

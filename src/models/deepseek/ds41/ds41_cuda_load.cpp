@@ -173,6 +173,18 @@ Ds41Cuda::~Ds41Cuda() {
     }
 }
 
+void Ds41Cuda::TiledExpertsGuard::set(bool on) {
+    if (!active) {
+        prev = tqllm_cuda::is_tiled_experts();
+        active = true;
+    }
+    tqllm_cuda::set_tiled_experts(on);
+}
+
+Ds41Cuda::TiledExpertsGuard::~TiledExpertsGuard() {
+    if (active) tqllm_cuda::set_tiled_experts(prev);
+}
+
 void Ds41Cuda::load_weights(const GgufFile &g) {
     const auto put = [this](const void *data, size_t bytes) { return upload(data, bytes); };
     auto vector = [&](const std::string &name) {
@@ -314,31 +326,38 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         const WeightFormat *wf = nullptr;
         int rows = 0, cols = 0;
         size_t stride = 0, aux_stride = 0;
+        int tile_bpb = 0;
     };
     std::vector<std::array<TierProj, 3>> tier_projs(local.size());
     bool tier_ok = slot_total >= (size_t(1) << 20);
+    bool all_banked_tileable = has_mma_m16n8() && (cfg.hidden % 128) == 0 && (cfg.ff_exp % 128) == 0;
     size_t max_slot_b = 0, total_all_experts_b = 0;
+    double rank_tier_weight = 0.0;
     for (int l = lo; l < hi; ++l) {
         const int ll = l - lo;
         const size_t sb = slot_bytes[size_t(ll)];
         if (!sb) continue;
         max_slot_b = std::max(max_slot_b, sb);
         total_all_experts_b += sb * size_t(cfg.n_experts);
-        if (!tier_ok) continue;
+        rank_tier_weight += double(sb) * double(sb);
         const std::string prefix = "blk." + std::to_string(l) + ".";
         for (int p = 0; p < 3; ++p) {
             const std::string tname = prefix + kGlmExpertProjection[p];
             const auto &t = g.tensors.at(tname);
             const auto *wf = expert_weight_format(t.type);
-            if (!wf || !wf->has_load_into() || !layer_shards[size_t(ll)][p]) { tier_ok = false; break; }
             const int cols = int(t.ne[0]), rows = int(t.ne[1]);
+            const int bpb = wf ? tqllm_cuda::tiled_block_bytes(wf->expert_kernel_id()) : 0;
+            if (bpb <= 0 || (rows % 16) != 0 || (cols % 128) != 0) all_banked_tileable = false;
+            if (!tier_ok) continue;
+            if (!wf || !wf->has_load_into() || !layer_shards[size_t(ll)][p]) { tier_ok = false; continue; }
             const size_t st = wf->row_bytes(cols) * size_t(rows);
             const size_t ax = wf->aux_row_bytes(cols) * size_t(rows);
-            if (!st) { tier_ok = false; break; }
-            tier_projs[size_t(ll)][size_t(p)] = {layer_shards[size_t(ll)][p], tname, wf, rows, cols, st, ax};
+            if (!st) { tier_ok = false; continue; }
+            tier_projs[size_t(ll)][size_t(p)] = {layer_shards[size_t(ll)][p], tname, wf, rows, cols, st, ax, bpb};
         }
     }
     size_t model_all_experts_b = 0;
+    double total_tier_weight = 0.0;
     for (int l = 0; l < cfg.n_layer; ++l) {
         const std::string prefix = "blk." + std::to_string(l) + ".";
         size_t lb = 0;
@@ -350,6 +369,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             lb += b;
         }
         model_all_experts_b += lb * size_t(cfg.n_experts);
+        total_tier_weight += double(lb) * double(lb);
     }
     int coherent = 0;
     {
@@ -383,7 +403,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         const auto env = ds41_parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"));
         host_tier_plan = ds41_plan_host_tier(
             initial_host_avail, host_ram_bytes(), total_all_experts_b, model_all_experts_b,
-            local_ranks, world_ranks, min_bytes, env, is_wsl());
+            local_ranks, world_ranks, min_bytes, env, is_wsl(), rank_tier_weight, total_tier_weight);
     }
 
     const size_t padding_with_tier = padding + host_tier_plan.vram_overhead;
@@ -429,6 +449,9 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     for (int &cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
     bank_miss_stream = bank->set_miss_stream(miss_stream.get());
+    tiled_experts = all_banked_tileable;
+    tiled_experts_guard.set(tiled_experts);
+    bank->set_tiled_experts(tiled_experts);
     // Overlap CPU GGUF expert repacking with the PCIe copies of earlier misses on the miss stream.
     bank->set_loader_miss_pipeline(true);
     // lent banks come back with their hottest experts; the rest drip in while the ranks wait on each other or idle
@@ -436,16 +459,24 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     bank->set_adaptive_heat(true);
     if (any_partial && host_tier_plan.elastic_chunks > 0) {
         const int readers = std::max(1, std::min(4, int(std::max(1u, std::thread::hardware_concurrency()) / (2 * size_t(local_ranks)))));
-        auto load_fn = [projs = std::move(tier_projs)](int l, int expert, char *dst) {
+        auto load_fn = [projs = std::move(tier_projs), tiled = tiled_experts](int l, int expert, char *dst) {
             size_t off = 0;
+            std::vector<char> scratch;
             for (int p = 0; p < 3; ++p) {
                 const auto &pr = projs[size_t(l)][size_t(p)];
                 const auto raw = pr.map->expert(pr.name, uint64_t(expert));
                 char *dst_p = dst + off;
                 char *dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;
                 Mat m{};
-                if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, dst_p, pr.stride, dst_aux, pr.aux_stride, m))
-                    throw std::logic_error("deepseek41: host tier load_into refused " + pr.name);
+                if (tiled && pr.tile_bpb > 0) {
+                    if (scratch.size() < pr.stride) scratch.resize(pr.stride);
+                    if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, scratch.data(), pr.stride, dst_aux, pr.aux_stride, m))
+                        throw std::logic_error("deepseek41: host tier load_into refused " + pr.name);
+                    tqllm_cuda::tile_expert_rows(scratch.data(), dst_p, pr.rows, pr.cols, pr.tile_bpb);
+                } else {
+                    if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, dst_p, pr.stride, dst_aux, pr.aux_stride, m))
+                        throw std::logic_error("deepseek41: host tier load_into refused " + pr.name);
+                }
                 (void) pr.map->discard_pages(raw);
                 off += pr.stride + pr.aux_stride;
             }

@@ -132,7 +132,14 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     };
     auto sync_ds41_window = [&](Engine &e) {
         if (!ds) return;
-        ds41_fit_host_tier(e);
+        // Attach elastic host-tier chunks one rank at a time (heaviest downstream rank first) so
+        // concurrent local ranks do not race on cudaMallocHost or starve the downstream rank.
+        for (int turn = comm->world() - 1; turn >= 0; --turn) {
+            if (comm->rank() == turn) ds41_fit_host_tier(e);
+            int32_t bar = turn;
+            std::vector<int32_t> bars(static_cast<size_t>(comm->world()), 0);
+            comm->ctl_all_gather(&bar, bars.data(), sizeof bar);
+        }
         const int32_t local_win = ds41_prefill_window(e);
         std::vector<int32_t> all(static_cast<size_t>(comm->world()), 0);
         comm->ctl_all_gather(&local_win, all.data(), sizeof local_win);

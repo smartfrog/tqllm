@@ -276,7 +276,8 @@ struct Ds41HostTierPlan {
 inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total,
                                             size_t rank_experts_bytes, size_t model_experts_bytes,
                                             int local_ranks, int world_ranks, size_t min_bytes,
-                                            Ds41HostTierEnv env = {}, bool wsl = false) {
+                                            Ds41HostTierEnv env = {}, bool wsl = false,
+                                            double rank_tier_weight = 0.0, double total_tier_weight = 0.0) {
     Ds41HostTierPlan plan{};
     if (env.mode == Ds41HostTierEnv::Off || (env.mode == Ds41HostTierEnv::Auto && wsl)) return plan;
     constexpr size_t kMinReserve = size_t(6) << 30;
@@ -291,9 +292,14 @@ inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total
     const int loc = std::max(1, local_ranks);
     const int wrd = std::max(loc, world_ranks);
     size_t per_rank = usable / size_t(loc);
-    if (loc > 1 && loc == wrd && model_experts_bytes >= rank_experts_bytes && model_experts_bytes > 0) {
-        const double share = double(rank_experts_bytes) / double(model_experts_bytes);
-        per_rank = std::min(usable, size_t(double(usable) * share));
+    if (loc > 1 && loc == wrd) {
+        if (total_tier_weight > 0.0 && rank_tier_weight > 0.0) {
+            const double share = std::clamp(rank_tier_weight / total_tier_weight, 0.0, 1.0);
+            per_rank = std::min(usable, size_t(double(usable) * share));
+        } else if (model_experts_bytes >= rank_experts_bytes && model_experts_bytes > 0) {
+            const double share = double(rank_experts_bytes) / double(model_experts_bytes);
+            per_rank = std::min(usable, size_t(double(usable) * share));
+        }
     }
     const size_t raw_want = std::min(per_rank, rank_experts_bytes);
     const size_t aligned = (raw_want / kDs41HostTierChunk) * kDs41HostTierChunk;

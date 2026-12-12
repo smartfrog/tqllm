@@ -1,4 +1,6 @@
+#include "device_caps.hpp"
 #include "host_expert_tier.hpp"
+#include "quant_kernels.cuh"
 #include "tq3_expert_cache.hpp"
 #include "udq_gpu_repack.cuh"
 #include "device_cap.h"
@@ -654,8 +656,169 @@ static void run_gpu_repack_pipeline() {
         char dummy = 0;
         bad.plane[0] = {&dummy, &dummy, &dummy, 4, tqllm_cuda::kUdqGpuRepackNone};
         require(tqllm_cuda::udq_gpu_split(bad, st) == cudaErrorInvalidValue, "invalid kind accepted");
+        bad.plane[0] = {&dummy, &dummy, &dummy, 32, tqllm_cuda::kUdqGpuRepackIq1S, 0, true};
+        require(tqllm_cuda::udq_gpu_split(bad, st) == cudaErrorInvalidValue, "tiled sbr=0 accepted");
+        bad.plane[0] = {&dummy, &dummy, &dummy, 30, tqllm_cuda::kUdqGpuRepackIq1S, 2, true};
+        require(tqllm_cuda::udq_gpu_split(bad, st) == cudaErrorInvalidValue, "tiled non-16-row blocks accepted");
         tqllm_cuda::UdqSplitJob empty{};
         require(tqllm_cuda::udq_gpu_split(empty, st) == cudaSuccess, "empty job rejected");
+
+        // Tiled GPU repack byte-for-byte parity vs tile_expert_rows(untiled) across IQ1_S and IQ2_XXS
+        // (covers 128-superblock coalesced path, <128 scalar tail, and misaligned fallback).
+        for (const auto & kinds : configs) {
+            for (auto [rows_t, cols_t] : std::vector<std::pair<int, int>>{{16, 256}, {48, 512}, {64, 512}}) {
+                const int sbr = cols_t / 256;
+                const int plane_nb = rows_t * sbr;
+                for (size_t shift : {size_t(0), size_t(2)}) {
+                    if (shift && rows_t != 48) continue;
+                    std::array<std::vector<char>, 3> h_raw, ref_data, ref_tiled, ref_aux;
+                    std::array<std::unique_ptr<Device<char>>, 3> d_raw, d_data, d_aux;
+                    tqllm_cuda::UdqSplitJob job{};
+                    for (int p = 0; p < 3; ++p) {
+                        const bool iq1 = (kinds[p] == tqllm_cuda::kUdqGpuRepackIq1S);
+                        const uint32_t gtype = iq1 ? 19u : 16u;
+                        const size_t rb = iq1 ? 50u : 66u, db = iq1 ? 32u : 64u, ab = iq1 ? 20u : 4u;
+                        const int bpb = iq1 ? 4 : 8;
+                        h_raw[p].resize(size_t(plane_nb) * rb);
+                        for (size_t i = 0; i < h_raw[p].size(); ++i)
+                            h_raw[p][i] = char((i * 41 + size_t(p) * 13 + size_t(rows_t) * 7 + shift) & 0xff);
+                        ref_data[p].assign(size_t(plane_nb) * db, 0);
+                        ref_tiled[p].assign(size_t(plane_nb) * db, 0);
+                        ref_aux[p].assign(size_t(plane_nb) * ab, 0);
+                        Mat out{};
+                        require(weight_format(gtype)->load_into(h_raw[p].data(), h_raw[p].size(), rows_t, cols_t,
+                                                                ref_data[p].data(), ref_data[p].size(),
+                                                                ref_aux[p].data(), ref_aux[p].size(), out),
+                                "load_into failed in tiled udq_gpu_split unit test");
+                        tqllm_cuda::tile_expert_rows(ref_data[p].data(), ref_tiled[p].data(), rows_t, cols_t, bpb);
+                        std::vector<char> padded_raw(kGuard + shift + h_raw[p].size() + kGuard, char(0xa5));
+                        std::memcpy(padded_raw.data() + kGuard + shift, h_raw[p].data(), h_raw[p].size());
+                        std::vector<char> padded_data(kGuard + shift + ref_tiled[p].size() + kGuard, char(0xa5));
+                        std::vector<char> padded_aux(kGuard + shift + ref_aux[p].size() + kGuard, char(0xa5));
+                        d_raw[p] = std::make_unique<Device<char>>(padded_raw.size());
+                        d_data[p] = std::make_unique<Device<char>>(padded_data.size());
+                        d_aux[p] = std::make_unique<Device<char>>(padded_aux.size());
+                        d_raw[p]->put(padded_raw); d_data[p]->put(padded_data); d_aux[p]->put(padded_aux);
+                        job.plane[p] = {d_raw[p]->p + kGuard + shift, d_data[p]->p + kGuard + shift,
+                                        d_aux[p]->p + kGuard + shift, plane_nb, kinds[p], sbr, true};
+                    }
+                    check(tqllm_cuda::udq_gpu_split(job, st));
+                    check(cudaStreamSynchronize(st));
+                    for (int p = 0; p < 3; ++p) {
+                        const size_t db = ref_tiled[p].size(), ab = ref_aux[p].size();
+                        const auto got_data = d_data[p]->get(kGuard + shift + db + kGuard);
+                        const auto got_aux = d_aux[p]->get(kGuard + shift + ab + kGuard);
+                        require(std::memcmp(got_data.data() + kGuard + shift, ref_tiled[p].data(), db) == 0,
+                                "tiled udq_gpu_split data plane mismatch vs tile_expert_rows");
+                        require(std::memcmp(got_aux.data() + kGuard + shift, ref_aux[p].data(), ab) == 0,
+                                "tiled udq_gpu_split aux plane mismatch");
+                    }
+                }
+            }
+        }
+        // End-to-end bitwise parity of tiled vs untiled decode (expert_matvec2 + expert_matvec) and MMQ prefill
+        // across MixedExpertCache gpu_repack (5 misses), early-dma/half_first (1 miss), and HostExpertTier.
+        if (tqllm::has_mma_m16n8()) {
+            const bool saved_tiled = tqllm_cuda::is_tiled_experts();
+            struct RestoreTiled { bool v; ~RestoreTiled() { tqllm_cuda::set_tiled_experts(v); } } guard{saved_tiled};
+            cudaStream_t ms = nullptr;
+            check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+            const size_t n_h = size_t(hidden), n_f = size_t(ff), n_sl = size_t(slots);
+            std::vector<__half> hx(n_h), ha(n_f * 2);
+            for (int i = 0; i < hidden; ++i) hx[size_t(i)] = __float2half(0.05f * std::sin(float(i) * 0.13f + 0.2f));
+            for (int i = 0; i < ff * 2; ++i) ha[size_t(i)] = __float2half(0.05f * std::cos(float(i) * 0.17f - 0.1f));
+            Device<__half> dx(n_h), da(n_f * 2);
+            dx.put(hx); da.put(ha);
+            Device<__nv_bfloat16> dg(n_f * 2), du(n_f * 2), dd(n_h * 2);
+            Device<int> dids(2);
+            dids.put(std::vector<int>{0, 1});
+            auto run_mode = [&](bool tiled, bool use_tier, std::vector<uint16_t> & out_dec, std::vector<uint16_t> & out_mmq) {
+                tqllm_cuda::set_tiled_experts(tiled);
+                MixedExpertCache c(layers, experts, hidden, ff, slots, size_t(64) << 20, source, st);
+                c.set_miss_stream(ms);
+                c.set_loader_miss_pipeline(true);
+                c.set_tiled_experts(tiled);
+                std::unique_ptr<HostExpertTier> tier;
+                char * tier_mem = nullptr;
+                if (use_tier) {
+                    std::vector<size_t> lb(layers, 0);
+                    for (int l = 0; l < layers; ++l)
+                        for (int p = 0; p < 3; ++p) {
+                            const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+                            const auto * wf = weight_format(types[l][p]);
+                            lb[size_t(l)] += (wf->row_bytes(cols) + wf->aux_row_bytes(cols)) * size_t(rows);
+                        }
+                    const size_t tb = (lb[0] + lb[1] + lb[2]) * size_t(experts);
+                    check(cudaMallocHost(reinterpret_cast<void **>(&tier_mem), tb));
+                    tier = std::make_unique<HostExpertTier>(layers, experts, lb, tier_mem, tb,
+                        [&](int l, int e, char * dst) {
+                            size_t off = 0;
+                            for (int p = 0; p < 3; ++p) {
+                                const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+                                const auto * wf = weight_format(types[l][p]);
+                                const size_t st_b = wf->row_bytes(cols) * size_t(rows), ax_b = wf->aux_row_bytes(cols) * size_t(rows);
+                                const auto & d = raw[l * experts + e][p];
+                                Mat m{};
+                                if (tiled) {
+                                    std::vector<char> tmp(st_b);
+                                    require(wf->load_into(d.data(), d.size(), rows, cols, tmp.data(), st_b, dst + off + st_b, ax_b, m), "tier load");
+                                    tqllm_cuda::tile_expert_rows(tmp.data(), dst + off, rows, cols, tqllm_cuda::tiled_block_bytes(wf->expert_kernel_id()));
+                                } else {
+                                    require(wf->load_into(d.data(), d.size(), rows, cols, dst + off, st_b, dst + off + st_b, ax_b, m), "tier load");
+                                }
+                                off += st_b + ax_b;
+                            }
+                        }, 2);
+                    c.set_host_tier(tier.get(), false, false);
+                }
+                out_dec.clear(); out_mmq.clear();
+                for (int l = 0; l < layers; ++l) {
+                    c.prepare_for_compute(l, {0, 1, 2, 3, 4});  // 5 misses (gpu_repack or tier)
+                    const auto sl = c.prepare_for_compute(l, {0, 5});  // 1 hit + 1 miss (repack_half or tier)
+                    dids.put(sl);
+                    const Mat gm = c.gate(), um = c.up(), dm = c.down();
+                    if (gm.fmt == um.fmt && gm.fmt->expert_kernel_id() >= 0)
+                        gm.fmt->expert_matvec2(gm, um, dx.p, dg.p, du.p, ff, dids.p, 1, 2, st);
+                    else {
+                        gm.fmt->expert_matvec(gm, dx.p, dg.p, ff, dids.p, 1, 2, false, st);
+                        um.fmt->expert_matvec(um, dx.p, du.p, ff, dids.p, 1, 2, false, st);
+                    }
+                    dm.fmt->expert_matvec(dm, da.p, dd.p, hidden, dids.p, 1, 2, true, st);
+                    const int gfid = gm.fmt->gemm_f32_id();
+                    const size_t mq_b = tqllm_cuda::mmq_act_bytes(1, hidden);
+                    Device<char> dmq(mq_b);
+                    tqllm_cuda::mmq_quantize_act(dx.p, 1, hidden, dmq.p, st, tqllm_cuda::mmq_needs_ds4(gfid));
+                    std::vector<int> hcnt(n_sl, 0), hgrp(n_sl, 0);
+                    hcnt[size_t(sl[0])] = 1; hgrp[size_t(sl[0])] = 0;
+                    Device<int> dcnt(n_sl), dgrp(n_sl);
+                    dcnt.put(hcnt); dgrp.put(hgrp);
+                    Device<int2> dtiles(16);
+                    Device<__nv_bfloat16> dmmq(n_f);
+                    require(tqllm_cuda::mmq_expert_gemm(gfid, static_cast<const uint8_t *>(gm.p), gm.aux, tiled, ff, hidden,
+                                                        dcnt.p, hcnt.data(), dgrp.p, 1, slots, 1, dmq.p, 1, dmmq.p, dtiles.p, 16, st),
+                            "tiled mmq_expert_gemm failed");
+                    check(cudaStreamSynchronize(st));
+                    auto append_bf16 = [](std::vector<uint16_t> & dst_v, const std::vector<__nv_bfloat16> & src_v) {
+                        const size_t old = dst_v.size();
+                        dst_v.resize(old + src_v.size());
+                        std::memcpy(dst_v.data() + old, src_v.data(), src_v.size() * sizeof(uint16_t));
+                    };
+                    append_bf16(out_dec, dg.get(n_f * 2));
+                    append_bf16(out_dec, du.get(n_f * 2));
+                    append_bf16(out_dec, dd.get(n_h * 2));
+                    append_bf16(out_mmq, dmmq.get(n_f));
+                }
+                if (tier) { c.set_host_tier(nullptr); check(cudaDeviceSynchronize()); check(cudaFreeHost(tier_mem)); }
+                c.set_miss_stream(nullptr);
+            };
+            std::vector<uint16_t> ref_dec, ref_mmq, t_dec, t_mmq, ht_dec, ht_mmq;
+            run_mode(false, false, ref_dec, ref_mmq);
+            run_mode(true, false, t_dec, t_mmq);
+            run_mode(true, true, ht_dec, ht_mmq);
+            require(t_dec == ref_dec && ht_dec == ref_dec, "tiled IQ1_S/IQ2_XXS decode output not bit-identical to untiled");
+            require(t_mmq == ref_mmq && ht_mmq == ref_mmq, "tiled IQ1_S/IQ2_XXS MMQ output not bit-identical to untiled");
+            check(cudaStreamDestroy(ms));
+        }
         check(cudaStreamDestroy(st));
     }
     std::puts("gpu repack pipeline: IQ1_S/mixed/IQ2_XXS bitwise parity, growth, release wait, tails/alignment and early-dma transitions PASS");

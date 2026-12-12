@@ -1428,17 +1428,17 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                         mmq_build_resident_pass(pf.ids, int(total_asg), static_cast<const int *>(ent.dev.get()), E, n,
                                                 pf.d_counts[0], pf.d_groups[0], s());
                         mmq_quantize_act(pf.xh, n, H, pf.mq_x, s(), mmq_needs_ds4(gfid));
-                        const bool ok_g = mmq_expert_gemm(gfid, static_cast<const uint8_t *>(gm.p), gm.aux, false, F, H,
+                        const bool ok_g = mmq_expert_gemm(gfid, static_cast<const uint8_t *>(gm.p), gm.aux, tiled_experts && tiled_block_bytes(gfid) > 0, F, H,
                                                           pf.d_counts[0], nullptr, pf.d_groups[0], n, E, K, pf.mq_x, n,
                                                           pf.batch_gate_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg));
-                        const bool ok_u = ok_g && mmq_expert_gemm(ufid, static_cast<const uint8_t *>(um.p), um.aux, false, F, H,
+                        const bool ok_u = ok_g && mmq_expert_gemm(ufid, static_cast<const uint8_t *>(um.p), um.aux, tiled_experts && tiled_block_bytes(ufid) > 0, F, H,
                                                                   pf.d_counts[0], nullptr, pf.d_groups[0], n, E, K, pf.mq_x, n,
                                                                   pf.batch_up_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg));
                         if (!ok_u)
                             throw std::runtime_error("deepseek41: full-bank MMQ gate/up GEMM failed");
                         moe_common::swiglu_clamp_bf16(pf.batch_gate_b, pf.batch_up_b, pf.batch_act, int(total_asg) * F, limit, s());
                         mmq_quantize_act(pf.batch_act, int(total_asg), F, pf.mq_a, s(), mmq_needs_ds4(dfid));
-                        if (!mmq_expert_gemm(dfid, static_cast<const uint8_t *>(dm.p), dm.aux, false, H, F,
+                        if (!mmq_expert_gemm(dfid, static_cast<const uint8_t *>(dm.p), dm.aux, tiled_experts && tiled_block_bytes(dfid) > 0, H, F,
                                              pf.d_counts[0], nullptr, pf.d_groups[0], n, E, 1, pf.mq_a, int(total_asg),
                                              pf.down_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg)))
                             throw std::runtime_error("deepseek41: full-bank MMQ down GEMM failed");
@@ -1588,7 +1588,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                         mmq_quantize_act(xin, a_batch, cols, yq, s(), mode != 0);
                                         q_mode = mode;
                                     }
-                                    if (!mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux, false, rows, cols,
+                                    if (!mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux, tiled_experts && tiled_block_bytes(fid) > 0, rows, cols,
                                                          pf.d_counts[buf], h_counts, pf.d_groups[buf], cap, slots_bank, 1, yq, a_batch,
                                                          yout, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr)) {
                                         throw std::runtime_error(std::string("deepseek41: MMQ expert GEMM refused ") + m.fmt->name());

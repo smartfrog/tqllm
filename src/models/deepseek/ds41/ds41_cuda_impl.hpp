@@ -259,6 +259,12 @@ struct Ds41Cuda final : Engine {
     struct StreamFree { void operator()(cudaStream_t s) const { cudaStreamDestroy(s); } };
     struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
+    struct TiledExpertsGuard {
+        bool active = false, prev = false;
+        void set(bool on);
+        ~TiledExpertsGuard();
+    } tiled_experts_guard;
+    bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;

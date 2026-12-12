@@ -553,6 +553,12 @@ void test_adaptive_heat_policy() {
           tp0.elastic_chunks == 92 && tp1.elastic_chunks == 61 && tp0.vram_overhead == 46 * 4 * MiB,
           "2-GPU host tier splits usable RAM proportionally into 512 MiB elastic chunks with VRAM overhead");
     check(tp0.copy_back && tp1.copy_back, "partial host tier (< 100% of rank experts) enables exclusive copy_back");
+    // 9a2. Mixed-quant PCIe traffic weighting (sum slot_bytes^2) shifts usable host RAM toward heavier-expert rank,
+    // while uniform-quant weights collapse identically to byte share:
+    const auto tpw0 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 56 * GiB, 114 * GiB, 2, 2, 2 * GiB, {}, false, 45.0, 100.0);
+    const auto tpw1 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 58 * GiB, 114 * GiB, 2, 2, 2 * GiB, {}, false, 55.0, 100.0);
+    check(tpw1.want_bytes > tpw0.want_bytes && tpw1.want_bytes == 42 * GiB && tpw0.want_bytes == 34 * GiB + 512 * MiB,
+          "weighted host-tier share gives heavier-expert rank proportionally more pinned chunks");
     // 9b. Exclusive copy_back is active for every partial host tier and disabled only when full rank fits inclusively:
     check(ds41_host_tier_needs_copy_back(31 * GiB, 52 * GiB),
           "partial 31/52 GiB host tier enables copy_back so VRAM evictions stay off NVMe");

@@ -19,6 +19,8 @@ struct UdqSplitPlane {
     char * aux = nullptr;
     int blocks = 0;
     int kind = kUdqGpuRepackNone;
+    int sbr = 0;       // 256-weight superblocks per row (cols / 256), required when tiled == true
+    bool tiled = false;  // write 16-row x 4-block lane-contiguous tiles (matches tile_expert_rows)
 };
 
 struct UdqSplitJob {

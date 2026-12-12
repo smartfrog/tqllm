@@ -1146,6 +1146,7 @@ struct UdqLoader final : WeightFormat {
         : fmt(f), nm(n), id(i), gguf_type(t), block_bytes(bb), bpb(b), rb(r) {}
     const char * name() const override { return nm; }
     Basis basis() const override { return Basis::Plain; }
+    int expert_kernel_id() const override { return fmt->expert_kernel_id(); }
     int pair_matvec_id(bool & tiled) const override { tiled = true; return id; }
     size_t row_bytes(int cols) const override { return fmt->row_bytes(cols); }
     size_t aux_row_bytes(int cols) const override { return fmt->aux_row_bytes(cols); }
