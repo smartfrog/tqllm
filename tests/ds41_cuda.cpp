@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -159,29 +160,30 @@ void test_sqrt_softplus_epsilon() {
 }
 
 void test_mqa_sparse_attn_512() {
-    // Exercises k_sparse_attn_mqa<16, 4> (D=512) and <8, 4> (D=96, multi-elem/lane), with NaN-initialized output,
-    // non-multiple-of-8 nh, non-multiple-of-4 SWA + compressed counts, pos0 < win, and -inf sink.
-    auto run_case = [](int nh, int D, int win, int T, int pos0, int ckv_rows, int max_topk, bool has_ckv, bool neg_inf_sink) {
+    auto run_case = [](int nh, int D, int win, int pos0, int ckv_rows, int max_topk, bool has_ckv, bool neg_inf_sink,
+                       const std::vector<int> &counts) {
+        const int T = int(counts.size());
         const int ring_cap = win + T - 1;
+        const size_t n = size_t(T) * nh * D;
         float *q = nullptr, *sinks = nullptr, *ring = nullptr, *ckv = nullptr, *out = nullptr;
         int *tk_ids = nullptr, *tk_cnt = nullptr;
         check(cudaMallocManaged(&q, size_t(T) * nh * D * sizeof(float)));
         check(cudaMallocManaged(&sinks, nh * sizeof(float)));
         check(cudaMallocManaged(&ring, size_t(ring_cap) * D * sizeof(float)));
         check(cudaMallocManaged(&ckv, size_t(ckv_rows) * D * sizeof(float)));
-        check(cudaMallocManaged(&out, size_t(T) * nh * D * sizeof(float)));
+        check(cudaMallocManaged(&out, 2 * n * sizeof(float)));
         check(cudaMallocManaged(&tk_ids, size_t(T) * max_topk * sizeof(int)));
         check(cudaMallocManaged(&tk_cnt, size_t(T) * sizeof(int)));
         try {
-            std::fill_n(out, size_t(T) * nh * D, std::nanf(""));
+            std::fill_n(out, 2 * n, std::nanf(""));
             for (int h = 0; h < nh; ++h) sinks[h] = neg_inf_sink && (h == 0) ? -INFINITY : (-0.3f + 0.07f * float(h));
             for (int r = 0; r < ring_cap; ++r)
                 for (int d = 0; d < D; ++d) ring[size_t(r) * D + d] = std::sin(float(r * 17 + d * 3)) * 0.25f;
             for (int r = 0; r < ckv_rows; ++r)
                 for (int d = 0; d < D; ++d) ckv[size_t(r) * D + d] = std::cos(float(r * 13 + d * 5)) * 0.25f;
             for (int t = 0; t < T; ++t) {
-                tk_cnt[t] = (!has_ckv || t == 0) ? 0 : (7 + (t * 2) % 7);
-                for (int i = 0; i < tk_cnt[t]; ++i) tk_ids[size_t(t) * max_topk + i] = (i * 5 + t * 3) % ckv_rows;
+                tk_cnt[t] = counts[t];
+                for (int i = 0; i < max_topk; ++i) tk_ids[size_t(t) * max_topk + i] = (i * 5 + t * 3) % ckv_rows;
                 for (int h = 0; h < nh; ++h)
                     for (int d = 0; d < D; ++d)
                         q[(size_t(t) * nh + h) * D + d] = std::sin(float(t * 29 + h * 11 + d)) * 0.2f;
@@ -189,6 +191,14 @@ void test_mqa_sparse_attn_512() {
             const float scale = 1.f / std::sqrt(float(D));
             tqllm_cuda::ds41_sparse_attn(q, sinks, ring, has_ckv ? ckv : nullptr, tk_ids, tk_cnt, out,
                                          nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, nullptr);
+            // Unsplit single-token calls preserve the original FP32 row order, including across ring wrap.
+            float *single = out + n;
+            for (int t = 0; t < T; ++t) {
+                const size_t off = size_t(t) * nh * D;
+                tqllm_cuda::ds41_sparse_attn(q + off, sinks, ring, has_ckv ? ckv : nullptr,
+                                             tk_ids + size_t(t) * max_topk, tk_cnt + t, single + off,
+                                             nh, D, win, ring_cap, pos0 + t, max_topk, scale, has_ckv, 1, nullptr);
+            }
             check(cudaDeviceSynchronize());
 
             double max_err = 0.0;
@@ -196,7 +206,7 @@ void test_mqa_sparse_attn_512() {
                 const int pos = pos0 + t;
                 const int n_swa = std::min(pos + 1, win);
                 const int p_start = pos + 1 - n_swa;
-                const int n_comp = has_ckv ? tk_cnt[t] : 0;
+                const int n_comp = has_ckv ? std::clamp(tk_cnt[t], 0, max_topk) : 0;
                 for (int h = 0; h < nh; ++h) {
                     const float *qh = q + (size_t(t) * nh + h) * D;
                     double m = std::max(double(sinks[h]), -1e30);
@@ -234,6 +244,8 @@ void test_mqa_sparse_attn_512() {
                 }
             }
             if (!(max_err < 1e-5)) throw std::runtime_error("MQA sparse attention error: " + std::to_string(max_err));
+            if (std::memcmp(out, single, n * sizeof(float)) != 0)
+                throw std::runtime_error("MQA prefill differs bitwise from unsplit decode at pos0=" + std::to_string(pos0));
         } catch (...) {
             cudaFree(q); cudaFree(sinks); cudaFree(ring); cudaFree(ckv); cudaFree(out); cudaFree(tk_ids); cudaFree(tk_cnt);
             throw;
@@ -241,8 +253,10 @@ void test_mqa_sparse_attn_512() {
         check(cudaFree(q)); check(cudaFree(sinks)); check(cudaFree(ring)); check(cudaFree(ckv));
         check(cudaFree(out)); check(cudaFree(tk_ids)); check(cudaFree(tk_cnt));
     };
-    run_case(13, 512, 11, 5, 23, 19, 13, true, true);   // D=512 (<16,4>), wrapped ring, compressed KV, -inf sink
-    run_case(11, 96, 11, 4, 2, 8, 8, false, false);     // D=96 (<8,4> multi-elem/lane), pos0 < win, no ckv
+    run_case(13, 512, 11, 23, 19, 13, true, true, {0, 9, 11, 13, 8});  // wrapped ring, compressed KV, -inf sink
+    run_case(9, 512, 5, 1076, 521, 512, true, true, {-1, 0, 1, 2, 3, 4, 511, 512, 513});  // all tails, count clamps
+    run_case(4, 512, 5, 0, 8, 8, false, true, {0, 0, 0, 0, 0, 0});  // SWA only, growing window
+    run_case(11, 96, 11, 2, 8, 8, false, false, {0, 0, 0, 0});     // smaller head dimension
 
     // Split-K FlashDecoding (T=1, D=512 and D=96, S=16, n_total >= 128, including -inf sink and wrapped ring).
     auto run_split = [&](int nh, int D, int win, int ring_cap, int pos0, int max_topk, int n_comp, bool has_ckv, int splits,
