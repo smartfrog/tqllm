@@ -36,6 +36,13 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
 #define TQ_KEXP_NW(F, NW) u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true, 1, false, NW><<<grid, (NW) * 32, 0, stream>>>( \
         w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input)
 #define TQ_KEXP(F) (cols <= 256 ? TQ_KEXP_NW(F, 2) : cols <= 512 ? TQ_KEXP_NW(F, 4) : TQ_KEXP_NW(F, 8))
+#define TQ_KEXP_MT2(F) do { \
+    if (cols > 512 && (rows % 32) == 0) { \
+        const dim3 grid2(unsigned(rows / 32), unsigned(n * topk)); \
+        u4h_matvec_k<1, __nv_bfloat16, 2, F, 0, true, 1, false, 8><<<grid2, 256, 0, stream>>>( \
+            w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input); \
+    } else { TQ_KEXP(F); } \
+} while (0)
     switch (fmt) {
     case 0: TQ_KEXP(0); break;
     case 1: TQ_KEXP(1); break;
@@ -44,10 +51,10 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     case 5: TQ_KEXP(5); break;
     case 6: TQ_KEXP(6); break;
     case 7: TQ_KEXP(7); break;
-    case 8: TQ_KEXP(8); break;
+    case 8: TQ_KEXP_MT2(8); break;
     case 9: TQ_KEXP(9); break;
     case 10: TQ_KEXP(10); break;
-    case 11: TQ_KEXP(11); break;
+    case 11: TQ_KEXP_MT2(11); break;
     case 12: TQ_KEXP(12); break;
     case 13: TQ_KEXP(13); break;
     case 14: TQ_KEXP(14); break;
@@ -57,6 +64,7 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     case 18: TQ_KEXP(18); break;
     default: throw std::invalid_argument("k_expert_matvec: unsupported format");
     }
+#undef TQ_KEXP_MT2
 #undef TQ_KEXP
 #undef TQ_KEXP_NW
 }
@@ -176,6 +184,12 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 2u);
     const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
 #define TQ_PAIR(F) u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 1, nullptr, 0, ids, topk, false, wb, sb, yb)
+#define TQ_PAIR_MT2(F) do { \
+    if ((rows % 32) == 0) { \
+        const dim3 grid2(unsigned(rows / 32), unsigned(n * topk), 2u); \
+        u4h_matvec_k<1, __nv_bfloat16, 2, F, 0, true><<<grid2, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 1, nullptr, 0, ids, topk, false, wb, sb, yb); \
+    } else { TQ_PAIR(F); } \
+} while (0)
     switch (fmt) {
         case 0: TQ_PAIR(0); break;
         case 1: TQ_PAIR(1); break;
@@ -184,10 +198,10 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
         case 5: TQ_PAIR(5); break;
         case 6: TQ_PAIR(6); break;
         case 7: TQ_PAIR(7); break;
-        case 8: TQ_PAIR(8); break;
+        case 8: TQ_PAIR_MT2(8); break;
         case 9: TQ_PAIR(9); break;
         case 10: TQ_PAIR(10); break;
-        case 11: TQ_PAIR(11); break;
+        case 11: TQ_PAIR_MT2(11); break;
         case 12: TQ_PAIR(12); break;
         case 13: TQ_PAIR(13); break;
         case 14: TQ_PAIR(14); break;
@@ -197,6 +211,7 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
         case 18: TQ_PAIR(18); break;
         default: throw std::invalid_argument("k_expert_matvec2: unsupported format");
     }
+#undef TQ_PAIR_MT2
 #undef TQ_PAIR
 }
 

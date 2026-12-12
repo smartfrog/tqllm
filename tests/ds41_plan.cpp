@@ -229,7 +229,7 @@ void test_tail_hot_across_windows() {
 }
 void test_adaptive_heat_policy() {
     using namespace tqllm;
-    check(kDs41PeerDripExperts == 12, "peer drip budget raised to 12 experts for GPU repack");
+    check(kDs41PeerDripExperts == 18, "peer drip budget sized for host-tier peer refill");
 
     // 1. Online ARC-Heat: repeated prefill overlap boosts w_long; topic shift collapses w_long.
     const int E = 40, cap = 20;

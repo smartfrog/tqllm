@@ -116,5 +116,9 @@ bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const float *
                              const int * topk_ids, const int * topk_counts, float * out,
                              int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                              float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false);
+bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
+                                   const int * topk_ids, const int * topk_counts, float * part_acc, float * part_md,
+                                   int nh, int D, int win, int ring_cap, int pos0, int max_topk,
+                                   float scale, bool has_ckv, int split_k, cudaStream_t s, bool ckv_fp4 = false);
 
 }  // namespace tqllm_cuda

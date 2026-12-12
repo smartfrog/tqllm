@@ -905,7 +905,7 @@ void test_fp4_compact_kv() {
         check(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
         check(cudaMemcpy(d_cnt, h_cnt.data(), h_cnt.size() * sizeof(int), cudaMemcpyHostToDevice));
 
-        const bool tc_path = !misalign_fp4 && D == 512 && nh >= 16 && T > 1 && tqllm::has_mma_m16n8();
+        const bool tc_path = !misalign_fp4 && D == 512 && nh >= 16 && (T > 1 || split_k >= 2) && tqllm::has_mma_m16n8();
         uint8_t *d_c4 = d_c4_base + (misalign_fp4 ? 4 : 0);
         if (tc_path) tqllm_cuda::ds41_fp8_round(d_r, ring_cap, D, nullptr);
         tqllm_cuda::ds41_ckv_write_fp4(d_c, nullptr, d_c4, nullptr, D, 0, 0, n_ckv_rows, nullptr);

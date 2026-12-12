@@ -461,9 +461,16 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * sw
     const size_t smem = size_t(kMqaTileK) * size_t(D) * sizeof(float);
     const int max_rows = T == 1 ? (pos0 + 1 < win ? pos0 + 1 : win) + (has_ckv && ckv_cache ? max_topk : 0) : 0;
     if (T == 1 && split_scratch && split_k >= 2 && split_k <= 32 && max_rows >= 128 && (D == 512 || D <= 256)) {
-        const dim3 grid(unsigned((nh + kMqaWarps - 1) / kMqaWarps), unsigned(split_k));
         float * part_acc = split_scratch;
         float * part_md = split_scratch + size_t(split_k) * size_t(nh) * size_t(D);
+        if (D == 512 && ckv_fp4 &&
+            ds41_sparse_attn_mqa_tc_split(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts,
+                                          part_acc, part_md, nh, D, win, ring_cap, pos0, max_topk,
+                                          scale, has_ckv, split_k, s, true)) {
+            k_sparse_attn_mqa_reduce<<<unsigned(nh), 256, 0, s>>>(part_acc, part_md, out, nh, D, split_k);
+            return true;
+        }
+        const dim3 grid(unsigned((nh + kMqaWarps - 1) / kMqaWarps), unsigned(split_k));
         if (D == 512) {
             if (ckv_fp4) {
                 k_sparse_attn_mqa_split<16, kMqaTileK, true><<<grid, kMqaBlock, smem, s>>>(

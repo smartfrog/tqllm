@@ -24,12 +24,12 @@ namespace tqllm {
 
 inline constexpr int kDs41PlanChunk = 64;
 inline constexpr int kDs41PlanAttnChunk = 960;
-inline constexpr int kDs41PlanPrefillMax = 4096;
+inline constexpr int kDs41PlanPrefillMax = 8192;
 inline constexpr int kDs41PlanBatchAssign = 4096;
 inline constexpr int kDs41PlanTailTokens = 256;
 inline constexpr int kDs41TempBankSlots = 48;
 inline constexpr int kDs41RefillSeedSlots = 16;
-inline constexpr int kDs41PeerDripExperts = 12;
+inline constexpr int kDs41PeerDripExperts = 18;
 inline constexpr int kDs41IdleDrainMs = 250;  // drain_idle's refill budget between requests
 inline constexpr size_t kDs41MinDecodeReserve = size_t(384) << 20;
 inline constexpr size_t kDs41PrefillMargin = size_t(384) << 20;
