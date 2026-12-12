@@ -502,14 +502,15 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     // Normal prefill scratch (< 512 MiB) is already covered by reserve_bytes; only charge large multi-GB host buffers.
     const uint64_t extra = extra_host_need > chunk_b ? uint64_t(extra_host_need) : 0;
     const uint64_t need = uint64_t(host_tier_plan.reserve_bytes) + extra;
+    const uint64_t local_ranks = uint64_t(std::max(1, tp ? tp->local_ranks() : 1));
     auto avail_now = [] { return uint64_t(host_available_ram_bytes()); };
     const int before = host_tier->attached_chunks();
     const uint64_t cur_avail = avail_now();
-    // Apply hysteresis on re-attach after initial fit so small OS page-cache fluctuations
-    // never thrash cudaMallocHost/cudaFreeHost between requests.
-    const uint64_t attach_margin = host_tier_fitted_once ? (4 * chunk_b) : (2 * chunk_b);
+    // Apply per-rank hysteresis on re-attach after initial fit so concurrent multi-rank fits
+    // and small OS page-cache fluctuations never oscillate or thrash cudaMallocHost/cudaFreeHost.
+    const uint64_t attach_margin = host_tier_fitted_once ? (4 * local_ranks * chunk_b) : (2 * chunk_b);
     const bool want_detach = before > 0 && cur_avail < need;
-    const bool want_attach = before < host_tier->chunks() && cur_avail >= need + attach_margin;
+    const bool want_attach = !want_detach && before < host_tier->chunks() && cur_avail >= need + attach_margin;
     if (host_tier_fitted_once && !want_detach && !want_attach) return;
     const bool first_fit = !host_tier_fitted_once;
     host_tier_fitted_once = true;
@@ -521,20 +522,27 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     }
     ds41_check(cudaDeviceSynchronize(), "draining CUDA before fitting host expert tier");
     host_tier->complete(host_tier->mark() + 1);
-    const uint64_t fit_need = want_detach ? need : (first_fit ? need + 2 * chunk_b : need + 3 * chunk_b);
-    const int now = tqllm::fit_tier_chunks(
-        *host_tier, fit_need, avail_now,
-        [](size_t bytes) -> char * {
+    int now = before;
+    if (want_detach) {
+        // Detach only: never re-attach in the same call so concurrent ranks freeing chunks cannot bounce and wipe cache.
+        const uint64_t detach_target = need + 2 * chunk_b;
+        for (int k = host_tier->chunks() - 1; k >= 0 && avail_now() < detach_target; --k)
+            if (host_tier->attached(k)) (void) cudaFreeHost(host_tier->detach(k));
+        now = host_tier->attached_chunks();
+    } else {
+        const uint64_t fit_need = first_fit ? (need + 2 * chunk_b) : (need + attach_margin - chunk_b);
+        for (int k = 0; k < host_tier->chunks(); ++k) {
+            if (host_tier->attached(k)) continue;
+            if (avail_now() < fit_need + chunk_b) break;
             char *m = nullptr;
-            if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) {
+            if (cudaMallocHost(reinterpret_cast<void **>(&m), host_tier->chunk_bytes()) != cudaSuccess) {
                 (void) cudaGetLastError();
-                return nullptr;
+                break;
             }
-            return m;
-        },
-        [](char *m) {
-            if (m) (void) cudaFreeHost(m);
-        });
+            host_tier->attach(k, m);
+        }
+        now = host_tier->attached_chunks();
+    }
     const size_t min_class_blocks = size_t(std::max(32, 4 * cfg.n_experts_used));
     bool class_ok = size_t(host_tier->blocks()) >= host_tier_min_blocks;
     for (size_t ll = 0; ll < layer_tier_per_chunk.size() && class_ok; ++ll) {
