@@ -78,6 +78,8 @@ class MixedExpertCache {
     struct State;
     std::unique_ptr<State> state_;
     void prefetch_impl(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream, bool after_release);
+    std::vector<int> prepare_impl(int layer, const std::vector<int> & expert_ids, int temporary_slots,
+                                  bool prefill_lot, bool protect_scan);
     int drip_from_loader(size_t budget);
 public:
     using Source = std::function<std::array<ExpertPayload, 3>(int layer, int expert)>;
@@ -92,6 +94,12 @@ public:
     void set_async_batch_source(AsyncBatchSource);
     // Opt in for the DS41 raw GGUF source: overlap CPU load_into() with H2D on the bound miss stream.
     void set_loader_miss_pipeline(bool enabled);
+    // Opt in for dual-timescale scan-resistant victim policy (ARC-Heat, expert_heat_policy.hpp).
+    void set_adaptive_heat(bool enabled);
+    std::vector<float> begin_prefill_window(int layer, const std::vector<int> & tail_counts,
+                                            const std::vector<int> & total_counts, int cap, bool borrowed);
+    std::vector<int> prepare_prefill_lot(int layer, const std::vector<int> & expert_ids,
+                                         int temporary_slots, bool protect_scan);
     std::vector<int> prepare(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Order miss uploads before subsequent work on the compute stream.
     std::vector<int> prepare_for_compute(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);

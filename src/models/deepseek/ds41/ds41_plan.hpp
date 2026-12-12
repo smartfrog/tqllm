@@ -29,7 +29,7 @@ inline constexpr int kDs41PlanBatchAssign = 4096;
 inline constexpr int kDs41PlanTailTokens = 256;
 inline constexpr int kDs41TempBankSlots = 48;
 inline constexpr int kDs41RefillSeedSlots = 16;
-inline constexpr int kDs41PeerDripExperts = 8;
+inline constexpr int kDs41PeerDripExperts = 12;
 inline constexpr int kDs41IdleDrainMs = 250;  // drain_idle's refill budget between requests
 inline constexpr size_t kDs41MinDecodeReserve = size_t(384) << 20;
 inline constexpr size_t kDs41PrefillMargin = size_t(384) << 20;
@@ -157,14 +157,31 @@ inline std::vector<int> ds41_select_unbuilt_borrow(const std::vector<size_t> &pl
 
 struct Ds41PrefillLots {
     std::vector<std::vector<int>> lots;
-    std::vector<int> tail_hot;  // top routed experts ordered hottest-first (prompt tail, then total count)
+    std::vector<int> tail_hot;  // top experts ordered hottest-first (projected score, or prompt tail then total count)
+    size_t cold_lot_begin = 0;  // index of first cold-miss lot in `lots`
+    size_t cold_lot_end = 0;    // one past last cold-miss lot in `lots`
 };
 
+// Count per-expert total and prompt-tail assignments from prefill buckets.
+inline void ds41_bucket_counts(const std::vector<std::vector<int>> &buckets, int tail_start_asg,
+                               std::vector<int> &tail_counts, std::vector<int> &total_counts) {
+    const size_t E = buckets.size();
+    tail_counts.assign(E, 0);
+    total_counts.assign(E, 0);
+    for (size_t e = 0; e < E; ++e) {
+        total_counts[e] = int(buckets[e].size());
+        int tc = 0;
+        for (int a : buckets[e])
+            if (a >= tail_start_asg) ++tc;
+        tail_counts[e] = tc;
+    }
+}
+
 // Plan per-layer prefill expert lots:
-// - Computes post-prefill priority (prompt-tail assignments first, then total assignments).
+// - Computes post-prefill priority (projected ARC-Heat score when provided, else prompt-tail then total assignments).
 // - On a non-borrowed bank: runs already-resident experts first (0 misses), streams cold misses in capped lots
 //   that preserve the hot resident set from eviction, and runs hot misses LAST so the bank exits prefill holding
-//   the hottest prompt-tail experts for decode.
+//   the hottest experts for decode.
 // - On a borrowed bank: packs all active experts into lots of at most `temp_slots` (for a temporary bank).
 inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>> &buckets,
                                               int tail_start_asg,
@@ -172,7 +189,10 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
                                               int slots_bank,
                                               int batch_cap,
                                               bool borrowed,
-                                              int temp_slots = kDs41TempBankSlots) {
+                                              int temp_slots = kDs41TempBankSlots,
+                                              const std::vector<float> *projected_scores = nullptr,
+                                              int scan_slots = 0,
+                                              int prob_slots = 0) {
     Ds41PrefillLots out;
     const int E = int(buckets.size());
     std::vector<int> active;
@@ -188,13 +208,25 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     }
     if (active.empty()) return out;
 
+    const bool use_proj = projected_scores && int(projected_scores->size()) == E;
     auto hotter = [&](int a, int b) {
+        if (use_proj && (*projected_scores)[size_t(a)] != (*projected_scores)[size_t(b)])
+            return (*projected_scores)[size_t(a)] > (*projected_scores)[size_t(b)];
         if (tail_cnt[size_t(a)] != tail_cnt[size_t(b)]) return tail_cnt[size_t(a)] > tail_cnt[size_t(b)];
         if (buckets[size_t(a)].size() != buckets[size_t(b)].size()) return buckets[size_t(a)].size() > buckets[size_t(b)].size();
         return a < b;
     };
 
-    std::vector<int> ranked = active;
+    std::vector<int> ranked;
+    if (use_proj) {
+        ranked.reserve(size_t(E));
+        for (int e = 0; e < E; ++e) {
+            const bool res = size_t(e) < is_resident.size() && is_resident[size_t(e)] != 0;
+            if (!buckets[size_t(e)].empty() || res || (*projected_scores)[size_t(e)] > 0.f) ranked.push_back(e);
+        }
+    } else {
+        ranked = active;
+    }
     std::sort(ranked.begin(), ranked.end(), hotter);
     const size_t keep_n = std::min(ranked.size(), size_t(std::max(1, slots_bank)));
     out.tail_hot.assign(ranked.begin(), ranked.begin() + long(keep_n));
@@ -217,17 +249,23 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     };
 
     if (borrowed) {
-        // Run colder experts first and hottest last in temporary-bank-sized lots.
-        std::vector<int> order(ranked.rbegin(), ranked.rend());
+        // Run colder active experts first and hottest last in temporary-bank-sized lots.
+        std::vector<int> active_ranked = active;
+        std::sort(active_ranked.begin(), active_ranked.end(), hotter);
+        std::vector<int> order(active_ranked.rbegin(), active_ranked.rend());
         pack(order, std::min(slots_bank, std::max(1, temp_slots)));
         return out;
     }
 
+    const int eff_prob = (use_proj && prob_slots > 0 && slots_bank > prob_slots) ? prob_slots : 0;
+    const size_t target_n = std::min(ranked.size(), size_t(std::max(1, slots_bank - eff_prob)));
     std::vector<uint8_t> target(size_t(E), 0);
-    for (int e : out.tail_hot) target[size_t(e)] = 1;
+    for (size_t i = 0; i < target_n; ++i) target[size_t(ranked[i])] = 1;
 
     std::vector<int> res_ids, cold_misses, hot_misses;
-    int hot_res = 0;
+    int hot_res = 0, target_res = 0;
+    for (int e = 0; e < E; ++e)
+        if (target[size_t(e)] && size_t(e) < is_resident.size() && is_resident[size_t(e)]) ++target_res;
     for (int e : active) {
         if (size_t(e) < is_resident.size() && is_resident[size_t(e)]) {
             res_ids.push_back(e);
@@ -239,8 +277,10 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
         }
     }
 
-    // Cold misses ascending by total count; hot misses ascending by post-prefill priority so hottest land last.
+    // Cold misses ascending by priority; hot misses ascending so hottest land last.
     auto colder = [&](int a, int b) {
+        if (use_proj && (*projected_scores)[size_t(a)] != (*projected_scores)[size_t(b)])
+            return (*projected_scores)[size_t(a)] < (*projected_scores)[size_t(b)];
         if (tail_cnt[size_t(a)] != tail_cnt[size_t(b)]) return tail_cnt[size_t(a)] < tail_cnt[size_t(b)];
         if (buckets[size_t(a)].size() != buckets[size_t(b)].size()) return buckets[size_t(a)].size() < buckets[size_t(b)].size();
         return a < b;
@@ -248,12 +288,17 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     std::sort(cold_misses.begin(), cold_misses.end(), colder);
     std::sort(hot_misses.begin(), hot_misses.end(), colder);
 
-    // Keep cold lots small enough that MixedExpertCache never has to evict the hot resident set.
+    // Keep cold lots small enough that MixedExpertCache never has to evict the hot resident set,
+    // without chopping cold-start or post-shift banks (where target_res is small) into tiny scan_slots waves.
     const int protected_res = std::min(hot_res, (slots_bank * 3) / 4);
-    const int cold_lot_cap = std::max(1, std::min(slots_bank, std::max(slots_bank - protected_res, slots_bank / 4)));
+    const int cold_lot_cap = (use_proj && scan_slots > 0)
+                                 ? std::max(1, std::min(slots_bank, std::max(scan_slots, slots_bank - target_res)))
+                                 : std::max(1, std::min(slots_bank, std::max(slots_bank - protected_res, slots_bank / 4)));
 
     pack(res_ids, slots_bank);
+    out.cold_lot_begin = out.lots.size();
     pack(cold_misses, cold_lot_cap);
+    out.cold_lot_end = out.lots.size();
     pack(hot_misses, slots_bank);
     return out;
 }

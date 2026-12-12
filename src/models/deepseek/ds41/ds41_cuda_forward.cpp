@@ -4,6 +4,7 @@
 #include "device_caps.hpp"
 #include "device_free_cuda.hpp"
 #include "ds41_kernels.cuh"
+#include "expert_heat_policy.hpp"
 #include "moe_common.cuh"
 #include "prefill_observer_cuda.hpp"
 #include "quant_kernels.cuh"
@@ -1247,14 +1248,18 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     std::vector<uint8_t> res_mask(size_t(E), 0);
                     if (ready) {
                         for (int e = 0; e < E; ++e)
-                            if (!buckets[size_t(e)].empty() && bank->resident(local_layer, e)) res_mask[size_t(e)] = 1;
+                            if (bank->resident(local_layer, e)) res_mask[size_t(e)] = 1;
                     }
                     const int tail_start = std::max(0, n - kDs41PlanTailTokens) * K;
                     for (int e = 0; e < E; ++e)
                         if (int(buckets[size_t(e)].size()) > pf.batch_cap)
                             throw std::runtime_error("deepseek41: expert batch exceeds prefill capacity");
+                    std::vector<int> tail_cnt, total_cnt;
+                    ds41_bucket_counts(buckets, tail_start, tail_cnt, total_cnt);
+                    const auto proj = bank->begin_prefill_window(local_layer, tail_cnt, total_cnt, planned_slots, layer_borrowed);
                     const auto planned = ds41_plan_prefill_lots(
-                        buckets, tail_start, res_mask, planned_slots, pf.batch_cap, layer_borrowed, temp_slots);
+                        buckets, tail_start, res_mask, planned_slots, pf.batch_cap, layer_borrowed, temp_slots,
+                        proj.empty() ? nullptr : &proj, ExpertHeatPolicy::kScanSlots, ExpertHeatPolicy::kProbationSlots);
                     if (layer_borrowed) {
                         auto &tail = borrow.hot->tail[local_layer];
                         tail = ds41_update_tail_hot(tail, planned.tail_hot, n, planned_slots);
@@ -1284,7 +1289,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     for (size_t li = 0; li < planned.lots.size(); ++li) {
                         gate.check();
                         const auto &lot = planned.lots[li];
-                        const auto phys = bank->prepare(local_layer, lot, layer_borrowed ? temp_slots : 0);
+                        const bool protect_scan = !layer_borrowed && li >= planned.cold_lot_begin && li < planned.cold_lot_end;
+                        const auto phys = bank->prepare_prefill_lot(local_layer, lot, layer_borrowed ? temp_slots : 0, protect_scan);
 
                         int cap = 1, a_batch = 0;
                         for (int e : lot) {
@@ -1383,6 +1389,15 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         if (hi < cfg.n_layer) {
             relay_buffers(outgoing, true, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand, pf.cand_stride);
             lap(Ds41Prof::relay_send);
+            if (do_sample && bank && (borrow.release_work_after || bank->refill_queued())) {
+                // Final window sent to the next rank: once send completes, release pf_work and seed
+                // this rank's borrowed banks while downstream ranks compute the remaining layers.
+                // Cap the extra synchronous loader drip to peer_drip_bytes so rank 0 never stalls
+                // pick_next_token behind a multi-GB refill on cold pages.
+                synchronize();
+                release_prefill_borrow(borrow, /*allow_refill=*/true);
+                if (n >= 256 && peer_drip_bytes > 0) drip_refill_quietly(peer_drip_bytes);
+            }
         }
 
         if (hi == cfg.n_layer && do_sample) {

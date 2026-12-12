@@ -1,5 +1,6 @@
 // Pure CPU tests for DeepSeek-V4.1 VRAM budget, bank borrowing, and hot-preserving prefill lot planning.
 #include "ds41_plan.hpp"
+#include "expert_heat_policy.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -226,6 +227,105 @@ void test_tail_hot_across_windows() {
           "a short last window keeps the earlier prompt tail behind its own experts");
     check(ds41_update_tail_hot({}, {5}, 1, 4) == std::vector<int>({5}), "first window starts the ranking");
 }
+void test_adaptive_heat_policy() {
+    using namespace tqllm;
+    check(kDs41PeerDripExperts == 12, "peer drip budget raised to 12 experts for GPU repack");
+
+    // 1. Online ARC-Heat: repeated prefill overlap boosts w_long; topic shift collapses w_long.
+    const int E = 40, cap = 20;
+    ExpertHeatPolicy pol;
+    pol.init(2, E);
+    std::vector<int> tail_a(size_t(E), 0), tot_a(size_t(E), 0);
+    for (int e = 0; e < 20; ++e) { tail_a[size_t(e)] = 10 + (20 - e); tot_a[size_t(e)] = 20; }
+    for (int e = 20; e < E; ++e) { tail_a[size_t(e)] = 0; tot_a[size_t(e)] = 5; }
+    const auto p0 = pol.begin_prefill_window(0, tail_a, tot_a, cap, /*apply_credit_now=*/true);
+    check(pol.w_long[0] == 0.f && p0[0] > p0[19] && p0[19] > p0[20],
+          "cold start stays at pure recency and ranks tail experts highest");
+    // Simulate decode hits/misses on experts 0..19 so long_h grows > 0.5.
+    std::vector<int> slots(static_cast<size_t>(cap));
+    std::iota(slots.begin(), slots.end(), 0);
+    std::vector<uint64_t> ages(size_t(cap), 10);
+    std::vector<uint8_t> prot;
+    bool prob_lru = false;
+    for (int step = 0; step < 5; ++step) {
+        pol.prepare_decode(0, cap, slots, ages, {}, prot, prob_lru);
+        pol.credit_decode(0, {0, 1, 2, 3, 4, 5});
+    }
+    // Same-domain prefill window -> overlap >= 0.65 boosts w_long.
+    (void)pol.begin_prefill_window(0, tail_a, tot_a, cap, /*apply_credit_now=*/true);
+    check(pol.w_long[0] >= 0.34f, "same-domain prefill overlap raises w_long");
+
+    // Topic shift (disjoint tail 20..39) -> overlap < 0.65 drops w_long and decays long_h by 0.50.
+    const float w_before_shift = pol.w_long[0];
+    const float l0_before_shift = pol.long_h[0];
+    std::vector<int> tail_b(size_t(E), 0), tot_b(size_t(E), 0);
+    for (int e = 20; e < E; ++e) { tail_b[size_t(e)] = 12; tot_b[size_t(e)] = 25; }
+    (void)pol.begin_prefill_window(0, tail_b, tot_b, cap, /*apply_credit_now=*/true);
+    check(pol.w_long[0] <= w_before_shift * 0.26f && pol.long_h[0] <= l0_before_shift * 0.51f,
+          "topic shift rapidly collapses w_long and decays stale long_h");
+
+    // 2. Scan protection & decode probation LRU: top (cap - scan_k) / (cap - prob_k) residents protected.
+    ExpertHeatPolicy p2;
+    p2.init(1, 32);
+    p2.w_long[0] = 0.5f;
+    for (int e = 0; e < 20; ++e) { p2.short_h[size_t(e)] = float(20 - e); p2.long_h[size_t(e)] = float(40 - e); }
+    std::vector<int> s2(20);
+    std::iota(s2.begin(), s2.end(), 0);
+    std::vector<uint64_t> a2(20);
+    for (int j = 0; j < 20; ++j) a2[size_t(j)] = uint64_t(100 - j);  // slot 19 is oldest among probation 14..19
+    a2[14] = 1;  // make slot 14 the oldest among the bottom 6 probation slots (14..19)
+    std::vector<uint8_t> drip(20, 0), prot2;
+    bool use_lru = false;
+    p2.prepare_decode(0, 20, s2, a2, {25}, prot2, use_lru);
+    check(use_lru, "decode probation activates LRU when w_long >= 0.25 and cap > 6");
+    bool skipped = false;
+    const int vic = p2.pick_victim(0, s2, a2, drip, [](int) { return false; }, prot2, use_lru, skipped);
+    check(vic == 14, "probation LRU evicts oldest probation slot (14) while protecting top 14 blended residents");
+
+    // 3. Snapshot save/restore preserves exact state (used by drip_from_loader).
+    const auto snap = p2.save_layer(0);
+    p2.prepare_decode(0, 20, s2, a2, {25, 26, 27}, prot2, use_lru);
+    p2.credit_decode(0, {25, 26, 27});
+    check(p2.w_long[0] != snap.w_long, "decode burst mutates policy state");
+    p2.restore_layer(0, snap);
+    check(p2.w_long[0] == snap.w_long && p2.short_h == snap.short_h && p2.long_h == snap.long_h,
+          "save_layer/restore_layer restores policy bit-identically");
+
+    // 4. ds41_plan_prefill_lots with projected ARC-Heat scores preserves decode-hot residents & scan caps.
+    std::vector<std::vector<int>> pbuck(40);
+    for (int e = 0; e < 12; ++e) pbuck[size_t(e)] = {100, 101};       // resident + active
+    for (int e = 12; e < 36; ++e) pbuck[size_t(e)] = {1, 2};          // cold misses
+    for (int e = 36; e < 38; ++e) pbuck[size_t(e)] = {105, 106, 107}; // hot misses
+    std::vector<uint8_t> pres(40, 0);
+    for (int e = 0; e < 20; ++e) pres[size_t(e)] = 1;                 // 12..19 are resident, inactive, high long score
+    std::vector<float> pscores(40, 0.f);
+    for (int e = 0; e < 12; ++e) pscores[size_t(e)] = 50.f - float(e);
+    for (int e = 12; e < 20; ++e) pscores[size_t(e)] = 40.f;          // inactive but decode-hot
+    for (int e = 36; e < 38; ++e) pscores[size_t(e)] = 60.f;          // hottest misses
+    const auto aplan = ds41_plan_prefill_lots(pbuck, 50, pres, 24, 1024, false, 48, &pscores, 4, 4);
+    check(aplan.cold_lot_begin < aplan.cold_lot_end && aplan.cold_lot_end < aplan.lots.size(),
+          "projected plan separates resident, cold-scan, and hot-miss lot ranges");
+    // slots_bank=24, prob=4 -> target_n=20 (36,37 hot misses + 18 hot residents) -> cold_lot_cap = max(4, 24-18) = 6.
+    for (size_t i = aplan.cold_lot_begin; i < aplan.cold_lot_end; ++i)
+        check(int(aplan.lots[i].size()) <= 6, "projected cold lots respect free non-target slots cap when bank is warm");
+    check(std::find(aplan.tail_hot.begin(), aplan.tail_hot.end(), 15) != aplan.tail_hot.end(),
+          "projected tail_hot retains high-score inactive decode residents for refill");
+    check(aplan.lots.back().size() == 2 && aplan.lots.back()[0] == 36 && aplan.lots.back()[1] == 37,
+          "hot projected misses land in the final lot");
+
+    // 4b. Saturated warm bank (all 20 target experts resident) caps cold lots tightly at scan_slots (4).
+    std::vector<uint8_t> pres_sat = pres;
+    pres_sat[36] = 1; pres_sat[37] = 1;
+    const auto splan = ds41_plan_prefill_lots(pbuck, 50, pres_sat, 24, 1024, false, 48, &pscores, 4, 4);
+    for (size_t i = splan.cold_lot_begin; i < splan.cold_lot_end; ++i)
+        check(int(splan.lots[i].size()) <= 4, "saturated warm bank caps cold lots at scan_slots");
+
+    // 5. Cold bank (no residents) does not chop cold misses into tiny scan_slots waves.
+    std::vector<uint8_t> pres_cold(40, 0);
+    const auto cplan = ds41_plan_prefill_lots(pbuck, 50, pres_cold, 24, 1024, false, 48, &pscores, 4, 4);
+    check(cplan.cold_lot_end - cplan.cold_lot_begin == 1 && cplan.lots[cplan.cold_lot_begin].size() > 4,
+          "cold bank streams cold misses in a single wide lot instead of scan_slots chunks");
+}
 }  // namespace
 
 int main() {
@@ -237,6 +337,7 @@ int main() {
     test_ledger_survives_moved_borrow();
     test_tail_hot_across_windows();
     test_slot_weights();
+    test_adaptive_heat_policy();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;

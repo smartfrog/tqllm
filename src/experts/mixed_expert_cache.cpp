@@ -2,6 +2,7 @@
 #include "cpu_pool.hpp"
 #include "cuda_compat.hpp"
 #include "expert_bank_plan.hpp"
+#include "expert_heat_policy.hpp"
 #include "moe_kernels.cuh"
 #include "udq_gpu_repack.cuh"
 #include "debug.hpp"
@@ -139,6 +140,7 @@ struct MixedExpertCache::State {
         return dt >= 256 ? 0.f : heat[k] * heat_pow[dt];
     }
     std::array<float, 256> heat_pow{};
+    bool adaptive_heat = false; ExpertHeatPolicy policy;
     std::vector<uint32_t> evicted_at, layer_calls;  // refetch accounting: the layer's call count at an expert's eviction (0: never)
     void note_evict(int layer, Bank & b, int slot) {
         const int old = b.ids[size_t(slot)]; if (old < 0) return;
@@ -319,6 +321,7 @@ struct MixedExpertCache::State {
             throw std::invalid_argument("mixed cache: invalid dimensions or source");
         frequency.resize(size_t(l) * e); heat.assign(size_t(l) * e, 0.f); heat_at.assign(size_t(l) * e, 0u); layer_uses.assign(size_t(l), 0u);
         heat_pow[0] = 1.f; for (size_t k = 1; k < heat_pow.size(); ++k) heat_pow[k] = heat_pow[k - 1] * kHeatDecay;
+        policy.init(l, e);
         mark.assign(size_t(e), 0u); where.assign(size_t(e), -1);
         {
             std::lock_guard<std::mutex> lock(link_traces_mu());
@@ -587,7 +590,9 @@ constexpr double kValueDecay = 0.05;
 template <class B> static double slot_value(const B & bank, int j, uint64_t freq, uint64_t clock) {
     return double(freq) / (1.0 + kValueDecay * double(clock - bank.ages[j])) + (clock - bank.pf_age[j] < 50 && bank.pf_age[j] ? 1.0 : 0.0);
 }
-std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids, int temporary_slots) {
+std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids, int temporary_slots) { return prepare_impl(layer, ids, temporary_slots, false, false); }
+std::vector<int> MixedExpertCache::prepare_prefill_lot(int layer, const std::vector<int> & ids, int temporary_slots, bool protect_scan) { return prepare_impl(layer, ids, temporary_slots, true, protect_scan); }
+std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int> & ids, int temporary_slots, bool prefill_lot, bool protect_scan) {
     auto & s = *state_;
     if (s.tier && !s.tier_prefetch && !s.miss_stream)
         throw std::logic_error("mixed cache: demand-only host tier requires a bound miss stream");
@@ -927,6 +932,12 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         repacked.resize(pipeline ? kLoaderLot : early_dma ? 1 : incoming.size());
         if (!pipeline && !early_dma) repack(0, incoming.size());
     }
+    const bool use_adaptive = s.adaptive_heat && !host_coherent(), restore_policy_on_err = use_adaptive && !temporary_slots && !prefill_lot;
+    std::vector<uint8_t> protected_slots; bool use_prob_lru = false; ExpertHeatPolicy::LayerSnapshot policy_snap;
+    if (use_adaptive && !temporary_slots) {
+        if (prefill_lot) { if (protect_scan) s.policy.mark_top_slots(layer, bank->ids, bank->ages, std::max(0, bank->cap - ExpertHeatPolicy::kScanSlots), protected_slots); }
+        else { policy_snap = s.policy.save_layer(layer); s.policy.prepare_decode(layer, bank->cap, bank->ids, bank->ages, missing, protected_slots, use_prob_lru); }
+    }
     try {
     for (size_t in_idx = 0; in_idx < incoming.size(); ++in_idx) {
         if (gpu_repack) {
@@ -965,7 +976,9 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         double vt = 0;  // value of the current target (computed when it changes, not on every slot)
         const bool by_heat = !host_coherent();
         bool skipped_drip = false;
-        for (int j = 0; j < bank->cap; ++j) {
+        if (use_adaptive) {
+            target = s.policy.pick_victim(layer, bank->ids, bank->ages, bank->dripping, is_needed, protected_slots, use_prob_lru, skipped_drip);
+        } else for (int j = 0; j < bank->cap; ++j) {
             const int old = bank->ids[j]; if (is_needed(old)) continue;
             if (bank->dripping[size_t(j)]) { skipped_drip = true; continue; }  // the drip batch still writes it
             if (old < 0) { target = j; break; }
@@ -1234,6 +1247,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         checked(cudaEventRecord(s.miss_done, up)); s.miss_pending = true;
     }
     } catch (...) {
+        if (restore_policy_on_err) s.policy.restore_layer(layer, policy_snap);
         for (auto [id, target] : batch_commit) { if (bank->ids[target] == id) bank->ids[target] = -1; if (s.where[id] == target) s.where[id] = -1; }
         // A later read or submission may fail after earlier records started DMA. Drain every submitted stream.
         if (!s.tier && !pipeline && !early_dma && !gpu_repack) try { flush_batch(); } catch (...) {}
@@ -1263,6 +1277,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         const size_t k = size_t(layer) * s.experts + id;
         s.heat[k] = s.heat_of(layer, id) + 1.f; s.heat_at[k] = s.layer_uses[size_t(layer)];
     }
+    if (use_adaptive && !temporary_slots) { if (prefill_lot) s.policy.credit_prefill_lot(layer, needed); else s.policy.credit_decode(layer, needed); }
     bank->touched = ++s.clock; s.active = layer; return physical;
 }
 
@@ -1537,7 +1552,9 @@ int MixedExpertCache::drip_from_loader(size_t budget) {
             const int active = s.active;
             const auto missed = s.missed;
             const auto counters = s.counters;
+            const auto policy_snap = s.adaptive_heat ? s.policy.save_layer(layer) : ExpertHeatPolicy::LayerSnapshot{};
             const auto slot = prepare(layer, batch);
+            if (s.adaptive_heat) s.policy.restore_layer(layer, policy_snap);
             for (size_t i = 0; i < batch.size(); ++i) {
                 const size_t k = size_t(layer) * s.experts + size_t(batch[i]);
                 s.frequency[k] = freq[i]; s.heat[k] = heat[i]; s.heat_at[k] = heat_at[i];
@@ -1603,7 +1620,8 @@ std::vector<int> MixedExpertCache::hot_resident_experts(int layer) const {
     for (int j = 0; j < it->second->cap; ++j) {
         const int id = it->second->ids[size_t(j)];
         if (id < 0) continue;
-        rows.push_back({id, s.heat_of(layer, id), s.frequency[size_t(layer) * s.experts + size_t(id)], it->second->ages[size_t(j)]});
+        rows.push_back({id, (s.adaptive_heat && !host_coherent()) ? s.policy.blended(layer, id) : s.heat_of(layer, id),
+                        s.frequency[size_t(layer) * s.experts + size_t(id)], it->second->ages[size_t(j)]});
     }
     std::sort(rows.begin(), rows.end(), [](const Entry & a, const Entry & b) {
         if (a.h != b.h) return a.h > b.h;
@@ -1630,6 +1648,10 @@ void MixedExpertCache::set_batch_source(BatchSource source) { state_->batch_sour
 void MixedExpertCache::set_async_batch_source(AsyncBatchSource source) { state_->async_batch_source=std::move(source); }
 void MixedExpertCache::set_loader_miss_pipeline(bool enabled) {
     state_->pipeline_loader_misses = enabled && !state_->repack_pool_unavailable;
+}
+void MixedExpertCache::set_adaptive_heat(bool enabled) { state_->adaptive_heat = enabled; }
+std::vector<float> MixedExpertCache::begin_prefill_window(int layer, const std::vector<int> & tc, const std::vector<int> & tot, int cap, bool borrowed) {
+    return (state_->adaptive_heat && !host_coherent()) ? state_->policy.begin_prefill_window(layer, tc, tot, cap, borrowed) : std::vector<float>{};
 }
 void MixedExpertCache::set_staged_misses(bool enabled) {
     auto & s = *state_; checked(cudaStreamSynchronize(s.stream));
@@ -1930,7 +1952,7 @@ void MixedExpertCache::release_bank(int layer) {
     if (s.active == layer) s.active = -1;
     ++s.counters.bank_drops; s.banks.erase(it);
 }
-void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); }
+void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); s.policy.reset(); }
 void MixedExpertCache::add_device_counters(uint64_t hits, uint64_t misses, uint64_t prefetched, uint64_t bytes) {
     auto & s = *state_; s.counters.hits += hits; s.counters.misses += misses; s.counters.transfer_bytes += bytes; s.prefetch_count += prefetched;
 }
@@ -1953,6 +1975,6 @@ void MixedExpertCache::clear() {
     auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.drip_quiesce();
     checked(s.raw_repack.sync_split());
     s.active = -1; s.banks.clear(); s.refill_queue.clear();
-    std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); s.counters = {}; s.peak = s.clock = 0;
+    std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); s.policy.reset(); s.counters = {}; s.peak = s.clock = 0;
 }
 }

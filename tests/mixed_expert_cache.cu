@@ -1263,6 +1263,37 @@ static void run() {
         selected = &cache;
         std::puts("unregistered prepacked + alternating staging/device_staging sizes PASS");
     }
+    {   // Adaptive ARC-Heat scan-resistant prefill + decode probation + ranking.
+        const int cap = 20, exps = 40;
+        MixedExpertCache::Source src_a = [&](int, int e) -> std::array<ExpertPayload, 3> {
+            const auto & r = raw[size_t(e % experts)];
+            return {{{types[0][0], {r[0].data(), r[0].size()}},
+                     {types[0][1], {r[1].data(), r[1].size()}},
+                     {types[0][2], {r[2].data(), r[2].size()}}}};
+        };
+        MixedExpertCache arc(1, exps, hidden, ff, cap, size_t(1) << 30, src_a, nullptr);
+        arc.set_adaptive_heat(true);
+        // Warm bank with 20 experts (0..19) and heavily decode experts 0..3 so they are top-4 blended residents.
+        std::vector<int> init_ids(static_cast<size_t>(cap));
+        for (int e = 0; e < cap; ++e) init_ids[size_t(e)] = e;
+        arc.prepare_for_compute(0, init_ids);
+        for (int step = 0; step < 6; ++step) arc.prepare_for_compute(0, {0, 1, 2, 3});
+        // Stream 16 cold prefill misses (20..35) with protect_scan=true: top (20 - 16) = 4 residents (0..3) must survive!
+        std::vector<int> tc(static_cast<size_t>(exps), 0), tot(static_cast<size_t>(exps), 1);
+        for (int e = 0; e < 4; ++e) tc[size_t(e)] = 10;
+        const auto proj = arc.begin_prefill_window(0, tc, tot, cap, false);
+        require(proj.empty() || (proj[0] > proj[20] && proj[3] > proj[20]), "adaptive prefill projects hot residents above cold");
+        arc.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, false);
+        arc.prepare_prefill_lot(0, {20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}, 0, true);
+        arc.wait_misses();
+        if (!proj.empty()) {  // PCIe discrete GPU (!host_coherent)
+            for (int e = 0; e < 4; ++e)
+                require(arc.resident(0, e), "adaptive prefill scan protection preserved top hot residents");
+            const auto hot = arc.hot_resident_experts(0);
+            require(hot.size() == size_t(cap) && hot[0] < 4 && hot[3] < 4, "hot_resident_experts ranks by blended ARC-Heat");
+        }
+        std::puts("adaptive ARC-Heat scan-resistant prefill & ranking PASS");
+    }
     std::puts("mixed IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS + IQ4_NL/Q2_0 banks: cold/warm/grouped/duplicates/per-expert/eviction/budget/clear PASS");
 }
 int main() { try { run_loader_pipeline(); run_small_miss_early_dma(); run_gpu_repack_pipeline(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }
