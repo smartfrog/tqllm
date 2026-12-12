@@ -14,6 +14,7 @@
 #include "tq3_expert_cache.hpp"
 
 #include <cublas_v2.h>
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <exception>
@@ -220,7 +221,7 @@ struct Ds41Cuda final : Engine {
     const int lo, hi;
     const std::shared_ptr<TpComm> tp;
     const bool reference_quant, prompt_reuse, compact_ckv;
-    const size_t ckv_row_bytes, ik_row_bytes;
+    const size_t swa_row_bytes, ckv_row_bytes, ik_row_bytes;
     const int chunk, ring_rows, max_compressed, block_stride;
     const Ds41Cut incoming, outgoing;
     const int index_group;
@@ -290,6 +291,7 @@ struct Ds41Cuda final : Engine {
     std::vector<int> layer_tier_per_chunk;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
+    std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     std::unique_ptr<HostExpertTier> host_tier;
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
@@ -371,7 +373,8 @@ struct Ds41Cuda final : Engine {
                              const __half *x_in_h = nullptr);
     void attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                              float *att, float *mid, float *gin, float *gout, float *y_out,
-                             const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr);
+                             const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr,
+                             bool oa_dq_contiguous = false);
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention_at(const Ds41Layer &w, int layer, int pos, int n,
                       int *tk_ids, int *tk_counts, uint8_t *cand, const __half *x_h = nullptr);

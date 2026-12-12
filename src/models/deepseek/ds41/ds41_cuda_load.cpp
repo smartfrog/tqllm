@@ -92,6 +92,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse),
       compact_ckv(quant && (cfg.head_dim % 32 == 0) && (cfg.indexer_head_dim % 32 == 0)),
+      swa_row_bytes(compact_ckv ? size_t(cfg.head_dim) * sizeof(__half) : size_t(cfg.head_dim) * sizeof(float)),
       ckv_row_bytes(compact_ckv ? tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) : size_t(cfg.head_dim) * sizeof(float)),
       ik_row_bytes(compact_ckv ? tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32)
                                : size_t(cfg.indexer_head_dim) * sizeof(float)),
@@ -461,9 +462,11 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     bank->set_adaptive_heat(true);
     if (any_partial && host_tier_plan.elastic_chunks > 0) {
         const int readers = std::max(1, std::min(4, int(std::max(1u, std::thread::hardware_concurrency()) / (2 * size_t(local_ranks)))));
-        auto load_fn = [projs = std::move(tier_projs), tiled = tiled_experts](int l, int expert, char *dst) {
+        auto load_fn = [projs = std::move(tier_projs), tiled = tiled_experts,
+                        discard = host_tier_discard_pages](int l, int expert, char *dst) {
             size_t off = 0;
             std::vector<char> scratch;
+            const bool drop_pages = discard && discard->load(std::memory_order_relaxed);
             for (int p = 0; p < 3; ++p) {
                 const auto &pr = projs[size_t(l)][size_t(p)];
                 const auto raw = pr.map->expert(pr.name, uint64_t(expert));
@@ -479,7 +482,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                     if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, dst_p, pr.stride, dst_aux, pr.aux_stride, m))
                         throw std::logic_error("deepseek41: host tier load_into refused " + pr.name);
                 }
-                (void) pr.map->discard_pages(raw);
+                if (drop_pages) (void) pr.map->discard_pages(raw);
                 off += pr.stride + pr.aux_stride;
             }
         };
@@ -561,6 +564,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     const size_t attached_bytes = size_t(now) * host_tier->chunk_bytes();
     const bool cb = ds41_host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
     host_tier_plan.copy_back = cb;
+    host_tier_discard_pages->store(cb, std::memory_order_relaxed);
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/cb);
     host_tier_enabled_in_bank = true;
     if (now != before)
@@ -656,7 +660,7 @@ void Ds41Cuda::allocate_state() {
     const int index_d = cfg.indexer_head_dim, index_h = cfg.indexer_heads;
     const int F = cfg.ff_exp, Fsh = F * cfg.n_expert_shared, assign = chunk * cfg.n_experts_used;
     kv_memory = make_cuda_kv_memory(s());
-    swa.init(*kv_memory, hi - lo, ring_rows, size_t(D) * sizeof(float));
+    swa.init(*kv_memory, hi - lo, ring_rows, swa_row_bytes);
     compressed.resize(cfg.n_layer);
     pending_values.resize(cfg.n_layer);
     pending_gates.resize(cfg.n_layer);
@@ -752,12 +756,13 @@ std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg,
                                        uint64_t total_free_budget, bool reference_quant) {
     const uint64_t row = sizeof(float) * uint64_t(cfg.head_dim);
     const bool fp4_kv = reference_quant && (cfg.head_dim % 32) == 0 && (cfg.indexer_head_dim % 32) == 0;
+    const uint64_t swa_row = fp4_kv ? sizeof(__half) * uint64_t(cfg.head_dim) : row;
     const uint64_t comp_row = fp4_kv
                                   ? uint64_t(tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) +
                                              tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32))
                                   : row + sizeof(float) * uint64_t(cfg.indexer_head_dim);
     const uint64_t swa_rows = std::min<uint64_t>(context, uint64_t(cfg.sliding_window) + std::max(kDs41Chunk - 1, kDs41PrefixSlack));
-    std::vector<uint64_t> costs(cfg.n_layer, row * swa_rows);
+    std::vector<uint64_t> costs(cfg.n_layer, swa_row * swa_rows);
     std::vector<uint64_t> exp_slot(cfg.n_layer, 0);
     for (const auto &[name, tensor] : g.tensors) {
         if (name.compare(0, 4, "blk.") != 0 || name.find("_vl.") != std::string::npos) continue;

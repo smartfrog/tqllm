@@ -606,7 +606,9 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
                 expected_saved += rows * (fp32_row - fp4_row);
             }
         }
-        check(b4 < b32 && (b32 - b4) == expected_saved, "reference_quant compacts compressed KV storage");
+        expected_saved += size_t(cfg.n_layer) * size_t(static_cast<Ds41Cuda &>(*fp4_eng).ring_rows) *
+                          size_t(cfg.head_dim) * (sizeof(float) - sizeof(__half));
+        check(b4 < b32 && (b32 - b4) == expected_saved, "reference_quant compacts compressed KV and SWA storage");
     }
     return g_failures;
 }

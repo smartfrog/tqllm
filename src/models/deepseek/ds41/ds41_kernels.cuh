@@ -36,6 +36,8 @@ void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const flo
 
 // OCP FP8 E4M3fn block-32 E8M0 activation rounding in place (width % 32 == 0).
 void ds41_fp8_round(float * data, int rows, int width, cudaStream_t s);
+// Fused OCP FP8 E4M3fn block-32 E8M0 activation rounding directly into FP16 output (width % 32 == 0).
+void ds41_fp8_round_to_half(const float * in, __half * out, int rows, int width, cudaStream_t s);
 
 // FP4 E2M1 activation rounding in place: e4m3_scale=true -> blk 16 E4M3; false -> blk 32 E8M0.
 void ds41_fp4_round(float * data, int rows, int width, int blk, bool e4m3_scale, cudaStream_t s);
@@ -74,8 +76,9 @@ void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv
 
 // ---- ds41_attn.cu ----
 
-// Write kv[T, D] into ring[(pos0 + t) % ring_cap, D].
-void ds41_swa_write_ring(const float * kv, float * ring, int D, int ring_cap, int pos0, int T, cudaStream_t s);
+// Write kv[T, D] into ring[(pos0 + t) % ring_cap, D] (FP32 when !swa_fp16, clamped FP16 when swa_fp16).
+void ds41_swa_write_ring(const float * kv, void * ring, int D, int ring_cap, int pos0, int T, cudaStream_t s,
+                         bool swa_fp16 = false);
 
 // Write n_rows of ckv[n_rows, D] and ik[n_rows, idx_d] into caches starting at row dst_row0.
 void ds41_ckv_write(const float * ckv, const float * ik, float * ckv_dst, float * ik_dst,
@@ -91,36 +94,46 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                          int idx_h, int idx_d, int top_k, int cand_blk_size, int cand_top_k_blocks,
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
-                         int bmax_stride = -1, bool ik_fp4 = false);
+                         int bmax_stride = -1, bool ik_fp4 = false, bool iq_fp4 = false);
+
+// ---- ds41_idx_tc.cu ----
+
+// Tensor-core FP16 MMA indexer scoring for FP4 E2M1xE8M0 ik & iq on sm_80+; returns false to fall back to ds41_attn.cu.
+bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_cache,
+                           const uint8_t * cand_blk_in, float * scores,
+                           int idx_h, int idx_d, int cand_blk_size, bool use_cand_mask,
+                           int ratio, int pos0, int max_valid, int max_valid_stride,
+                           int max_blocks_stride, int T, cudaStream_t s);
 
 // Sparse SWA + compressed attention for T tokens starting at pos0.
 // SWA window uses ring[(p) % ring_cap] for p in [max(0, pos - win + 1), pos].
 // Optional split_scratch ([split_k, nh, D + 2] floats) enables Split-K FlashDecoding when T == 1.
-void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
+void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                       const int * topk_ids, const int * topk_counts, float * out,
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                       float scale, bool has_ckv, int T, cudaStream_t s,
-                      float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false);
+                      float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false, bool swa_fp16 = false);
 
 // ---- ds41_attn_mqa.cu ----
 
 // Multi-head MQA shared-KV variant of ds41_sparse_attn; returns false when geometry/alignment falls back to ds41_attn.cu.
-bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
+bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                           const int * topk_ids, const int * topk_counts, float * out,
                           int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                           float scale, bool has_ckv, int T, cudaStream_t s,
-                          float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false);
+                          float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false, bool swa_fp16 = false);
 
 // ---- ds41_attn_mqa_tc.cu ----
 
 // Tensor-core FP16 MMA prefill MQA for D == 512, nh >= 16 on sm_80+; returns false to fall back to ds41_attn_mqa.cu.
-bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
+bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                              const int * topk_ids, const int * topk_counts, float * out,
                              int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                             float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false);
-bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
+                             float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false, bool swa_fp16 = false);
+bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                                    const int * topk_ids, const int * topk_counts, float * part_acc, float * part_md,
                                    int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                                   float scale, bool has_ckv, int split_k, cudaStream_t s, bool ckv_fp4 = false);
+                                   float scale, bool has_ckv, int split_k, cudaStream_t s, bool ckv_fp4 = false,
+                                   bool swa_fp16 = false);
 
 }  // namespace tqllm_cuda

@@ -130,12 +130,24 @@ __global__ void k_hc_mixes(const float * h, const float * raw_mix, const float *
     const int t = blockIdx.x;
     const size_t hc_dim = size_t(hc) * H;
     const float * ht = h + size_t(t) * hc_dim;
-    double ss = 0.0;
-    for (size_t i = threadIdx.x; i < hc_dim; i += blockDim.x) {
-        const double v = double(ht[i]);
-        ss += v * v;
+    float ss_f = 0.0f;
+    if ((hc_dim & 3u) == 0u && (reinterpret_cast<uintptr_t>(ht) & 15u) == 0u) {
+        const float4 * ht4 = reinterpret_cast<const float4 *>(ht);
+        const size_t n4 = hc_dim >> 2;
+        for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 v = ht4[i];
+            ss_f = __fmaf_rn(v.x, v.x, ss_f);
+            ss_f = __fmaf_rn(v.y, v.y, ss_f);
+            ss_f = __fmaf_rn(v.z, v.z, ss_f);
+            ss_f = __fmaf_rn(v.w, v.w, ss_f);
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < hc_dim; i += blockDim.x) {
+            const float v = ht[i];
+            ss_f = __fmaf_rn(v, v, ss_f);
+        }
     }
-    ss = block_sum_f64(ss, red);
+    double ss = block_sum_f64(double(ss_f), red);
     constexpr int workers = HC4 ? 16 : 1;
     const int k = threadIdx.x;
     if (k >= workers) return;
@@ -289,6 +301,19 @@ __global__ void k_fp8_round(float * data, size_t total_blocks) {
     amax = fmaxf(amax, 1e-4f);
     const float s = exp2f(ceilf(log2f(amax / 448.0f)));
     p[lane] = round_e4m3fn_dev(fminf(fmaxf(x / s, -448.0f), 448.0f)) * s;
+}
+
+__global__ void k_fp8_round_to_half(const float * __restrict__ in, __half * __restrict__ out, size_t total_blocks) {
+    const size_t b = size_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (b >= total_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const size_t idx = b * 32 + size_t(lane);
+    const float x = in[idx];
+    float amax = fabsf(x);
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    amax = fmaxf(amax, 1e-4f);
+    const float s = exp2f(ceilf(log2f(amax / 448.0f)));
+    out[idx] = __float2half_rn(round_e4m3fn_dev(fminf(fmaxf(x / s, -448.0f), 448.0f)) * s);
 }
 
 __global__ void k_fp4_round(float * data, size_t total_blocks, int blk, bool e4m3_scale) {
@@ -505,10 +530,12 @@ void ds41_hc_post(const float * y, const float * res, const float * post, const 
     const size_t n = size_t(T) * size_t(H);
     if (!n || hc <= 0) return;
     if (hc > kMaxHc) throw std::runtime_error("ds41_hc_post: hc out of range");
+    const unsigned blk = n <= 16384u ? 64u : 256u;
+    const unsigned grd = unsigned((n + blk - 1u) / blk);
     if (hc == 4) {
-        k_hc_post_fixed<4><<<unsigned((n + 255) / 256), 256, 0, s>>>(y, res, post, comb, out, H, T);
+        k_hc_post_fixed<4><<<grd, blk, 0, s>>>(y, res, post, comb, out, H, T);
     } else {
-        k_hc_post_gen<<<unsigned((n + 255) / 256), 256, 0, s>>>(y, res, post, comb, out, hc, H, T);
+        k_hc_post_gen<<<grd, blk, 0, s>>>(y, res, post, comb, out, hc, H, T);
     }
 }
 
@@ -526,6 +553,14 @@ void ds41_fp8_round(float * data, int rows, int width, cudaStream_t s) {
     const size_t blocks = size_t(rows) * size_t(width / 32);
     const int warps_per_cta = 8;
     k_fp8_round<<<unsigned((blocks + warps_per_cta - 1) / warps_per_cta), warps_per_cta * 32, 0, s>>>(data, blocks);
+}
+
+void ds41_fp8_round_to_half(const float * in, __half * out, int rows, int width, cudaStream_t s) {
+    if (rows <= 0 || width <= 0) return;
+    if (width % 32 != 0) throw std::runtime_error("ds41_fp8_round_to_half: width must be a multiple of 32");
+    const size_t blocks = size_t(rows) * size_t(width / 32);
+    const int warps_per_cta = 8;
+    k_fp8_round_to_half<<<unsigned((blocks + warps_per_cta - 1) / warps_per_cta), warps_per_cta * 32, 0, s>>>(in, out, blocks);
 }
 
 void ds41_fp4_round(float * data, int rows, int width, int blk, bool e4m3_scale, cudaStream_t s) {

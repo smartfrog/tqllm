@@ -98,6 +98,16 @@ __global__ void k_swa_write_ring(const float * kv, float * ring, int D, int ring
     ring[size_t(slot) * D + d] = kv[idx];
 }
 
+__global__ void k_swa_write_ring_fp16(const float * kv, __half * ring, int D, int ring_cap, int pos0, int T) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(T) * D) return;
+    const int t = int(idx / size_t(D));
+    const int d = int(idx % size_t(D));
+    const int slot = (pos0 + t) % ring_cap;
+    const float v = fminf(fmaxf(kv[idx], -65504.0f), 65504.0f);
+    ring[size_t(slot) * D + d] = __float2half_rn(v);
+}
+
 __global__ void k_ckv_write(const float * ckv, const float * ik, float * ckv_dst, float * ik_dst,
                             int D, int idx_d, int dst_row0, int n_rows) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -331,10 +341,10 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
 }
 
 template <bool CKV_FP4>
-__global__ void k_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
+__global__ void k_sparse_attn(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                               const int * topk_ids, const int * topk_counts, float * out,
                               int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                              float scale, bool has_ckv) {
+                              float scale, bool has_ckv, bool swa_fp16) {
     __shared__ float red[32];
     const int h = blockIdx.x;
     const int t = blockIdx.y;
@@ -379,9 +389,15 @@ __global__ void k_sparse_attn(const float * q, const float * sinks, const float 
 
     for (int i = 0; i < n_swa; ++i) {
         const int slot = (p_start + i) % ring_cap;
-        const float * kv = swa_ring + size_t(slot) * D;
-        int e = 0;
-        for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) v_reg[e] = kv[d];
+        if (swa_fp16) {
+            const __half * kv = static_cast<const __half *>(swa_ring) + size_t(slot) * D;
+            int e = 0;
+            for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) v_reg[e] = __half2float(kv[d]);
+        } else {
+            const float * kv = static_cast<const float *>(swa_ring) + size_t(slot) * D;
+            int e = 0;
+            for (int d = threadIdx.x; d < D; d += kAttnBlock, ++e) v_reg[e] = kv[d];
+        }
         attend_v();
     }
 
@@ -407,10 +423,15 @@ __global__ void k_sparse_attn(const float * q, const float * sinks, const float 
 
 }  // namespace
 
-void ds41_swa_write_ring(const float * kv, float * ring, int D, int ring_cap, int pos0, int T, cudaStream_t s) {
+void ds41_swa_write_ring(const float * kv, void * ring, int D, int ring_cap, int pos0, int T, cudaStream_t s,
+                         bool swa_fp16) {
     const size_t n = size_t(T) * D;
     if (!n) return;
-    k_swa_write_ring<<<unsigned((n + 255) / 256), 256, 0, s>>>(kv, ring, D, ring_cap, pos0, T);
+    if (swa_fp16) {
+        k_swa_write_ring_fp16<<<unsigned((n + 255) / 256), 256, 0, s>>>(kv, static_cast<__half *>(ring), D, ring_cap, pos0, T);
+    } else {
+        k_swa_write_ring<<<unsigned((n + 255) / 256), 256, 0, s>>>(kv, static_cast<float *>(ring), D, ring_cap, pos0, T);
+    }
 }
 
 void ds41_ckv_write(const float * ckv, const float * ik, float * ckv_dst, float * ik_dst,
@@ -427,7 +448,7 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                          int idx_h, int idx_d, int top_k, int cand_blk_size, int cand_top_k_blocks,
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
-                         int bmax_stride, bool ik_fp4) {
+                         int bmax_stride, bool ik_fp4, bool iq_fp4) {
     if (T <= 0) return;
     if (ik_fp4 && (idx_d <= 0 || (idx_d % 32) != 0))
         throw std::runtime_error("ds41_indexer_select: ik_fp4 requires idx_d multiple of 32");
@@ -443,29 +464,34 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
             throw std::runtime_error("ds41_indexer_select: candidate blocks exceed stride");
     }
     if (max_valid > 0 && (is_cand_src || max_valid > top_k)) {
-        const int warps_per_blk = 4;
-        const bool pack4 = idx_h == kIdxHeads && idx_d == kIdxDim && cand_blk_size == kIdxBlock &&
-                           (!ik_fp4 || (reinterpret_cast<uintptr_t>(ik_cache) & 15) == 0);
-        const int keys_per_blk = warps_per_blk * (pack4 ? kIdxPack : 1);
-        const dim3 grid(unsigned(1 + (max_valid - 1) / keys_per_blk), unsigned(T));
-        const dim3 block(32, warps_per_blk);
-        if (pack4) {
-            if (ik_fp4) {
-                k_idx_score_4<true><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch, use_cand_mask,
-                                                           ratio, pos0, max_valid_stride, max_blocks_stride);
+        if (!(ik_fp4 && iq_fp4 &&
+              ds41_idx_score_tc_fp4(iq, iw, ik_cache, cand_blk_in, scores_scratch,
+                                    idx_h, idx_d, cand_blk_size, use_cand_mask,
+                                    ratio, pos0, max_valid, max_valid_stride, max_blocks_stride, T, s))) {
+            const int warps_per_blk = 4;
+            const bool pack4 = idx_h == kIdxHeads && idx_d == kIdxDim && cand_blk_size == kIdxBlock &&
+                               (!ik_fp4 || (reinterpret_cast<uintptr_t>(ik_cache) & 15) == 0);
+            const int keys_per_blk = warps_per_blk * (pack4 ? kIdxPack : 1);
+            const dim3 grid(unsigned(1 + (max_valid - 1) / keys_per_blk), unsigned(T));
+            const dim3 block(32, warps_per_blk);
+            if (pack4) {
+                if (ik_fp4) {
+                    k_idx_score_4<true><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch, use_cand_mask,
+                                                               ratio, pos0, max_valid_stride, max_blocks_stride);
+                } else {
+                    k_idx_score_4<false><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch, use_cand_mask,
+                                                                ratio, pos0, max_valid_stride, max_blocks_stride);
+                }
             } else {
-                k_idx_score_4<false><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch, use_cand_mask,
-                                                            ratio, pos0, max_valid_stride, max_blocks_stride);
-            }
-        } else {
-            if (ik_fp4) {
-                k_idx_score<true><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch,
-                                                         idx_h, idx_d, cand_blk_size, use_cand_mask,
-                                                         ratio, pos0, max_valid_stride, max_blocks_stride);
-            } else {
-                k_idx_score<false><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch,
-                                                          idx_h, idx_d, cand_blk_size, use_cand_mask,
-                                                          ratio, pos0, max_valid_stride, max_blocks_stride);
+                if (ik_fp4) {
+                    k_idx_score<true><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch,
+                                                             idx_h, idx_d, cand_blk_size, use_cand_mask,
+                                                             ratio, pos0, max_valid_stride, max_blocks_stride);
+                } else {
+                    k_idx_score<false><<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch,
+                                                              idx_h, idx_d, cand_blk_size, use_cand_mask,
+                                                              ratio, pos0, max_valid_stride, max_blocks_stride);
+                }
             }
         }
     }
@@ -478,11 +504,11 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                                            top_k, ratio, pos0, max_valid_stride);
 }
 
-void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ring, const void * ckv_cache,
+void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                       const int * topk_ids, const int * topk_counts, float * out,
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                       float scale, bool has_ckv, int T, cudaStream_t s,
-                      float * split_scratch, int split_k, bool ckv_fp4) {
+                      float * split_scratch, int split_k, bool ckv_fp4, bool swa_fp16) {
     if (T <= 0 || nh <= 0) return;
     if (D > kAttnBlock * kMaxElemsPerThread)
         throw std::runtime_error("ds41_sparse_attn: head_dim exceeds kernel limit (2048)");
@@ -490,16 +516,16 @@ void ds41_sparse_attn(const float * q, const float * sinks, const float * swa_ri
         throw std::runtime_error("ds41_sparse_attn: ckv_fp4 requires head_dim multiple of 32");
     if (ds41_sparse_attn_mqa(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
                              nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, s,
-                             split_scratch, split_k, ckv_fp4))
+                             split_scratch, split_k, ckv_fp4, swa_fp16))
         return;
     if (ckv_fp4) {
         k_sparse_attn<true><<<dim3(unsigned(nh), unsigned(T)), kAttnBlock, 0, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
-            nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+            nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, swa_fp16);
     } else {
         k_sparse_attn<false><<<dim3(unsigned(nh), unsigned(T)), kAttnBlock, 0, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
-            nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv);
+            nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, swa_fp16);
     }
 }
 

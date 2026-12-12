@@ -111,7 +111,7 @@ void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *out
     if (!w.fmt) {
         const auto *weights = static_cast<const float *>(w.p);
         if (n <= 8) {
-            if (main_split_buf && w.cols >= 1024 && w.rows > 0 && w.rows <= 512 &&
+            if (main_split_buf && w.cols >= 1024 && w.rows > 0 && w.rows * n < sm_count &&
                 size_t(n) * size_t(w.rows) * 2u <= main_split_cap) {
                 const int target_blocks = std::max(1, sm_count * 2);
                 const int max_sp = int(std::min<size_t>(16u, main_split_cap / (size_t(n) * size_t(w.rows))));
@@ -358,7 +358,8 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
                                 index_scores, block_max, ih, id, cfg.indexer_top_k,
                                 cfg.candidate_block_size, cfg.candidate_top_k_blocks,
                                 candidate_source, masked, ratio, wpos + d + g,
-                                max_compressed, cand_stride, ng, s(), block_stride, compact_ckv);
+                                max_compressed, cand_stride, ng, s(), block_stride,
+                                compact_ckv, compact_ckv && reference_quant);
         }
     }
     lap(Ds41Prof::index);
@@ -366,39 +367,58 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
 
 void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                                    float *att, float *mid, float *gin, float *gout, float *y_out,
-                                   const __half *const *oa_dq, const __half *ob_dq) {
+                                   const __half *const *oa_dq, const __half *ob_dq, bool oa_dq_contiguous) {
     const int D = cfg.head_dim, heads = cfg.n_heads, rd = cfg.rope_dim;
     ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s());
     const int groups = cfg.o_groups, width = heads * D / groups, rank = cfg.o_lora_rank;
-    if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
     const int att_stride = heads * D, mid_stride = groups * rank;
     const int oa_step = att_stride > 0
                             ? int(std::min<size_t>(input_half_elems / size_t(att_stride),
                                                    size_t(std::numeric_limits<int>::max() / att_stride)))
                             : 0;
     bool has_quant_oa = false;
+    bool all_quant_oa = groups > 1;
     int oa_max_mv = 0;
     for (int group = 0; group < groups && groups > 1; ++group) {
         if (w.oa.groups[group].fmt) {
             has_quant_oa = true;
             oa_max_mv = std::max(oa_max_mv, w.oa.groups[group].fmt->max_matvec_cols());
+        } else {
+            all_quant_oa = false;
         }
     }
     if (groups == 1) {
+        if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
         if (oa_dq && oa_dq[0] && w.oa.mat.fmt) project_with_half_weights(w.oa.mat, oa_dq[0], att, mid, n);
         else project(w.oa.mat, att, mid, n);
     } else if (n == 1 && o_group_ids && w.oa.mat.fmt && w.oa.mat.cols == width &&
                size_t(heads) * size_t(D) <= input_half_elems &&
                w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, groups, rank, input_half, mid, o_group_ids)) {
-        common::f32_to_half(att, input_half, heads * D, s());
+        if (reference_quant) ds41_fp8_round_to_half(att, input_half, groups, width, s());
+        else common::f32_to_half(att, input_half, heads * D, s());
         if (!w.oa.mat.fmt->grouped_matvec_f32(w.oa.mat, input_half, mid, groups, rank, o_group_ids, s()))
             throw std::logic_error("deepseek41: grouped attention output projection unexpectedly unsupported");
     } else if (n > 1 && oa_step >= 1 && (!has_quant_oa || n > oa_max_mv)) {
         // Strided direct cuBLAS GEMM on att -> mid: avoids 8x gather_cols, 8x scatter_cols, and 7x f32_to_half.
+        const bool fused_fp8 = reference_quant && all_quant_oa;
+        if (reference_quant && !fused_fp8) ds41_fp8_round(att, n * groups, width, s());
         const float one = 1.f, zero = 0.f;
         for (int d = 0; d < n; d += oa_step) {
             const int nd = std::min(oa_step, n - d);
-            if (has_quant_oa) common::f32_to_half(att + size_t(d) * att_stride, input_half, nd * att_stride, s());
+            if (fused_fp8) ds41_fp8_round_to_half(att + size_t(d) * att_stride, input_half, nd * groups, width, s());
+            else if (has_quant_oa) common::f32_to_half(att + size_t(d) * att_stride, input_half, nd * att_stride, s());
+            if (oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
+                const long long stride_a = (long long)(rank) * (long long)(width);
+                const cublasStatus_t status = cublasGemmStridedBatchedEx(
+                    blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, nd, width, &one,
+                    oa_dq[0], CUDA_R_16F, width, stride_a,
+                    input_half, CUDA_R_16F, att_stride, (long long)(width),
+                    &zero, mid + size_t(d) * mid_stride, CUDA_R_32F, mid_stride, (long long)(rank),
+                    groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                if (status != CUBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("deepseek41: strided batched OA GEMM failed with status " + std::to_string(status));
+                continue;
+            }
             for (int group = 0; group < groups; ++group) {
                 const Mat &gm = w.oa.groups[group];
                 cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
@@ -424,6 +444,7 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             }
         }
     } else {
+        if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
         for (int group = 0; group < groups; ++group) {
             common::gather_cols(att, heads * D, group * width, width, n, gin, s());
             if (oa_dq && oa_dq[size_t(group)] && w.oa.groups[group].fmt && n > w.oa.groups[group].fmt->max_matvec_cols())
@@ -468,15 +489,15 @@ void Ds41Cuda::attention_at(const Ds41Layer &w, int layer, int pos, int n,
     common::rmsnorm(kv, w.kv_norm, kv, nullptr, D, cfg.rms_eps, s(), n);
     ds41_rope_tail(kv, 1, D, rd, freq, pos, 1, false, n, s());
     if (reference_quant) ds41_fp8_round(kv, n, D, s());
-    float *ring = swa.row(layer - lo, true, 0);
-    ds41_swa_write_ring(kv, ring, D, ring_rows, pos, n, s());
+    void *ring = swa.row_raw(layer - lo, true, 0);
+    ds41_swa_write_ring(kv, ring, D, ring_rows, pos, n, s(), compact_ckv);
 
     if (cfg.is_kv_source(layer)) compress(w, layer, freq, pos, n, xh);
     if (cfg.is_topk_source(layer)) index_select_window(w, layer, freq, pos, n, x, qr, iw, tk_ids, tk_counts, cand, block_stride, xh);
     const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
     ds41_sparse_attn(q, w.sinks, ring, comp, tk_ids, tk_counts, attended, heads, D, cfg.sliding_window,
                      ring_rows, pos, cfg.indexer_top_k, 1.f / std::sqrt(float(D)), source >= 0, n, s(),
-                     n == 1 ? attn_split_buf : nullptr, n == 1 ? attn_splits : 0, compact_ckv);
+                     n == 1 ? attn_split_buf : nullptr, n == 1 ? attn_splits : 0, compact_ckv, compact_ckv);
     attention_output_at(w, freq, pos, n, attended, o_mid, group_input, group_output, y);
 }
 
@@ -1343,6 +1364,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 if (ob_dq) w.ob.mat.fmt->dequant_h(w.ob.mat, ob_dq, s());
             }
             std::vector<const __half *> oa_dq;
+            bool oa_dq_contiguous = false;
             if (multi_oa) {
                 if (cfg.o_groups == 1) {
                     if (w.oa.mat.fmt) {
@@ -1353,18 +1375,35 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     }
                 } else {
                     oa_dq.assign(size_t(cfg.o_groups), nullptr);
+                    const int g_width = heads * D / cfg.o_groups, g_rank = cfg.o_lora_rank;
+                    bool all_uniform_quant = true;
                     for (int g = 0; g < cfg.o_groups; ++g) {
                         const Mat &gm = w.oa.groups[g];
-                        if (!gm.fmt) continue;
-                        if (__half *p = alloc_dq(size_t(gm.rows) * size_t(gm.cols))) {
-                            gm.fmt->dequant_h(gm, p, s());
+                        if (!gm.fmt || gm.rows != g_rank || gm.cols != g_width) { all_uniform_quant = false; break; }
+                    }
+                    const size_t group_elems = size_t(g_rank) * size_t(g_width);
+                    __half *contig = all_uniform_quant ? alloc_dq(size_t(cfg.o_groups) * group_elems) : nullptr;
+                    if (contig) {
+                        for (int g = 0; g < cfg.o_groups; ++g) {
+                            __half *p = contig + size_t(g) * group_elems;
+                            w.oa.groups[g].fmt->dequant_h(w.oa.groups[g], p, s());
                             oa_dq[size_t(g)] = p;
+                        }
+                        oa_dq_contiguous = true;
+                    } else {
+                        for (int g = 0; g < cfg.o_groups; ++g) {
+                            const Mat &gm = w.oa.groups[g];
+                            if (!gm.fmt) continue;
+                            if (__half *p = alloc_dq(size_t(gm.rows) * size_t(gm.cols))) {
+                                gm.fmt->dequant_h(gm, p, s());
+                                oa_dq[size_t(g)] = p;
+                            }
                         }
                     }
                 }
             }
             const bool pre_qb = multi_attn && w.qb.mat.fmt && dequant_once(w.qb.mat);
-            float *ring = swa.row(local_layer, true, 0);
+            void *ring = swa.row_raw(local_layer, true, 0);
             const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
             for (int d = 0; d < n; d += attn_chunk) {
                 const int ns = std::min(attn_chunk, n - d);
@@ -1378,15 +1417,17 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                          : std::max(1, std::min(ns, ring_rows - cfg.sliding_window + 1));
                 for (int sub = 0; sub < ns; sub += swa_step) {
                     const int nsub = std::min(swa_step, ns - sub);
-                    ds41_swa_write_ring(pf.kv + size_t(d + sub) * D, ring, D, ring_rows, wpos + d + sub, nsub, s());
+                    ds41_swa_write_ring(pf.kv + size_t(d + sub) * D, ring, D, ring_rows, wpos + d + sub, nsub, s(), compact_ckv);
                     ds41_sparse_attn(pf.q + size_t(sub) * heads * D, w.sinks, ring, comp,
                                      pf.topk_ids + size_t(d + sub) * cfg.indexer_top_k, pf.topk_counts + d + sub,
                                      pf.attended + size_t(sub) * heads * D, heads, D, cfg.sliding_window,
                                      ring_rows, wpos + d + sub, cfg.indexer_top_k,
-                                     1.f / std::sqrt(float(D)), source >= 0, nsub, s(), nullptr, 0, compact_ckv);
+                                     1.f / std::sqrt(float(D)), source >= 0, nsub, s(), nullptr, 0,
+                                     compact_ckv, compact_ckv);
                 }
                 attention_output_at(w, freq, wpos + d, ns, pf.attended, pf.o_mid, pf.group_in, pf.group_out,
-                                    pf.y + size_t(d) * H, oa_dq.empty() ? nullptr : oa_dq.data(), ob_dq);
+                                    pf.y + size_t(d) * H, oa_dq.empty() ? nullptr : oa_dq.data(), ob_dq,
+                                    oa_dq_contiguous);
             }
             hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);
             lap(Ds41Prof::attn);
