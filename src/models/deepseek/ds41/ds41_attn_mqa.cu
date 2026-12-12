@@ -464,7 +464,7 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
                           const int * topk_ids, const int * topk_counts, float * out,
                           int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                           float scale, bool has_ckv, int T, cudaStream_t s,
-                          float * split_scratch, int split_k, bool ckv_fp4, bool swa_fp16) {
+                          float * split_scratch, int split_k, bool ckv_fp4, bool swa_fp16, const int * d_pos) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
     if (nh < 4 || (D & 31) != 0 || !aligned16) return false;
@@ -476,10 +476,11 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
         if (D == 512 && ckv_fp4 &&
             ds41_sparse_attn_mqa_tc_split(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts,
                                           part_acc, part_md, nh, D, win, ring_cap, pos0, max_topk,
-                                          scale, has_ckv, split_k, s, true, swa_fp16)) {
+                                          scale, has_ckv, split_k, s, true, swa_fp16, d_pos)) {
             k_sparse_attn_mqa_reduce<<<unsigned(nh), 256, 0, s>>>(part_acc, part_md, out, nh, D, split_k);
             return true;
         }
+        if (d_pos) return false;
         const dim3 grid(unsigned((nh + kMqaWarps - 1) / kMqaWarps), unsigned(split_k));
         if (D == 512) {
             if (ckv_fp4) {
@@ -505,6 +506,7 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
         k_sparse_attn_mqa_reduce<<<unsigned(nh), 256, 0, s>>>(part_acc, part_md, out, nh, D, split_k);
         return true;
     }
+    if (d_pos) return false;
     const dim3 grid((unsigned(nh) + kMqaWarps - 1) / kMqaWarps, unsigned(T));
     if (D == 512) {
         if (ckv_fp4 && ds41_sparse_attn_mqa_tc(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,

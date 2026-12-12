@@ -332,7 +332,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
         const int * __restrict__ topk_ids, const int * __restrict__ topk_counts,
         float * __restrict__ part_acc, float * __restrict__ part_md,
         int nh, int win, int ring_cap, int pos0, int max_topk,
-        float scale, bool has_ckv, int pos_mod, int splits) {
+        float scale, bool has_ckv, int pos_mod, int splits, const int * __restrict__ d_pos) {
 #if TQLLM_SM70_PATH
     __trap();
 #else
@@ -343,7 +343,9 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
     const int tg = lane & 3;
     const int h0 = blockIdx.x * kTcHeads;
     const int sp = blockIdx.y;
-    const int n_swa = min(pos0 + 1, win);
+    const int p0 = d_pos ? *d_pos : pos0;
+    const int pm = d_pos ? (p0 % ring_cap) : pos_mod;
+    const int n_swa = min(p0 + 1, win);
     const int n_comp = (has_ckv && ckv_cache) ? min(max(topk_counts[0], 0), max_topk) : 0;
     const int total = n_swa + n_comp;
     const int chunk_k = (total + splits - 1) / splits;
@@ -414,7 +416,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
         e2m1_lut = ((lane & 8u) << 12) | mag;
     }
 
-    int first = pos_mod + 1 - n_swa;
+    int first = pm + 1 - n_swa;
     if (first < 0) first += ring_cap;
     if (first >= ring_cap) first -= ring_cap;
     __syncthreads();
@@ -600,7 +602,8 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
 bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                                    const int * topk_ids, const int * topk_counts, float * part_acc, float * part_md,
                                    int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                                   float scale, bool has_ckv, int split_k, cudaStream_t s, bool ckv_fp4, bool swa_fp16) {
+                                   float scale, bool has_ckv, int split_k, cudaStream_t s,
+                                   bool ckv_fp4, bool swa_fp16, const int * d_pos) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
     if (!ckv_fp4 || D != kTcDim || nh < kTcHeads || split_k < 2 || split_k > 32 || pos0 < 0 ||
@@ -611,11 +614,11 @@ bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const v
     if (swa_fp16) {
         k_mqa_tc_512_split_fp4<true><<<grid, 256, 0, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
-            nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap, split_k);
+            nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap, split_k, d_pos);
     } else {
         k_mqa_tc_512_split_fp4<false><<<grid, 256, 0, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
-            nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap, split_k);
+            nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap, split_k, d_pos);
     }
     return true;
 }

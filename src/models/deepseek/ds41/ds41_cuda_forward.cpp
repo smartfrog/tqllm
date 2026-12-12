@@ -269,7 +269,7 @@ void Ds41Cuda::prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, fl
 
 void Ds41Cuda::compress_into(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
                              const float *x_in, float *vals, float *gates, float *lat, float *ik_out,
-                             const __half *x_in_h) {
+                             const __half *x_in_h, const int *pos_dev) {
     const int ratio = cfg.compress_ratios[layer], D = cfg.head_dim, ik_dim = cfg.indexer_head_dim;
     const int row = pos / ratio, count = (pos + n) / ratio - row;
     if (ratio == 2) {
@@ -302,12 +302,12 @@ void Ds41Cuda::compress_into(const Ds41Layer &w, int layer, const float *freq, i
     if (ik_half) project_half(w.ik.mat, lat, input_half, ik_out);
     else project(w.ik.mat, lat, ik_out, count);
     common::rmsnorm(ik_out, w.ik_norm, ik_out, nullptr, ik_dim, cfg.rms_eps, s(), count);
-    ds41_rope_tail(ik_out, 1, ik_dim, cfg.rope_dim, freq, row * ratio, ratio, false, count, s());
-    ds41_rope_tail(lat, 1, D, cfg.rope_dim, freq, row * ratio, ratio, false, count, s());
+    ds41_rope_tail(ik_out, 1, ik_dim, cfg.rope_dim, freq, row * ratio, ratio, false, count, s(), pos_dev, ratio);
+    ds41_rope_tail(lat, 1, D, cfg.rope_dim, freq, row * ratio, ratio, false, count, s(), pos_dev, ratio);
     const auto &cache = compressed[layer];
     if (compact_ckv) {
         ds41_ckv_write_fp4(lat, ik_out, cache.row_raw(0, true, 0), cache.row_raw(0, false, 0),
-                           D, ik_dim, row, count, s());
+                           D, ik_dim, row, count, s(), pos_dev, ratio);
     } else {
         if (reference_quant) {
             ds41_fp4_round(ik_out, count, ik_dim, 32, false, s());
@@ -317,14 +317,15 @@ void Ds41Cuda::compress_into(const Ds41Layer &w, int layer, const float *freq, i
     }
 }
 
-void Ds41Cuda::compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n, const __half *x_in_h) {
-    compress_into(w, layer, freq, pos, n, x, comp_values, comp_gates, latent, ik, x_in_h);
+void Ds41Cuda::compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
+                        const __half *x_in_h, const int *pos_dev) {
+    compress_into(w, layer, freq, pos, n, x, comp_values, comp_gates, latent, ik, x_in_h, pos_dev);
 }
 
 void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
                                    const float *x_in, const float *qr_in, float *iw_out,
                                    int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride,
-                                   const __half *x_in_h) {
+                                   const __half *x_in_h, const int *pos_dev, int max_valid_cap) {
     const int ratio = cfg.compress_ratios[layer], source = cfg.kv_src_of[layer], rd = cfg.rope_dim;
     const bool candidate_source = layer == cfg.candidate_source_layer;
     const bool masked = cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer;
@@ -346,7 +347,7 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
         const int mv = (wpos + d + nd) / ratio;
         if (need_iq && mv && (candidate_source || mv > cfg.indexer_top_k)) {
             project_with_dequant(w.iq.mat, qr_in + size_t(d) * cfg.q_lora_rank, iq, nd, pre_dq);
-            ds41_rope_tail(iq, ih, id, rd, freq, wpos + d, 1, false, nd, s());
+            ds41_rope_tail(iq, ih, id, rd, freq, wpos + d, 1, false, nd, s(), pos_dev, 0);
             if (reference_quant) ds41_fp4_round(iq, nd * ih, id, 32, false, s());
         }
         for (int g = 0; g < nd; g += index_group) {
@@ -359,7 +360,7 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
                                 cfg.candidate_block_size, cfg.candidate_top_k_blocks,
                                 candidate_source, masked, ratio, wpos + d + g,
                                 max_compressed, cand_stride, ng, s(), block_stride,
-                                compact_ckv, compact_ckv && reference_quant);
+                                compact_ckv, compact_ckv && reference_quant, pos_dev, max_valid_cap);
         }
     }
     lap(Ds41Prof::index);
@@ -367,9 +368,10 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
 
 void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                                    float *att, float *mid, float *gin, float *gout, float *y_out,
-                                   const __half *const *oa_dq, const __half *ob_dq, bool oa_dq_contiguous) {
+                                   const __half *const *oa_dq, const __half *ob_dq, bool oa_dq_contiguous,
+                                   const int *pos_dev) {
     const int D = cfg.head_dim, heads = cfg.n_heads, rd = cfg.rope_dim;
-    ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s());
+    ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s(), pos_dev, 0);
     const int groups = cfg.o_groups, width = heads * D / groups, rank = cfg.o_lora_rank;
     const int att_stride = heads * D, mid_stride = groups * rank;
     const int oa_step = att_stride > 0
@@ -465,7 +467,8 @@ void Ds41Cuda::hc_post_window(const float *y_in, float *h_io, const float *post_
 }
 
 void Ds41Cuda::attention_at(const Ds41Layer &w, int layer, int pos, int n,
-                            int *tk_ids, int *tk_counts, uint8_t *cand, const __half *x_h) {
+                            int *tk_ids, int *tk_counts, uint8_t *cand, const __half *x_h,
+                            const int *pos_dev, int idx_cap) {
     const int D = cfg.head_dim, heads = cfg.n_heads, rd = cfg.rope_dim;
     const int ratio = cfg.compress_ratios[layer], source = cfg.kv_src_of[layer];
     const float *freq = ratio ? compressed_freq : window_freq;
@@ -484,25 +487,28 @@ void Ds41Cuda::attention_at(const Ds41Layer &w, int layer, int pos, int n,
     common::rmsnorm(qr, w.qa_norm, qr, qb_half ? input_half : nullptr, cfg.q_lora_rank, cfg.rms_eps, s(), n);
     if (qb_half) project_half(w.qb.mat, qr, input_half, q);
     else project(w.qb.mat, qr, q, n);
-    ds41_rope_tail(q, heads, D, rd, freq, pos, 1, false, n, s());
+    ds41_rope_tail(q, heads, D, rd, freq, pos, 1, false, n, s(), pos_dev, 0);
     if (!xh) project(w.kv.mat, x, kv, n);
     common::rmsnorm(kv, w.kv_norm, kv, nullptr, D, cfg.rms_eps, s(), n);
-    ds41_rope_tail(kv, 1, D, rd, freq, pos, 1, false, n, s());
+    ds41_rope_tail(kv, 1, D, rd, freq, pos, 1, false, n, s(), pos_dev, 0);
     if (reference_quant) ds41_fp8_round(kv, n, D, s());
     void *ring = swa.row_raw(layer - lo, true, 0);
-    ds41_swa_write_ring(kv, ring, D, ring_rows, pos, n, s(), compact_ckv);
+    ds41_swa_write_ring(kv, ring, D, ring_rows, pos, n, s(), compact_ckv, pos_dev);
 
-    if (cfg.is_kv_source(layer)) compress(w, layer, freq, pos, n, xh);
-    if (cfg.is_topk_source(layer)) index_select_window(w, layer, freq, pos, n, x, qr, iw, tk_ids, tk_counts, cand, block_stride, xh);
+    if (cfg.is_kv_source(layer)) compress(w, layer, freq, pos, n, xh, pos_dev);
+    if (cfg.is_topk_source(layer))
+        index_select_window(w, layer, freq, pos, n, x, qr, iw, tk_ids, tk_counts, cand, block_stride,
+                            xh, pos_dev, idx_cap);
     const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
     ds41_sparse_attn(q, w.sinks, ring, comp, tk_ids, tk_counts, attended, heads, D, cfg.sliding_window,
                      ring_rows, pos, cfg.indexer_top_k, 1.f / std::sqrt(float(D)), source >= 0, n, s(),
-                     n == 1 ? attn_split_buf : nullptr, n == 1 ? attn_splits : 0, compact_ckv, compact_ckv);
-    attention_output_at(w, freq, pos, n, attended, o_mid, group_input, group_output, y);
+                     n == 1 ? attn_split_buf : nullptr, n == 1 ? attn_splits : 0, compact_ckv, compact_ckv, pos_dev);
+    attention_output_at(w, freq, pos, n, attended, o_mid, group_input, group_output, y, nullptr, nullptr, false, pos_dev);
 }
 
-void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h) {
-    attention_at(w, layer, pos, n, topk_ids, topk_counts, candidates, x_h);
+void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h,
+                         const int *pos_dev, int idx_cap) {
+    attention_at(w, layer, pos, n, topk_ids, topk_counts, candidates, x_h, pos_dev, idx_cap);
 }
 
 void Ds41Cuda::seed_route_trace(uint32_t pos) noexcept {
@@ -883,6 +889,17 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                 history.push_back(int32_t(ids[t]));
             }
         }
+        if (decode && !capture && !disable_decode_graphs && d_pos && pinned_pos) {
+            if (pos_ev_pending) {
+                ds41_check(cudaEventSynchronize(pos_ev.get()), "waiting for decode position upload");
+                pos_ev_pending = false;
+            }
+            *pinned_pos = pos;
+            ds41_check(cudaMemcpyAsync(d_pos, pinned_pos, sizeof(int), cudaMemcpyHostToDevice, s()),
+                       "uploading decode position");
+            ds41_check(cudaEventRecord(pos_ev.get(), s()), "recording decode position upload");
+            pos_ev_pending = true;
+        }
         for (int l = lo; l < hi; ++l) {
             gate.check();
             const auto &w = local[l - lo];
@@ -904,10 +921,14 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                 ds41_engram_apply(h, engram_output, w.engram_gate, hc, H, cfg.rms_eps, n, s());
                 lap(Ds41Prof::embed);
             }
-            sublayer(w.attn, [&] { attention(w, l, pos, n, n == 1 ? expert_input : nullptr); });
-            lap(Ds41Prof::attn);
-            sublayer(w.ffn, [&] { moe(w, l, pos, n, is_prefill, n == 1 ? expert_input : nullptr); });
-            lap(Ds41Prof::expert);
+            if (decode && !capture && can_graph_decode_layer(w, l, pos)) {
+                forward_decode_layer_graphed(w, l, pos);
+            } else {
+                sublayer(w.attn, [&] { attention(w, l, pos, n, n == 1 ? expert_input : nullptr); });
+                lap(Ds41Prof::attn);
+                sublayer(w.ffn, [&] { moe(w, l, pos, n, is_prefill, n == 1 ? expert_input : nullptr); });
+                lap(Ds41Prof::expert);
+            }
             if (capture && l + 1 < cfg.n_layer) {
                 ds41_hc_pre(h, pre, x, hc, H, 1, s());
                 ds41_check(cudaMemcpyAsync(capture + size_t(l) * H, x, H * sizeof(float), cudaMemcpyDeviceToHost, s()),

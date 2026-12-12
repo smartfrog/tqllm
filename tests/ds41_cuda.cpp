@@ -3,6 +3,7 @@
 #include "ds41_fp4_kv.cuh"
 #include "ds41_kernels.cuh"
 #include "gguf.hpp"
+#include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "quant_kernels.cuh"
 #include "u4h_grouped_f32.hpp"
@@ -1385,6 +1386,164 @@ void test_idx_score_tc_fp4() {
     run_case(3, 53, 1, false, true);      // short tail with masked blocks
 }
 
+void test_dpos_graph_replay() {
+    if (!tqllm::has_mma_m16n8()) return;
+    constexpr int nh = 64, D = 512, rd = 64, win = 128, ring_cap = 140;
+    constexpr int idx_h = 32, idx_d = 128, cand_blk = 8, top_k = 32, ratio = 2, split_k = 8;
+    constexpr int base_pos = 276;  // crosses ring_cap=140 wrap (276%140=136 -> 137,138,139,0,1)
+    constexpr int steps = 6;
+    constexpr int max_valid = (base_pos + steps + 16) / ratio;
+    constexpr int stride_blk = (max_valid + cand_blk - 1) / cand_blk;
+    const size_t ckv_rb = tqllm_cuda::ds41_fp4_row_bytes(D, 16);
+    const size_t ik_rb = tqllm_cuda::ds41_fp4_row_bytes(idx_d, 32);
+
+    std::mt19937 rng(314159);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<float> h_freqs(rd / 2), h_sinks(nh), h_q(nh * D), h_kv(D), h_lat(D), h_ik(idx_d);
+    std::vector<float> h_iq(idx_h * idx_d), h_iw(idx_h), h_ring_init(ring_cap * D);
+    std::vector<float> h_ckv_init(max_valid * D), h_ik_init(max_valid * idx_d);
+    for (int i = 0; i < rd / 2; ++i) h_freqs[i] = std::pow(10000.0f, -2.0f * i / float(rd));
+    for (float &v : h_sinks) v = dist(rng);
+    for (float &v : h_q) v = dist(rng);
+    for (float &v : h_kv) v = dist(rng);
+    for (float &v : h_lat) v = dist(rng);
+    for (float &v : h_ik) v = dist(rng);
+    for (float &v : h_iq) v = dist(rng);
+    for (float &v : h_iw) v = std::fabs(dist(rng)) + 0.05f;
+    for (float &v : h_ring_init) v = dist(rng);
+    for (float &v : h_ckv_init) v = dist(rng);
+    for (float &v : h_ik_init) v = dist(rng);
+
+    cudaStream_t st = nullptr;
+    check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    float *d_freqs = nullptr, *d_sinks = nullptr, *d_q0 = nullptr, *d_q1 = nullptr;
+    float *d_kv0 = nullptr, *d_kv1 = nullptr, *d_lat0 = nullptr, *d_lat1 = nullptr;
+    float *d_ik0 = nullptr, *d_ik1 = nullptr, *d_iq0 = nullptr, *d_iq1 = nullptr, *d_iw = nullptr;
+    float *d_sc0 = nullptr, *d_sc1 = nullptr, *d_bm0 = nullptr, *d_bm1 = nullptr;
+    float *d_sp0 = nullptr, *d_sp1 = nullptr, *d_o0 = nullptr, *d_o1 = nullptr;
+    float *d_ring_tmp = nullptr, *d_ckv_tmp = nullptr, *d_ik_tmp = nullptr;
+    __half *d_r0 = nullptr, *d_r1 = nullptr;
+    uint8_t *d_c0 = nullptr, *d_c1 = nullptr, *d_k0 = nullptr, *d_k1 = nullptr, *d_m0 = nullptr, *d_m1 = nullptr;
+    int *d_id0 = nullptr, *d_id1 = nullptr, *d_cnt0 = nullptr, *d_cnt1 = nullptr, *d_pos = nullptr, *h_pos = nullptr;
+    check(cudaMalloc(&d_freqs, h_freqs.size() * sizeof(float)));
+    check(cudaMalloc(&d_sinks, h_sinks.size() * sizeof(float)));
+    check(cudaMalloc(&d_q0, h_q.size() * sizeof(float))); check(cudaMalloc(&d_q1, h_q.size() * sizeof(float)));
+    check(cudaMalloc(&d_kv0, h_kv.size() * sizeof(float))); check(cudaMalloc(&d_kv1, h_kv.size() * sizeof(float)));
+    check(cudaMalloc(&d_lat0, h_lat.size() * sizeof(float))); check(cudaMalloc(&d_lat1, h_lat.size() * sizeof(float)));
+    check(cudaMalloc(&d_ik0, h_ik.size() * sizeof(float))); check(cudaMalloc(&d_ik1, h_ik.size() * sizeof(float)));
+    check(cudaMalloc(&d_iq0, h_iq.size() * sizeof(float))); check(cudaMalloc(&d_iq1, h_iq.size() * sizeof(float)));
+    check(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)));
+    check(cudaMalloc(&d_sc0, max_valid * sizeof(float))); check(cudaMalloc(&d_sc1, max_valid * sizeof(float)));
+    check(cudaMalloc(&d_bm0, stride_blk * sizeof(float))); check(cudaMalloc(&d_bm1, stride_blk * sizeof(float)));
+    check(cudaMalloc(&d_sp0, size_t(split_k) * nh * (D + 2) * sizeof(float)));
+    check(cudaMalloc(&d_sp1, size_t(split_k) * nh * (D + 2) * sizeof(float)));
+    check(cudaMalloc(&d_o0, h_q.size() * sizeof(float))); check(cudaMalloc(&d_o1, h_q.size() * sizeof(float)));
+    check(cudaMalloc(&d_ring_tmp, h_ring_init.size() * sizeof(float)));
+    check(cudaMalloc(&d_ckv_tmp, h_ckv_init.size() * sizeof(float)));
+    check(cudaMalloc(&d_ik_tmp, h_ik_init.size() * sizeof(float)));
+    check(cudaMalloc(&d_r0, size_t(ring_cap) * D * sizeof(__half)));
+    check(cudaMalloc(&d_r1, size_t(ring_cap) * D * sizeof(__half)));
+    check(cudaMalloc(&d_c0, size_t(max_valid) * ckv_rb)); check(cudaMalloc(&d_c1, size_t(max_valid) * ckv_rb));
+    check(cudaMalloc(&d_k0, size_t(max_valid) * ik_rb)); check(cudaMalloc(&d_k1, size_t(max_valid) * ik_rb));
+    check(cudaMalloc(&d_m0, stride_blk)); check(cudaMalloc(&d_m1, stride_blk));
+    check(cudaMalloc(&d_id0, top_k * sizeof(int))); check(cudaMalloc(&d_id1, top_k * sizeof(int)));
+    check(cudaMalloc(&d_cnt0, sizeof(int))); check(cudaMalloc(&d_cnt1, sizeof(int)));
+    check(cudaMalloc(&d_pos, sizeof(int))); check(cudaMallocHost(&h_pos, sizeof(int)));
+
+    check(cudaMemcpy(d_freqs, h_freqs.data(), h_freqs.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_ring_tmp, h_ring_init.data(), h_ring_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_ckv_tmp, h_ckv_init.data(), h_ckv_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_ik_tmp, h_ik_init.data(), h_ik_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+    tqllm_cuda::ds41_fp8_round(d_ring_tmp, ring_cap, D, st);
+    tqllm_cuda::ds41_swa_write_ring(d_ring_tmp, d_r0, D, ring_cap, 0, ring_cap, st, true);
+    tqllm_cuda::ds41_swa_write_ring(d_ring_tmp, d_r1, D, ring_cap, 0, ring_cap, st, true);
+    tqllm_cuda::ds41_ckv_write_fp4(d_ckv_tmp, d_ik_tmp, d_c0, d_k0, D, idx_d, 0, max_valid, st);
+    tqllm_cuda::ds41_ckv_write_fp4(d_ckv_tmp, d_ik_tmp, d_c1, d_k1, D, idx_d, 0, max_valid, st);
+    check(cudaStreamSynchronize(st));
+
+    const float scale = 1.0f / std::sqrt(float(D));
+    const int cand_top_k = std::max(1, stride_blk / 2);
+    cudaGraph_t raw = tqllm::capture_graph(st, [&] {
+        tqllm_cuda::ds41_rope_tail(d_q1, nh, D, rd, d_freqs, base_pos, 1, false, 1, st, d_pos, 0);
+        tqllm_cuda::ds41_rope_tail(d_kv1, 1, D, rd, d_freqs, base_pos, 1, false, 1, st, d_pos, 0);
+        tqllm_cuda::ds41_fp8_round(d_kv1, 1, D, st);
+        tqllm_cuda::ds41_swa_write_ring(d_kv1, d_r1, D, ring_cap, base_pos, 1, st, true, d_pos);
+        tqllm_cuda::ds41_rope_tail(d_ik1, 1, idx_d, rd, d_freqs, base_pos, ratio, false, 1, st, d_pos, ratio);
+        tqllm_cuda::ds41_rope_tail(d_lat1, 1, D, rd, d_freqs, base_pos, ratio, false, 1, st, d_pos, ratio);
+        tqllm_cuda::ds41_ckv_write_fp4(d_lat1, d_ik1, d_c1, d_k1, D, idx_d, 0, 1, st, d_pos, ratio);
+        tqllm_cuda::ds41_rope_tail(d_iq1, idx_h, idx_d, rd, d_freqs, base_pos, 1, false, 1, st, d_pos, 0);
+        tqllm_cuda::ds41_fp4_round(d_iq1, idx_h, idx_d, 32, false, st);
+        tqllm_cuda::ds41_indexer_select(d_iq1, d_iw, d_k1, d_m1, d_m1, d_id1, d_cnt1, d_sc1, d_bm1,
+                                        idx_h, idx_d, top_k, cand_blk, cand_top_k, true, false, ratio, base_pos,
+                                        max_valid, stride_blk, 1, st, stride_blk, true, true, d_pos, max_valid);
+        tqllm_cuda::ds41_sparse_attn(d_q1, d_sinks, d_r1, d_c1, d_id1, d_cnt1, d_o1,
+                                     nh, D, win, ring_cap, base_pos, top_k, scale, true, 1, st,
+                                     d_sp1, split_k, true, true, d_pos);
+        tqllm_cuda::ds41_rope_tail(d_o1, nh, D, rd, d_freqs, base_pos, 1, true, 1, st, d_pos, 0);
+    });
+    cudaGraphExec_t exec = tqllm::instantiate_graph(raw);
+
+    std::vector<uint32_t> o0(h_q.size()), o1(h_q.size());
+    for (int step = 0; step < steps; ++step) {
+        const int pos = base_pos + step;
+        const int row = pos / ratio;
+        check(cudaMemcpyAsync(d_q0, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_q1, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_kv0, h_kv.data(), h_kv.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_kv1, h_kv.data(), h_kv.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_lat0, h_lat.data(), h_lat.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_lat1, h_lat.data(), h_lat.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_ik0, h_ik.data(), h_ik.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_ik1, h_ik.data(), h_ik.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_iq0, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        check(cudaMemcpyAsync(d_iq1, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+
+        // Eager reference at `pos`
+        tqllm_cuda::ds41_rope_tail(d_q0, nh, D, rd, d_freqs, pos, 1, false, 1, st);
+        tqllm_cuda::ds41_rope_tail(d_kv0, 1, D, rd, d_freqs, pos, 1, false, 1, st);
+        tqllm_cuda::ds41_fp8_round(d_kv0, 1, D, st);
+        tqllm_cuda::ds41_swa_write_ring(d_kv0, d_r0, D, ring_cap, pos, 1, st, true);
+        tqllm_cuda::ds41_rope_tail(d_ik0, 1, idx_d, rd, d_freqs, row * ratio, ratio, false, 1, st);
+        tqllm_cuda::ds41_rope_tail(d_lat0, 1, D, rd, d_freqs, row * ratio, ratio, false, 1, st);
+        tqllm_cuda::ds41_ckv_write_fp4(d_lat0, d_ik0, d_c0, d_k0, D, idx_d, row, 1, st);
+        tqllm_cuda::ds41_rope_tail(d_iq0, idx_h, idx_d, rd, d_freqs, pos, 1, false, 1, st);
+        tqllm_cuda::ds41_fp4_round(d_iq0, idx_h, idx_d, 32, false, st);
+        tqllm_cuda::ds41_indexer_select(d_iq0, d_iw, d_k0, d_m0, d_m0, d_id0, d_cnt0, d_sc0, d_bm0,
+                                        idx_h, idx_d, top_k, cand_blk, cand_top_k, true, false, ratio, pos,
+                                        max_valid, stride_blk, 1, st, stride_blk, true, true);
+        tqllm_cuda::ds41_sparse_attn(d_q0, d_sinks, d_r0, d_c0, d_id0, d_cnt0, d_o0,
+                                     nh, D, win, ring_cap, pos, top_k, scale, true, 1, st,
+                                     d_sp0, split_k, true, true);
+        tqllm_cuda::ds41_rope_tail(d_o0, nh, D, rd, d_freqs, pos, 1, true, 1, st);
+
+        // Single captured graph replayed at updated `*d_pos = pos`
+        *h_pos = pos;
+        check(cudaMemcpyAsync(d_pos, h_pos, sizeof(int), cudaMemcpyHostToDevice, st));
+        check(cudaGraphLaunch(exec, st));
+        check(cudaStreamSynchronize(st));
+
+        check(cudaMemcpy(o0.data(), d_o0, o0.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(o1.data(), d_o1, o1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (o0 != o1)
+            throw std::runtime_error("d_pos CUDA graph replay differs from eager at step " + std::to_string(step));
+    }
+
+    check(cudaGraphExecDestroy(exec));
+    check(cudaStreamDestroy(st));
+    check(cudaFree(d_freqs)); check(cudaFree(d_sinks)); check(cudaFree(d_q0)); check(cudaFree(d_q1));
+    check(cudaFree(d_kv0)); check(cudaFree(d_kv1)); check(cudaFree(d_lat0)); check(cudaFree(d_lat1));
+    check(cudaFree(d_ik0)); check(cudaFree(d_ik1)); check(cudaFree(d_iq0)); check(cudaFree(d_iq1));
+    check(cudaFree(d_iw)); check(cudaFree(d_sc0)); check(cudaFree(d_sc1)); check(cudaFree(d_bm0));
+    check(cudaFree(d_bm1)); check(cudaFree(d_sp0)); check(cudaFree(d_sp1)); check(cudaFree(d_o0));
+    check(cudaFree(d_o1)); check(cudaFree(d_ring_tmp)); check(cudaFree(d_ckv_tmp)); check(cudaFree(d_ik_tmp));
+    check(cudaFree(d_r0)); check(cudaFree(d_r1)); check(cudaFree(d_c0)); check(cudaFree(d_c1));
+    check(cudaFree(d_k0)); check(cudaFree(d_k1)); check(cudaFree(d_m0)); check(cudaFree(d_m1));
+    check(cudaFree(d_id0)); check(cudaFree(d_id1)); check(cudaFree(d_cnt0)); check(cudaFree(d_cnt1));
+    check(cudaFree(d_pos)); check(cudaFreeHost(h_pos));
+}
+
 }  // namespace
 
 int main() {
@@ -1415,6 +1574,7 @@ int main() {
         test_fp8_round_to_half();
         test_swa_fp16_parity();
         test_idx_score_tc_fp4();
+        test_dpos_graph_replay();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

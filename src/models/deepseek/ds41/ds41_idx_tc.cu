@@ -43,7 +43,8 @@ __device__ __forceinline__ __half decode_e8m0_pos_h(uint8_t e) {
 __global__ void __launch_bounds__(128, 4) k_idx_score_tc_fp4(
         const float * __restrict__ iq, const float * __restrict__ iw, const void * __restrict__ ik_cache,
         const uint8_t * __restrict__ cand_blk_in, float * __restrict__ scores, bool use_cand_mask,
-        int ratio, int pos0, int max_valid_stride, int max_blocks_stride, int blocks_per_warp) {
+        int ratio, int pos0, int max_valid_stride, int max_blocks_stride, int blocks_per_warp,
+        const int * __restrict__ d_pos) {
 #if TQLLM_SM70_PATH
     __trap();  // mma.m16n8k16 and ldmatrix require sm_80+; host routes via has_mma_m16n8().
 #else
@@ -53,7 +54,8 @@ __global__ void __launch_bounds__(128, 4) k_idx_score_tc_fp4(
     const int group = lane >> 2;
     const int tg = lane & 3;
     const int t = blockIdx.y;
-    const int valid_len = (pos0 + t + 1) / ratio;
+    const int p0 = d_pos ? *d_pos : pos0;
+    const int valid_len = (p0 + t + 1) / ratio;
     const int blocks_per_cta = kIdxTcWarps * blocks_per_warp;
     const int b_cta = int(blockIdx.x) * blocks_per_cta;
     if (b_cta * kIdxTcBlock >= valid_len) return;
@@ -169,7 +171,7 @@ bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_c
                            const uint8_t * cand_blk_in, float * scores,
                            int idx_h, int idx_d, int cand_blk_size, bool use_cand_mask,
                            int ratio, int pos0, int max_valid, int max_valid_stride,
-                           int max_blocks_stride, int T, cudaStream_t s) {
+                           int max_blocks_stride, int T, cudaStream_t s, const int * d_pos) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(iq) & 15) == 0 &&
                            (reinterpret_cast<uintptr_t>(ik_cache) & 15) == 0;
     if (idx_h != kIdxTcHeads || idx_d != kIdxTcDim || cand_blk_size != kIdxTcBlock ||
@@ -181,7 +183,7 @@ bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_c
     const dim3 grid(unsigned((nb_max + blocks_per_cta - 1) / blocks_per_cta), unsigned(T));
     k_idx_score_tc_fp4<<<grid, kIdxTcWarps * 32, 0, s>>>(
         iq, iw, ik_cache, cand_blk_in, scores, use_cand_mask,
-        ratio, pos0, max_valid_stride, max_blocks_stride, blocks_per_warp);
+        ratio, pos0, max_valid_stride, max_blocks_stride, blocks_per_warp, d_pos);
     return true;
 }
 

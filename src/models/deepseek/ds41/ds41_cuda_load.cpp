@@ -127,6 +127,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     make_stream(stream, "creating CUDA stream");
     make_stream(miss_stream, "creating expert miss CUDA stream");
     make_event(route_ev, "creating router CUDA event");
+    make_event(pos_ev, "creating decode position CUDA event");
     cublasHandle_t new_blas = nullptr;
     if (cublasCreate(&new_blas) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("deepseek41: creating cuBLAS handle failed");
@@ -161,6 +162,7 @@ bool Ds41Cuda::drain_streams() noexcept {
 
 Ds41Cuda::~Ds41Cuda() {
     drain_streams();
+    decode_graphs.clear();
     if (bank) {
         if (host_tier_enabled_in_bank) {
             try { bank->set_host_tier(nullptr); } catch (...) {}
@@ -718,6 +720,9 @@ void Ds41Cuda::allocate_state() {
     pinned_experts = alloc_host<int>(cfg.n_experts_used);
     pinned_slots = alloc_host<int>(std::max<size_t>(1, local.size()) * size_t(cfg.n_experts_used));
     pinned_asg = alloc_host<int>(std::max<size_t>(1, local.size()) * size_t(cfg.n_experts_used));
+    pinned_pos = alloc_host<int>(1);
+    d_pos = alloc<int>(1);
+    decode_graphs.resize(local.size());
     shared = alloc(size_t(chunk) * H);
     const size_t f_scratch = std::max(size_t(chunk) * Fsh, size_t(assign) * F);
     gate_f = alloc(f_scratch); up_f = alloc(f_scratch); act_f = alloc(f_scratch); down_f = alloc(size_t(assign) * H);

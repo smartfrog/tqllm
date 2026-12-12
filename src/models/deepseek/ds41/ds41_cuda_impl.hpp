@@ -271,8 +271,35 @@ struct Ds41Cuda final : Engine {
     } tiled_experts_guard;
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
+    struct GraphExec {
+        cudaGraphExec_t exec = nullptr;
+        void reset(cudaGraphExec_t next = nullptr) noexcept {
+            if (exec) cudaGraphExecDestroy(exec);
+            exec = next;
+        }
+        ~GraphExec() { reset(); }
+        GraphExec() = default;
+        GraphExec(const GraphExec &) = delete;
+        GraphExec &operator=(const GraphExec &) = delete;
+        GraphExec(GraphExec &&o) noexcept : exec(o.exec) { o.exec = nullptr; }
+        GraphExec &operator=(GraphExec &&o) noexcept {
+            if (this != &o) { reset(o.exec); o.exec = nullptr; }
+            return *this;
+        }
+    };
+    struct DecodeLayerGraphs {
+        GraphExec pre[2];
+        uint64_t pre_key[2] = {0, 0};
+        GraphExec shared;
+        GraphExec moe_hit;
+        uint64_t moe_sig = 0;
+        const void *moe_ptrs[6] = {};
+    };
+    std::vector<DecodeLayerGraphs> decode_graphs;
+    bool disable_decode_graphs = false;  // tests: compare graphed vs eager decode
+    bool pos_ev_pending = false;
     cudaStream_t s() const { return stream.get(); }
     bool drain_streams() noexcept;
     std::vector<Ds41Allocation> memory;
@@ -312,9 +339,9 @@ struct Ds41Cuda final : Engine {
     float *latent, *comp_values, *comp_gates, *ik, *iq, *iw, *index_scores, *block_max;
     float *route_scores, *route_weights, *shared, *gate_f, *up_f, *act_f, *down_f, *scores = nullptr;
     float *attn_split_buf = nullptr, *mhc_split_buf = nullptr, *main_split_buf = nullptr;
-    int *expert_ids, *decode_asg_ids = nullptr, *topk_ids, *topk_counts, *next_token;
+    int *expert_ids, *decode_asg_ids = nullptr, *topk_ids, *topk_counts, *next_token, *d_pos = nullptr;
     const int *o_group_ids = nullptr;
-    int *pinned_experts = nullptr, *pinned_slots = nullptr, *pinned_asg = nullptr;
+    int *pinned_experts = nullptr, *pinned_slots = nullptr, *pinned_asg = nullptr, *pinned_pos = nullptr;
     float *pinned_embed = nullptr, *pinned_engram = nullptr;
     uint8_t *candidates;
     __half *input_half, *dequant_half, *expert_input, *expert_act;
@@ -365,20 +392,25 @@ struct Ds41Cuda final : Engine {
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
     void compress_into(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
                        const float *x_in, float *vals, float *gates, float *lat, float *ik_out,
-                       const __half *x_in_h = nullptr);
-    void compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n, const __half *x_in_h = nullptr);
+                       const __half *x_in_h = nullptr, const int *pos_dev = nullptr);
+    void compress(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
+                  const __half *x_in_h = nullptr, const int *pos_dev = nullptr);
     void index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
                              const float *x_in, const float *qr_in, float *iw_out,
                              int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride,
-                             const __half *x_in_h = nullptr);
+                             const __half *x_in_h = nullptr, const int *pos_dev = nullptr, int max_valid_cap = 0);
     void attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                              float *att, float *mid, float *gin, float *gout, float *y_out,
                              const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr,
-                             bool oa_dq_contiguous = false);
+                             bool oa_dq_contiguous = false, const int *pos_dev = nullptr);
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention_at(const Ds41Layer &w, int layer, int pos, int n,
-                      int *tk_ids, int *tk_counts, uint8_t *cand, const __half *x_h = nullptr);
-    void attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h = nullptr);
+                      int *tk_ids, int *tk_counts, uint8_t *cand, const __half *x_h = nullptr,
+                      const int *pos_dev = nullptr, int idx_cap = 0);
+    void attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h = nullptr,
+                   const int *pos_dev = nullptr, int idx_cap = 0);
+    bool can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const;
+    void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);
     void seed_route_trace(uint32_t pos) noexcept;
     std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill);

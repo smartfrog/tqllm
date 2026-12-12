@@ -272,7 +272,7 @@ __global__ void k_hc_post_gen(const float * y, const float * res, const float * 
 }
 
 __global__ void k_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
-                            int pos0, int pos_step, float sgn, int T) {
+                            int pos0, int pos_step, float sgn, int T, const int * d_pos, int div_ratio) {
     const int half = rd / 2;
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t total = size_t(T) * rows_per_tok * half;
@@ -280,7 +280,8 @@ __global__ void k_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, c
     const int i = int(idx % size_t(half));
     const size_t tr = idx / size_t(half);
     const int t = int(tr / size_t(rows_per_tok));
-    const float ang = float(pos0 + t * pos_step) * freqs[i];
+    const int p0 = d_pos ? (div_ratio > 1 ? ((*d_pos) / div_ratio) * div_ratio : *d_pos) : pos0;
+    const float ang = float(p0 + t * pos_step) * freqs[i];
     float sv = 0.0f, cv = 0.0f;
     sincosf(ang, &sv, &cv);
     sv *= sgn;
@@ -337,7 +338,7 @@ __global__ void k_fp4_round(float * data, size_t total_blocks, int blk, bool e4m
 
 template <int BLK, bool E4M3>
 __global__ void k_fp4_pack_rows(const float * __restrict__ src, uint8_t * __restrict__ dst,
-                                int dim, int dst_row0, int n_rows) {
+                                int dim, int dst_row0, int n_rows, const int * d_pos, int ratio) {
     constexpr int blocks_per_warp = 32 / BLK;
     const size_t blocks_per_row = size_t(dim / BLK);
     const size_t total_blocks = size_t(n_rows) * blocks_per_row;
@@ -364,7 +365,8 @@ __global__ void k_fp4_pack_rows(const float * __restrict__ src, uint8_t * __rest
     const uint32_t hi_code = __shfl_down_sync(active, code, 1, BLK);
 
     const size_t row_bytes = ds41_fp4_row_bytes(dim, BLK);
-    uint8_t * dst_row = dst + size_t(dst_row0 + row) * row_bytes;
+    const int row0 = d_pos ? (*d_pos / ratio) : dst_row0;
+    uint8_t * dst_row = dst + size_t(row0 + row) * row_bytes;
     if ((off & 1) == 0) {
         dst_row[blk_in_row * size_t(BLK / 2) + size_t(off >> 1)] = uint8_t(code | (hi_code << 4));
     }
@@ -540,11 +542,13 @@ void ds41_hc_post(const float * y, const float * res, const float * post, const 
 }
 
 void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
-                    int pos0, int pos_step, bool inverse, int T, cudaStream_t s) {
+                    int pos0, int pos_step, bool inverse, int T, cudaStream_t s,
+                    const int * d_pos, int div_ratio) {
     const size_t n = size_t(T) * rows_per_tok * (rd / 2);
     if (!n) return;
     k_rope_tail<<<unsigned((n + 255) / 256), 256, 0, s>>>(v, rows_per_tok, stride_d, rd, freqs,
-                                                          pos0, pos_step, inverse ? -1.0f : 1.0f, T);
+                                                          pos0, pos_step, inverse ? -1.0f : 1.0f, T,
+                                                          d_pos, div_ratio);
 }
 
 void ds41_fp8_round(float * data, int rows, int width, cudaStream_t s) {
@@ -575,7 +579,8 @@ void ds41_fp4_round(float * data, int rows, int width, int blk, bool e4m3_scale,
 }
 
 void ds41_ckv_write_fp4(const float * ckv, const float * ik, void * ckv_dst, void * ik_dst,
-                        int D, int idx_d, int dst_row0, int n_rows, cudaStream_t s) {
+                        int D, int idx_d, int dst_row0, int n_rows, cudaStream_t s,
+                        const int * d_pos, int ratio) {
     if (n_rows <= 0) return;
     constexpr int warps_per_cta = 8;
     if (ckv && ckv_dst && D > 0) {
@@ -583,13 +588,13 @@ void ds41_ckv_write_fp4(const float * ckv, const float * ik, void * ckv_dst, voi
         const size_t blocks = size_t(n_rows) * size_t(D / 16);
         const size_t warps = (blocks + 1) / 2;
         k_fp4_pack_rows<16, true><<<unsigned((warps + warps_per_cta - 1) / warps_per_cta), warps_per_cta * 32, 0, s>>>(
-            ckv, static_cast<uint8_t *>(ckv_dst), D, dst_row0, n_rows);
+            ckv, static_cast<uint8_t *>(ckv_dst), D, dst_row0, n_rows, d_pos, ratio);
     }
     if (ik && ik_dst && idx_d > 0) {
         if (idx_d % 32 != 0) throw std::runtime_error("ds41_ckv_write_fp4: idx_d must be a multiple of 32");
         const size_t warps = size_t(n_rows) * size_t(idx_d / 32);
         k_fp4_pack_rows<32, false><<<unsigned((warps + warps_per_cta - 1) / warps_per_cta), warps_per_cta * 32, 0, s>>>(
-            ik, static_cast<uint8_t *>(ik_dst), idx_d, dst_row0, n_rows);
+            ik, static_cast<uint8_t *>(ik_dst), idx_d, dst_row0, n_rows, d_pos, ratio);
     }
 }
 

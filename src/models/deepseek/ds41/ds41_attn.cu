@@ -89,21 +89,25 @@ __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t *
     eq_take_out = K - s_gt;
 }
 
-__global__ void k_swa_write_ring(const float * kv, float * ring, int D, int ring_cap, int pos0, int T) {
+__global__ void k_swa_write_ring(const float * kv, float * ring, int D, int ring_cap, int pos0, int T,
+                                 const int * d_pos) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= size_t(T) * D) return;
     const int t = int(idx / size_t(D));
     const int d = int(idx % size_t(D));
-    const int slot = (pos0 + t) % ring_cap;
+    const int p0 = d_pos ? *d_pos : pos0;
+    const int slot = (p0 + t) % ring_cap;
     ring[size_t(slot) * D + d] = kv[idx];
 }
 
-__global__ void k_swa_write_ring_fp16(const float * kv, __half * ring, int D, int ring_cap, int pos0, int T) {
+__global__ void k_swa_write_ring_fp16(const float * kv, __half * ring, int D, int ring_cap, int pos0, int T,
+                                      const int * d_pos) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= size_t(T) * D) return;
     const int t = int(idx / size_t(D));
     const int d = int(idx % size_t(D));
-    const int slot = (pos0 + t) % ring_cap;
+    const int p0 = d_pos ? *d_pos : pos0;
+    const int slot = (p0 + t) % ring_cap;
     const float v = fminf(fmaxf(kv[idx], -65504.0f), 65504.0f);
     ring[size_t(slot) * D + d] = __float2half_rn(v);
 }
@@ -241,7 +245,7 @@ __global__ void k_idx_score_4(const float * iq, const float * iw, const void * i
 
 __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_t * cand_blk_out,
                                   int cand_blk_size, int cand_top_k_blocks, int ratio, int pos0,
-                                  int max_valid_stride, int cand_stride, int bmax_stride) {
+                                  int max_valid_stride, int cand_stride, int bmax_stride, const int * d_pos) {
     __shared__ uint32_t hist[256];
     __shared__ int warp_tot[8];
 
@@ -250,7 +254,8 @@ __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_
     for (int b = threadIdx.x; b < cand_stride; b += 256) out_blk[b] = 0;
     __syncthreads();
 
-    const int valid_len = (pos0 + t + 1) / ratio;
+    const int p0 = d_pos ? *d_pos : pos0;
+    const int valid_len = (p0 + t + 1) / ratio;
     if (valid_len <= 0) return;
 
     const int nb = int((size_t(valid_len) - 1) / size_t(cand_blk_size) + 1);
@@ -300,12 +305,13 @@ __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_
 }
 
 __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_count_out,
-                           int top_k, int ratio, int pos0, int max_valid_stride) {
+                           int top_k, int ratio, int pos0, int max_valid_stride, const int * d_pos) {
     __shared__ uint32_t hist[256];
     __shared__ int warp_tot[8];
 
     const int t = blockIdx.x;
-    const int valid_len = (pos0 + t + 1) / ratio;
+    const int p0 = d_pos ? *d_pos : pos0;
+    const int valid_len = (p0 + t + 1) / ratio;
     const int k_take = min(top_k, valid_len);
     if (threadIdx.x == 0) topk_count_out[t] = k_take;
     if (k_take <= 0) return;
@@ -424,13 +430,13 @@ __global__ void k_sparse_attn(const float * q, const float * sinks, const void *
 }  // namespace
 
 void ds41_swa_write_ring(const float * kv, void * ring, int D, int ring_cap, int pos0, int T, cudaStream_t s,
-                         bool swa_fp16) {
+                         bool swa_fp16, const int * d_pos) {
     const size_t n = size_t(T) * D;
     if (!n) return;
     if (swa_fp16) {
-        k_swa_write_ring_fp16<<<unsigned((n + 255) / 256), 256, 0, s>>>(kv, static_cast<__half *>(ring), D, ring_cap, pos0, T);
+        k_swa_write_ring_fp16<<<unsigned((n + 255) / 256), 256, 0, s>>>(kv, static_cast<__half *>(ring), D, ring_cap, pos0, T, d_pos);
     } else {
-        k_swa_write_ring<<<unsigned((n + 255) / 256), 256, 0, s>>>(kv, static_cast<float *>(ring), D, ring_cap, pos0, T);
+        k_swa_write_ring<<<unsigned((n + 255) / 256), 256, 0, s>>>(kv, static_cast<float *>(ring), D, ring_cap, pos0, T, d_pos);
     }
 }
 
@@ -448,11 +454,12 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                          int idx_h, int idx_d, int top_k, int cand_blk_size, int cand_top_k_blocks,
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
-                         int bmax_stride, bool ik_fp4, bool iq_fp4) {
+                         int bmax_stride, bool ik_fp4, bool iq_fp4,
+                         const int * d_pos, int max_valid_cap) {
     if (T <= 0) return;
     if (ik_fp4 && (idx_d <= 0 || (idx_d % 32) != 0))
         throw std::runtime_error("ds41_indexer_select: ik_fp4 requires idx_d multiple of 32");
-    const int max_valid = (pos0 + T) / ratio;
+    const int max_valid = (d_pos && max_valid_cap > 0) ? max_valid_cap : (pos0 + T) / ratio;
     if (max_valid > max_valid_stride)
         throw std::runtime_error("ds41_indexer_select: max_valid exceeds scratch stride");
     const int bm_stride = bmax_stride > 0 ? bmax_stride : max_blocks_stride;
@@ -467,7 +474,9 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
         if (!(ik_fp4 && iq_fp4 &&
               ds41_idx_score_tc_fp4(iq, iw, ik_cache, cand_blk_in, scores_scratch,
                                     idx_h, idx_d, cand_blk_size, use_cand_mask,
-                                    ratio, pos0, max_valid, max_valid_stride, max_blocks_stride, T, s))) {
+                                    ratio, pos0, max_valid, max_valid_stride, max_blocks_stride, T, s, d_pos))) {
+            if (d_pos)
+                throw std::logic_error("ds41_indexer_select: d_pos requires TC FP4 indexer path");
             const int warps_per_blk = 4;
             const bool pack4 = idx_h == kIdxHeads && idx_d == kIdxDim && cand_blk_size == kIdxBlock &&
                                (!ik_fp4 || (reinterpret_cast<uintptr_t>(ik_cache) & 15) == 0);
@@ -498,17 +507,17 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
     if (is_cand_src) {
         k_idx_cand_blocks<<<unsigned(T), 256, 0, s>>>(scores_scratch, bmax_scratch, cand_blk_out,
                                                       cand_blk_size, cand_top_k_blocks, ratio, pos0,
-                                                      max_valid_stride, max_blocks_stride, bm_stride);
+                                                      max_valid_stride, max_blocks_stride, bm_stride, d_pos);
     }
     k_idx_topk<<<unsigned(T), 256, 0, s>>>(scores_scratch, topk_out, topk_count_out,
-                                           top_k, ratio, pos0, max_valid_stride);
+                                           top_k, ratio, pos0, max_valid_stride, d_pos);
 }
 
 void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                       const int * topk_ids, const int * topk_counts, float * out,
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                       float scale, bool has_ckv, int T, cudaStream_t s,
-                      float * split_scratch, int split_k, bool ckv_fp4, bool swa_fp16) {
+                      float * split_scratch, int split_k, bool ckv_fp4, bool swa_fp16, const int * d_pos) {
     if (T <= 0 || nh <= 0) return;
     if (D > kAttnBlock * kMaxElemsPerThread)
         throw std::runtime_error("ds41_sparse_attn: head_dim exceeds kernel limit (2048)");
@@ -516,8 +525,10 @@ void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_rin
         throw std::runtime_error("ds41_sparse_attn: ckv_fp4 requires head_dim multiple of 32");
     if (ds41_sparse_attn_mqa(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
                              nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, s,
-                             split_scratch, split_k, ckv_fp4, swa_fp16))
+                             split_scratch, split_k, ckv_fp4, swa_fp16, d_pos))
         return;
+    if (d_pos)
+        throw std::logic_error("ds41_sparse_attn: d_pos requires TC Split-K MQA path");
     if (ckv_fp4) {
         k_sparse_attn<true><<<dim3(unsigned(nh), unsigned(T)), kAttnBlock, 0, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,

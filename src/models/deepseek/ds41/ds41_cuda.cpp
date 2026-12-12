@@ -1,5 +1,9 @@
 #include "ds41_cuda_impl.hpp"
 
+#include "device_caps.hpp"
+#include "ds41_kernels.cuh"
+#include "graph_capture.hpp"
+#include "moe_common.cuh"
 #include "prefill_observer.hpp"
 #include "tp_comm.hpp"
 
@@ -19,6 +23,7 @@ uint64_t elapsed_us(Clock::time_point start, Clock::time_point end) {
 void Ds41Cuda::synchronize() {
     ds41_check(cudaGetLastError(), "launching CUDA kernels");
     ds41_check(cudaStreamSynchronize(s()), "synchronizing CUDA stream");
+    pos_ev_pending = false;
 }
 
 void Ds41Cuda::lap(Ds41Prof::Phase phase) {
@@ -320,6 +325,178 @@ bool Ds41Cuda::first_logits(std::vector<float> &out) const {
     out.resize(cfg.vocab);
     ds41_check(cudaMemcpy(out.data(), scores, size_t(cfg.vocab) * sizeof(float), cudaMemcpyDeviceToHost), "reading logits");
     return true;
+}
+
+bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const {
+    if (disable_decode_graphs || !compact_ckv || !reference_quant || w.float_experts[0].p ||
+        prof.on || route_trace.on || !has_mma_m16n8() || !bank || !d_pos || !pinned_pos)
+        return false;
+    if (!attn_split_buf || attn_splits < 2 || attn_splits > 32 || cfg.head_dim != 512 || cfg.n_heads < 16)
+        return false;
+    const int source = cfg.kv_src_of[layer];
+    const int max_rows = std::min(pos + 1, cfg.sliding_window) + (source >= 0 ? cfg.indexer_top_k : 0);
+    if (max_rows < 128) return false;
+    if (cfg.is_topk_source(layer)) {
+        if (cfg.indexer_heads != 32 || cfg.indexer_head_dim != 128 || cfg.candidate_block_size != 8)
+            return false;
+        const int mv = (pos + 1) / cfg.compress_ratios[layer];
+        const bool cand_src = (layer == cfg.candidate_source_layer);
+        if (mv <= 0 || (!cand_src && mv <= cfg.indexer_top_k)) return false;
+    }
+    auto mv_ok = [](const Mat &m) { return !m.fmt || 1 <= m.fmt->max_matvec_cols(); };
+    if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
+        return false;
+    if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;
+    if (cfg.o_groups > 1 && !(o_group_ids && w.oa.mat.fmt &&
+                              w.oa.mat.cols == cfg.n_heads * cfg.head_dim / cfg.o_groups &&
+                              size_t(cfg.n_heads) * size_t(cfg.head_dim) <= input_half_elems &&
+                              w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, cfg.o_groups, cfg.o_lora_rank,
+                                                                         input_half, o_mid, o_group_ids)))
+        return false;
+    if (cfg.is_kv_source(layer)) {
+        if (!mv_ok(w.compressor.mat) || !mv_ok(w.ik.mat)) return false;
+        if (cfg.compress_ratios[layer] == 2 && !mv_ok(w.compressor_gate.mat)) return false;
+    }
+    if (cfg.is_topk_source(layer) && (!mv_ok(w.iw.mat) || !mv_ok(w.iq.mat))) return false;
+    if (cfg.n_expert_shared &&
+        (!mv_ok(w.shared_gate.mat) || !mv_ok(w.shared_up.mat) || !mv_ok(w.shared_down.mat)))
+        return false;
+    return true;
+}
+
+void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos) {
+    using namespace tqllm_cuda;
+    const int local_layer = layer - lo;
+    const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used;
+    const float limit = cfg.swiglu_clamp_exp[layer];
+    const int parity = (cfg.is_kv_source(layer) && cfg.compress_ratios[layer] == 2) ? (pos & 1) : 0;
+    constexpr int kIdxGraphBucket = 4096;
+    int idx_cap = 0;
+    if (cfg.is_topk_source(layer)) {
+        const int mv = (pos + 1) / cfg.compress_ratios[layer];
+        idx_cap = std::min(max_compressed, ((mv + kIdxGraphBucket - 1) / kIdxGraphBucket) * kIdxGraphBucket);
+    }
+    const uint64_t pre_key = (uint64_t(idx_cap) << 1) | 1ull;
+    auto &dg = decode_graphs[size_t(local_layer)];
+
+    if (!dg.pre[parity].exec || dg.pre_key[parity] != pre_key) {
+        drain_streams();
+        cudaGraph_t raw = capture_graph(s(), [&] {
+            const bool attn_ov = w.attn.raw_f32();
+            prepare_into(w.attn, h, pre, x, mix, post, comb, 1, attn_ov, expert_input);
+            attention(w, layer, pos, 1, expert_input, d_pos, idx_cap);
+            if (attn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
+            ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
+            const bool ffn_ov = w.ffn.raw_f32();
+            prepare_into(w.ffn, h, pre, x, mix, post, comb, 1, ffn_ov, expert_input);
+            project_half(w.router.mat, x, expert_input, route_scores);
+            moe_common::route_sqrt_softplus(route_scores, w.router_bias, expert_ids, route_weights,
+                                            cfg.n_experts, K, cfg.expert_weights_norm,
+                                            cfg.expert_weights_scale, s(), 1);
+            ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(K) * sizeof(int),
+                                      cudaMemcpyDeviceToHost, s()), "reading routed experts");
+            if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
+        });
+        dg.pre[parity].reset(instantiate_graph(raw));
+        dg.pre_key[parity] = pre_key;
+    }
+    ds41_check(cudaGraphLaunch(dg.pre[parity].exec, s()), "launching decode pre-MoE graph");
+    ds41_check(cudaEventRecord(route_ev.get(), s()), "recording router event");
+
+    const float *shared_output = nullptr;
+    if (cfg.n_expert_shared) {
+        if (!dg.shared.exec) {
+            cudaGraph_t raw = capture_graph(s(), [&] {
+                project_pair_half(w.shared_gate.mat, w.shared_up.mat, x, expert_input, gate_f, up_f);
+                const int sh_w = F * cfg.n_expert_shared;
+                if (w.shared_down.mat.fmt && 1 <= w.shared_down.mat.fmt->max_matvec_cols() &&
+                    size_t(sh_w) <= input_half_elems) {
+                    ds41_swiglu_clamp_f32_to_half(gate_f, up_f, input_half, sh_w, cfg.swiglu_clamp_shexp[layer], s());
+                    project_half(w.shared_down.mat, nullptr, input_half, shared);
+                } else {
+                    ds41_swiglu_clamp_f32_to_f32(gate_f, up_f, act_f, sh_w, cfg.swiglu_clamp_shexp[layer], s());
+                    project(w.shared_down.mat, act_f, shared, 1);
+                }
+            });
+            dg.shared.reset(instantiate_graph(raw));
+        }
+        ds41_check(cudaGraphLaunch(dg.shared.exec, s()), "launching decode shared-expert graph");
+        shared_output = shared;
+    }
+
+    ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for routed experts");
+    const std::vector<int> req_ids(pinned_experts, pinned_experts + K);
+    const auto slots = bank->prepare(local_layer, req_ids);
+    const auto &missed = bank->last_missed();
+    int *slot_buf = pinned_slots + size_t(local_layer) * K;
+    int *asg_buf = pinned_asg + size_t(local_layer) * K;
+    int n_hit = 0, n_miss = 0;
+    for (int k = 0; k < K; ++k) {
+        if (missed[size_t(k)]) ++n_miss;
+        else ++n_hit;
+    }
+    const auto g = bank->gate(), u = bank->up(), d = bank->down();
+    if (n_hit > 0 && n_miss > 0) {
+        int hi_i = 0, mi_i = n_hit;
+        for (int k = 0; k < K; ++k) {
+            if (missed[size_t(k)]) {
+                slot_buf[mi_i] = slots[size_t(k)];
+                asg_buf[mi_i] = k;
+                ++mi_i;
+            } else {
+                slot_buf[hi_i] = slots[size_t(k)];
+                asg_buf[hi_i] = k;
+                ++hi_i;
+            }
+        }
+        ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
+                                  cudaMemcpyHostToDevice, s()), "uploading split expert slot IDs");
+        ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
+                                  cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
+        auto project_assignments = [&](int offset, int count) {
+            const int *slot_ids = expert_ids + offset;
+            if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
+                g.fmt->expert_matvec2(g, u, expert_input, gate_b, up_b, F, slot_ids, 1, count, s());
+            } else {
+                g.fmt->expert_matvec(g, expert_input, gate_b, F, slot_ids, 1, count, false, s());
+                u.fmt->expert_matvec(u, expert_input, up_b, F, slot_ids, 1, count, false, s());
+            }
+            moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * F, limit, s());
+            d.fmt->expert_matvec(d, expert_act, decode_tmp_b, H, slot_ids, 1, count, true, s());
+            ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + offset, down_b, count, H, s());
+        };
+        project_assignments(0, n_hit);
+        bank->wait_misses();
+        project_assignments(n_hit, n_miss);
+        moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
+        ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
+    } else {
+        std::copy_n(slots.data(), K, slot_buf);
+        if (n_miss > 0) bank->wait_misses();
+        const auto st = bank->stats();
+        const uint64_t sig = (st.bank_builds ^ (st.bank_drops << 32)) | 1ull;
+        const void *ptrs[6] = {g.p, g.aux, u.p, u.aux, d.p, d.aux};
+        if (!dg.moe_hit.exec || dg.moe_sig != sig || !std::equal(ptrs, ptrs + 6, dg.moe_ptrs)) {
+            cudaGraph_t raw = capture_graph(s(), [&] {
+                ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
+                                          cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
+                if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
+                    g.fmt->expert_matvec2(g, u, expert_input, gate_b, up_b, F, expert_ids, 1, K, s());
+                } else {
+                    g.fmt->expert_matvec(g, expert_input, gate_b, F, expert_ids, 1, K, false, s());
+                    u.fmt->expert_matvec(u, expert_input, up_b, F, expert_ids, 1, K, false, s());
+                }
+                moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, K * F, limit, s());
+                d.fmt->expert_matvec(d, expert_act, down_b, H, expert_ids, 1, K, true, s());
+                moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
+                ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
+            });
+            dg.moe_hit.reset(instantiate_graph(raw));
+            dg.moe_sig = sig;
+            std::copy_n(ptrs, 6, dg.moe_ptrs);
+        }
+        ds41_check(cudaGraphLaunch(dg.moe_hit.exec, s()), "launching decode MoE graph");
+    }
 }
 
 }  // namespace tqllm
