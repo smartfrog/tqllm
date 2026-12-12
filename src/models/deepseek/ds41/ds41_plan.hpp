@@ -174,18 +174,21 @@ inline int ds41_choose_prefill_window(size_t avail_bytes, int max_win, int chunk
     return 0;
 }
 
-// Cap the borrowed layer-major prefill window on smaller GPUs or low-coverage host tiers:
-// allow >4096 tokens when free VRAM covers it without borrowing, or when every layer holds >=25 %
-// of experts (min_slots * 4 >= n_experts) and the pinned host tier covers at least the borrowed bytes.
+// Cap the borrowed layer-major prefill window across hardware and parallelism modes:
+// - Multi-GPU --split layer (split_world > 1) caps at 4096 tokens so ranks overlap micro-batches
+//   in the pipeline (e.g. 4096 + 3822) and avoid extra bank borrowing / demote_bank() stalls.
+// - Single-GPU (split_world <= 1) allows up to 8192 tokens when free VRAM covers it without borrowing,
+//   or when every layer holds >=25 % of experts and the pinned host tier covers the borrowed bytes.
 inline int ds41_prefill_window_limit(size_t capacity, size_t free_headroom, int chunk,
                                      const std::function<size_t(int)> &work_bytes,
                                      int n_experts, int min_slots, size_t host_tier_bytes,
-                                     size_t borrow_at_max_bytes) {
+                                     size_t borrow_at_max_bytes, int split_world = 1) {
+    const int base_max = int(std::min<size_t>(capacity, size_t(kDs41PlanPrefillBaseMax)));
+    if (split_world > 1) return base_max;
     const int cap_max = int(std::min<size_t>(capacity, size_t(kDs41PlanPrefillMax)));
     const bool wide_banks = n_experts > 0 && min_slots > 0 && int64_t(min_slots) * 4 >= int64_t(n_experts);
     const bool fast_refill = host_tier_bytes > 0 && host_tier_bytes >= borrow_at_max_bytes;
     if (wide_banks && fast_refill) return cap_max;
-    const int base_max = int(std::min<size_t>(capacity, size_t(kDs41PlanPrefillBaseMax)));
     const int no_borrow = ds41_choose_prefill_window(free_headroom, cap_max, chunk, work_bytes);
     return std::max(base_max, no_borrow);
 }
@@ -219,11 +222,13 @@ inline uint64_t ds41_estimate_split_slots(uint64_t total_free_budget, uint64_t n
 }
 
 // Whether a pinned host expert tier should copy evicted VRAM experts back to host RAM (exclusive L2):
-// enabled when the tier holds < 85 % of this rank's experts (e.g. 32-64 GB RAM machines) to avoid
-// re-reading/repacking from disk, disabled at >= 85 % to avoid D2H traffic during prefill scans.
+// MixedExpertCache calls tier->release() after VRAM upload (moving the host block to LRU head) and the loader
+// drops GGUF OS page cache via discard_pages(). Therefore any partial host tier (< 100 % of rank experts)
+// MUST keep copy_back enabled so VRAM-evicted experts whose host block was overwritten return to pinned RAM
+// instead of falling back to NVMe reads + CPU repack (HostExpertTier::demote() is already a 0-copy no-op
+// whenever the expert is still resident in host RAM). Only a full-rank inclusive tier disables copy_back.
 inline bool ds41_host_tier_needs_copy_back(size_t tier_bytes, size_t rank_experts_bytes) {
-    if (!tier_bytes || !rank_experts_bytes) return false;
-    return tier_bytes < rank_experts_bytes - (rank_experts_bytes * 15) / 100;
+    return tier_bytes > 0 && rank_experts_bytes > 0 && tier_bytes < rank_experts_bytes;
 }
 
 struct Ds41HostTierEnv {
@@ -265,8 +270,8 @@ struct Ds41HostTierPlan {
 
 // Size one rank's elastic pinned host expert tier (matching Flash-Next's 512 MiB elastic chunks):
 // - Disabled when TQLLM_HOST_TIER=off or in auto mode under WSL2.
-// - Reserves clamp(host_total / 4, 8 GiB, 20 GiB) (20 GiB matches Flash-Next's kSplitHostReserve).
-// - In auto mode caps total host-wide pinned RAM at <= 60 % of host_total (Flash-Next rule).
+// - Reserves clamp(host_total / 8, 6 GiB, 12 GiB) (> Flash-Next's 5 GiB kHostTierReserve) while
+//   capping total host-wide pinned RAM in auto mode at <= 60 % of host_total (Flash-Next rule).
 // - Splits usable RAM proportionally to each rank's actual expert bytes on single-node multi-GPU.
 inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total,
                                             size_t rank_experts_bytes, size_t model_experts_bytes,
@@ -274,9 +279,9 @@ inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total
                                             Ds41HostTierEnv env = {}, bool wsl = false) {
     Ds41HostTierPlan plan{};
     if (env.mode == Ds41HostTierEnv::Off || (env.mode == Ds41HostTierEnv::Auto && wsl)) return plan;
-    constexpr size_t kMinReserve = size_t(8) << 30;
-    constexpr size_t kMaxReserve = size_t(20) << 30;
-    plan.reserve_bytes = host_total ? std::clamp(host_total / 4, kMinReserve, kMaxReserve) : (size_t(16) << 30);
+    constexpr size_t kMinReserve = size_t(6) << 30;
+    constexpr size_t kMaxReserve = size_t(12) << 30;
+    plan.reserve_bytes = host_total ? std::clamp(host_total / 8, kMinReserve, kMaxReserve) : kMaxReserve;
     if (!rank_experts_bytes || host_avail <= plan.reserve_bytes) return plan;
     size_t usable = host_avail - plan.reserve_bytes;
     if (env.mode == Ds41HostTierEnv::Auto && host_total > 0)

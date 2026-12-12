@@ -533,17 +533,20 @@ void test_adaptive_heat_policy() {
           ds41_parse_host_tier_env("24").mode == Ds41HostTierEnv::CapGiB &&
           ds41_parse_host_tier_env("24").cap_bytes == 24 * GiB,
           "TQLLM_HOST_TIER parser handles auto, off/0, and GiB cap");
-    // 9a. 128 GiB host: reserve=20 GiB, auto 60% cap=76.8 GiB -> usable=76 GiB, proportional 60/40 aligned to 512 MiB.
+    // 9a. 128 GiB host: reserve=12 GiB, auto 60% cap=76.8 GiB -> usable=76.8 GiB, proportional 60/40 aligned to 512 MiB.
     const auto tp0 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 60 * GiB, 100 * GiB, 2, 2, 2 * GiB);
     const auto tp1 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 100 * GiB, 2, 2, 2 * GiB);
-    check(tp0.reserve_bytes == 20 * GiB && tp0.want_bytes == 45 * GiB + 512 * MiB && tp1.want_bytes == 30 * GiB &&
-          tp0.elastic_chunks == 91 && tp1.elastic_chunks == 60 && tp0.vram_overhead == 46 * 4 * MiB,
+    check(tp0.reserve_bytes == 12 * GiB && tp0.want_bytes == 46 * GiB && tp1.want_bytes == 30 * GiB + 512 * MiB &&
+          tp0.elastic_chunks == 92 && tp1.elastic_chunks == 61 && tp0.vram_overhead == 46 * 4 * MiB,
           "2-GPU host tier splits usable RAM proportionally into 512 MiB elastic chunks with VRAM overhead");
-    check(tp0.copy_back && tp1.copy_back, "partial (<85%) host tier enables exclusive copy_back");
-    // 9b. Near-full (>=85%) host tier disables copy_back to avoid D2H traffic during prefill scans:
-    const auto tp_full = ds41_plan_host_tier(96 * GiB, 128 * GiB, 37 * GiB, 84 * GiB, 2, 2, 2 * GiB);
-    check(tp_full.want_bytes >= 33 * GiB && !tp_full.copy_back,
-          "high-coverage (>=85%) host tier disables copy_back");
+    check(tp0.copy_back && tp1.copy_back, "partial host tier (< 100% of rank experts) enables exclusive copy_back");
+    // 9b. Exclusive copy_back is active for every partial host tier and disabled only when full rank fits inclusively:
+    check(ds41_host_tier_needs_copy_back(31 * GiB, 52 * GiB),
+          "partial 31/52 GiB host tier enables copy_back so VRAM evictions stay off NVMe");
+    check(!ds41_host_tier_needs_copy_back(52 * GiB, 52 * GiB),
+          "full-rank 52/52 GiB host tier stays inclusive with zero D2H copy_back");
+    check(!ds41_host_tier_needs_copy_back(0, 52 * GiB),
+          "disabled host tier disables copy_back");
     // 9c. WSL2 disables auto mode cleanly; explicit GiB cap overrides WSL guard; off disables everywhere:
     const auto tp_wsl = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB, {}, /*wsl=*/true);
     check(tp_wsl.want_bytes == 0 && tp_wsl.elastic_chunks == 0, "auto host tier disables cleanly under WSL2");
@@ -554,17 +557,18 @@ void test_adaptive_heat_policy() {
     const auto tp_off = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB,
                                             ds41_parse_host_tier_env("off"), /*wsl=*/false);
     check(tp_off.want_bytes == 0, "TQLLM_HOST_TIER=off disables host tier");
-    // 9d. 32 GiB host reserves 8 GiB (host_total / 4) and enables copy_back; 16 GiB disables cleanly if below min:
+    // 9d. 32 GiB host reserves 6 GiB (min reserve) and enables copy_back; 16 GiB disables cleanly if below min:
     const auto tp_32 = ds41_plan_host_tier(24 * GiB, 32 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
-    check(tp_32.reserve_bytes == 8 * GiB && tp_32.want_bytes == 8 * GiB && tp_32.copy_back,
-          "32 GiB machine reserves 8 GiB and builds exclusive copy-back tier");
-    const auto tp_16 = ds41_plan_host_tier(9 * GiB, 16 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
+    check(tp_32.reserve_bytes == 6 * GiB && tp_32.want_bytes == 9 * GiB && tp_32.copy_back,
+          "32 GiB machine reserves 6 GiB and builds exclusive copy-back tier");
+    const auto tp_16 = ds41_plan_host_tier(7 * GiB, 16 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
     check(tp_16.want_bytes == 0, "16 GiB machine below min_bytes cleanly disables host tier");
-    // 9e. 4-GPU single-node and 2-node multi-node share correctly (60% cap = 76 GiB usable on 128 GiB):
+    // 9e. 4-GPU single-node and 2-node multi-node share correctly (60% cap = 76.8 GiB usable on 128 GiB):
     const auto tp_4g = ds41_plan_host_tier(96 * GiB, 128 * GiB, 30 * GiB, 100 * GiB, 4, 4, 2 * GiB);
-    check(tp_4g.want_bytes == 22 * GiB + 512 * MiB, "4-GPU single-node splits proportionally by rank_experts / model_experts");
+    check(tp_4g.want_bytes == 23 * GiB, "4-GPU single-node splits proportionally by rank_experts / model_experts");
     const auto tp_mn = ds41_plan_host_tier(96 * GiB, 128 * GiB, 30 * GiB, 100 * GiB, 2, 4, 2 * GiB);
-    check(tp_mn.want_bytes == 30 * GiB, "multi-node divides local RAM by local_ranks and caps at rank_experts");
+    check(tp_mn.want_bytes == 30 * GiB && !tp_mn.copy_back,
+          "multi-node divides local RAM by local_ranks, caps at rank_experts, and disables copy_back when 100% covered");
     // 9f. Dynamic split slot estimation across 16/24/48/80 GB GPU clusters:
     const uint64_t non_exp = 11 * GiB;
     const uint64_t slot_sum = 250 * (uint64_t(1) << 20);  // 250 MiB across all layers for 1 slot/layer
@@ -572,18 +576,23 @@ void test_adaptive_heat_policy() {
     check(ds41_estimate_split_slots(42 * GiB, non_exp, slot_sum, 6, 384) == 126, "24 GB cluster estimates ~126 slots");
     check(ds41_estimate_split_slots(150 * GiB, non_exp, slot_sum, 6, 384) == 384, "80 GB cluster clamps at n_experts");
     check(ds41_estimate_split_slots(0, non_exp, slot_sum, 6, 384) == 128, "zero budget falls back to 128 slots");
-    // 9g. Prefill window limit: 8192 with >=25% banks + sufficient host tier or ample free headroom; 4096 otherwise:
+    // 9g. Prefill window limit: single-GPU allows 8192 with >=25% banks + sufficient host tier or free headroom;
+    // multi-GPU --split layer (split_world > 1) caps at 4096 to preserve cross-rank pipeline overlap:
     auto lin_work = [](int w) -> size_t { return size_t(w) * (256u << 10); };  // 256 KiB/tok -> 4096=1G, 8192=2G
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 4 * GiB, 2 * GiB) == 8192,
-          "wide (>=25%) banks + sufficient host tier allow 8192-token 1-pass prefill");
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 0, 2 * GiB) == 4096,
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 4 * GiB, 2 * GiB, 1) == 8192,
+          "single-GPU wide (>=25%) banks + sufficient host tier allow 8192-token 1-pass prefill");
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 4 * GiB, 2 * GiB, 2) == 4096,
+          "multi-GPU layer-split caps prefill window at 4096 to keep cross-rank pipeline overlap");
+    check(ds41_prefill_window_limit(409600, 2 * GiB, 64, lin_work, 384, 384, 0, 0, 2) == 4096,
+          "multi-GPU layer-split keeps 4096 micro-batches even with free headroom");
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 0, 2 * GiB, 1) == 4096,
           "without host tier, borrowed prefill caps at 4096 tokens");
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 1 * GiB, 2 * GiB) == 4096,
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 1 * GiB, 2 * GiB, 1) == 4096,
           "host tier smaller than borrowed bytes caps prefill at 4096 tokens");
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 64, 4 * GiB, 2 * GiB) == 4096,
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 64, 4 * GiB, 2 * GiB, 1) == 4096,
           "narrow (<25%) banks cap borrowed prefill at 4096 tokens");
-    check(ds41_prefill_window_limit(409600, 2 * GiB, 64, lin_work, 384, 384, 0, 0) == 8192,
-          "large free headroom allows 8192-token prefill without borrowing");
+    check(ds41_prefill_window_limit(409600, 2 * GiB, 64, lin_work, 384, 384, 0, 0, 1) == 8192,
+          "single-GPU large free headroom allows 8192-token prefill without borrowing");
     // 9h. Time-budgeted peer drip adapts to relay wait and refill bandwidth:
     const size_t slot_b = 8 * MiB;
     check(ds41_peer_drip_budget(0.0, 0.0, slot_b, true) == 6 * slot_b &&

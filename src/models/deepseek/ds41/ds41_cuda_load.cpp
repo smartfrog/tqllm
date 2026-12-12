@@ -465,13 +465,20 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
 
 void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     if (!host_tier || !bank || !host_tier->chunks()) return;
-    const uint64_t need = uint64_t(host_tier_plan.reserve_bytes) + uint64_t(extra_host_need);
+    const uint64_t chunk_b = uint64_t(host_tier->chunk_bytes());
+    // Normal prefill scratch (< 512 MiB) is already covered by reserve_bytes; only charge large multi-GB host buffers.
+    const uint64_t extra = extra_host_need > chunk_b ? uint64_t(extra_host_need) : 0;
+    const uint64_t need = uint64_t(host_tier_plan.reserve_bytes) + extra;
     auto avail_now = [] { return uint64_t(host_available_ram_bytes()); };
     const int before = host_tier->attached_chunks();
     const uint64_t cur_avail = avail_now();
+    // Apply 2-chunk hysteresis on re-attach after initial fit so small OS page-cache fluctuations
+    // never thrash cudaMallocHost/cudaFreeHost between requests.
+    const uint64_t attach_margin = host_tier_fitted_once ? (3 * chunk_b) : chunk_b;
     const bool want_detach = before > 0 && cur_avail < need;
-    const bool want_attach = before < host_tier->chunks() && cur_avail >= need + uint64_t(host_tier->chunk_bytes());
+    const bool want_attach = before < host_tier->chunks() && cur_avail >= need + attach_margin;
     if (host_tier_fitted_once && !want_detach && !want_attach) return;
+    const bool first_fit = !host_tier_fitted_once;
     host_tier_fitted_once = true;
     if (!want_detach && !want_attach) return;
     drain_streams();
@@ -481,8 +488,9 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     }
     ds41_check(cudaDeviceSynchronize(), "draining CUDA before fitting host expert tier");
     host_tier->complete(host_tier->mark() + 1);
+    const uint64_t fit_need = want_detach ? need : (first_fit ? need + chunk_b : need + 2 * chunk_b);
     const int now = tqllm::fit_tier_chunks(
-        *host_tier, need, avail_now,
+        *host_tier, fit_need, avail_now,
         [](size_t bytes) -> char * {
             char *m = nullptr;
             if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) {
@@ -586,8 +594,9 @@ void Ds41Cuda::plan_layer_major(size_t keep_free) {
     const int cap_max = int(std::min<size_t>(capacity, size_t(kDs41PlanPrefillMax)));
     const size_t work_at_max = work_fn(cap_max);
     const size_t borrow_at_max = work_at_max > free_headroom ? work_at_max - free_headroom : 0;
+    const int split_world = tp ? tp->world() : 1;
     const int max_win = ds41_prefill_window_limit(
-        capacity, free_headroom, chunk, work_fn, cfg.n_experts, min_slots, tier_bytes, borrow_at_max);
+        capacity, free_headroom, chunk, work_fn, cfg.n_experts, min_slots, tier_bytes, borrow_at_max, split_world);
     const int prev_win = pf_window;
     pf_window = ds41_choose_prefill_window(avail, max_win, chunk, work_fn);
     if (pf_window != prev_win) pf_work.reset();
