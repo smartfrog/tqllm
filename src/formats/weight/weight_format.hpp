@@ -101,6 +101,10 @@ struct WeightFormat {
     virtual bool grouped_matvec_f32(const Mat & m, const __half * x, float * y,
                                     int groups, int rows_per_group, const int * group_ids,
                                     cudaStream_t s) const;
+    // Paired FP32-output matvec on two matrices of this format sharing the same input x[n][a.cols]:
+    // bitwise identical to two matvec_f32() calls. Returns false without launching when unsupported.
+    virtual bool pair_matvec_f32(const Mat & a, const Mat & b, const __half * x,
+                                 float * ya, float * yb, int n, cudaStream_t s) const;
     // Dynamic per-token INT8 activation path (FITQ A8): engines share one activation across matrices with equal
     // a8_input_key() and dispatch every dense projection through project_a8() without naming the format.
     virtual bool has_a8() const { return false; }
@@ -193,7 +197,7 @@ struct WeightFormat {
     virtual void expert_matvec_dedup2(const Mat &, const Mat &, const __half *, __nv_bfloat16 *, __nv_bfloat16 *, int rows, const int * dmap, int groups, cudaStream_t) const;
     // two stacked matrices of this format (gate, up) over the same device IDs in one launch; per row expert_matvec.
     // Virtual: a format with its own paired expert path (x3) runs both matrices with one build and one launch set.
-    virtual bool has_expert_matvec2() const { return u4h_id() >= 0; }
+    virtual bool has_expert_matvec2() const { return expert_kernel_id() >= 0; }
     virtual void expert_matvec2(const Mat &, const Mat &, const __half *, __nv_bfloat16 *, __nv_bfloat16 *, int rows, const int * ids, int n,
                                 int topk, cudaStream_t) const;
     virtual bool has_expert_matvec2_swiglu() const;

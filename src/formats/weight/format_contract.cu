@@ -182,6 +182,60 @@ ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const W
                     if (gy[size_t(i)] != gr[size_t(i)]) { r.error = "grouped_matvec_f32 differs from per-slice matvec_f32"; break; }
             }
         }
+        // Paired T=1 FP32 matvec hook parity: when supported, pair_matvec_f32 must match two matvec_f32 calls bit-for-bit.
+        if (r.error.empty() && fmt.row_bytes(kCols) > 0) {
+            constexpr int kHalf = kRows / 2;
+            const size_t rb = fmt.row_bytes(kCols), ab = fmt.aux_row_bytes(kCols);
+            Mat ma = m, mb = m;
+            ma.rows = kHalf;
+            mb.rows = kHalf;
+            mb.p = static_cast<const char *>(m.p) + size_t(kHalf) * rb;
+            if (ab) mb.aux = static_cast<const char *>(m.aux) + size_t(kHalf) * ab;
+            std::vector<__half> px(kCols);
+            for (auto & v : px) v = __float2half(nd(rng));
+            check(cudaMemcpy(dgx, px.data(), size_t(kCols) * sizeof(__half), cudaMemcpyHostToDevice));
+            if (fmt.pair_matvec_f32(ma, mb, dgx, dgy, dgy + kHalf, 1, nullptr)) {
+                fmt.matvec_f32(ma, dgx, dgr, 1, nullptr);
+                fmt.matvec_f32(mb, dgx, dgr + kHalf, 1, nullptr);
+                std::vector<uint32_t> py(kRows), pr(kRows);
+                check(cudaMemcpy(py.data(), dgy, size_t(kRows) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(pr.data(), dgr, size_t(kRows) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                for (int i = 0; i < kRows; ++i)
+                    if (py[size_t(i)] != pr[size_t(i)]) { r.error = "pair_matvec_f32 differs from matvec_f32"; break; }
+            }
+        }
+        // Paired grouped expert matvec hook parity: when supported, expert_matvec2 must match two expert_matvec calls bit-for-bit.
+        if (r.error.empty() && fmt.has_expert_matvec() && fmt.has_expert_matvec2() && fmt.row_bytes(kCols) > 0) {
+            constexpr int kHalf = kRows / 2, kExpRows = kRows / 4, kTopk = 2;
+            const size_t rb = fmt.row_bytes(kCols), ab = fmt.aux_row_bytes(kCols);
+            Mat ea = m, eb = m;
+            ea.rows = kHalf;
+            eb.rows = kHalf;
+            eb.p = static_cast<const char *>(m.p) + size_t(kHalf) * rb;
+            if (ab) eb.aux = static_cast<const char *>(m.aux) + size_t(kHalf) * ab;
+            std::vector<__half> ex(kCols);
+            for (auto & v : ex) v = __float2half(nd(rng));
+            const int eids[kTopk] = {1, 0};
+            __nv_bfloat16 * deya = nullptr; __nv_bfloat16 * deyb = nullptr;
+            __nv_bfloat16 * dera = nullptr; __nv_bfloat16 * derb = nullptr;
+            check(cudaMalloc(&deya, size_t(kTopk * kExpRows) * sizeof(__nv_bfloat16)));
+            check(cudaMalloc(&deyb, size_t(kTopk * kExpRows) * sizeof(__nv_bfloat16)));
+            check(cudaMalloc(&dera, size_t(kTopk * kExpRows) * sizeof(__nv_bfloat16)));
+            check(cudaMalloc(&derb, size_t(kTopk * kExpRows) * sizeof(__nv_bfloat16)));
+            check(cudaMemcpy(dgx, ex.data(), size_t(kCols) * sizeof(__half), cudaMemcpyHostToDevice));
+            check(cudaMemcpy(dgid, eids, sizeof(eids), cudaMemcpyHostToDevice));
+            fmt.expert_matvec2(ea, eb, dgx, deya, deyb, kExpRows, dgid, 1, kTopk, nullptr);
+            fmt.expert_matvec(ea, dgx, dera, kExpRows, dgid, 1, kTopk, false, nullptr);
+            fmt.expert_matvec(eb, dgx, derb, kExpRows, dgid, 1, kTopk, false, nullptr);
+            std::vector<uint16_t> ya(kTopk * kExpRows), yb(kTopk * kExpRows), ra(kTopk * kExpRows), rb_v(kTopk * kExpRows);
+            check(cudaMemcpy(ya.data(), deya, ya.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(yb.data(), deyb, yb.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(ra.data(), dera, ra.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(rb_v.data(), derb, rb_v.size() * 2, cudaMemcpyDeviceToHost));
+            cudaFree(deya); cudaFree(deyb); cudaFree(dera); cudaFree(derb);
+            for (size_t i = 0; i < ya.size(); ++i)
+                if (ya[i] != ra[i] || yb[i] != rb_v[i]) { r.error = "expert_matvec2 differs from expert_matvec"; break; }
+        }
         cudaFree(dgx); cudaFree(dgy); cudaFree(dgr); cudaFree(dgid);
         if (!r.error.empty()) return r;
     }

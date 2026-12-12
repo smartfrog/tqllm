@@ -81,6 +81,8 @@ struct Ds41PrefillWork {
     cudaStream_t stream = nullptr, miss_stream = nullptr;
     int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0, cand_stride = 0;
     size_t q_floats = 0, attended_floats = 0, cand_bytes = 0;
+    size_t xh_halfs = 0, batch_slab_halfs = 0, mq_x_halfs = 0, mq_a_halfs = 0;
+    uint8_t *batch_slab = nullptr;
     std::vector<Ds41Allocation> owned;
     Ds41Allocation groups_alloc[2];
     int *d_groups[2]{};
@@ -327,8 +329,11 @@ struct Ds41Cuda final : Engine {
     void allocate_state();
     bool dequant_once(const Mat &w);
     void project_with_dequant(const Mat &w, const float *input, float *output, int n, bool already_dequantized);
+    void project_with_half_weights(const Mat &w, const __half *w_h, const float *input, float *output, int n);
     void project(const Mat &w, const float *input, float *output, int n);
     void project_half(const Mat &w, const float *input_f32, const __half *input_h, float *output);
+    void project_pair_half(const Mat &a, const Mat &b, const float *input_f32, const __half *input_h,
+                           float *out_a, float *out_b);
     void prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
                       float *post_out, float *comb_out, int n, bool overlap = false);
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
@@ -341,7 +346,8 @@ struct Ds41Cuda final : Engine {
                              int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride,
                              const __half *x_in_h = nullptr);
     void attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
-                             float *att, float *mid, float *gin, float *gout, float *y_out);
+                             float *att, float *mid, float *gin, float *gout, float *y_out,
+                             const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr);
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention_at(const Ds41Layer &w, int layer, int pos, int n,
                       int *tk_ids, int *tk_counts, uint8_t *cand);

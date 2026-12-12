@@ -30,8 +30,9 @@ void WeightFormat::expert_matvec_dedup2(const Mat & a, const Mat & b, const __ha
 
 void WeightFormat::expert_matvec2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows,
                                   const int * ids, int n, int topk, cudaStream_t s) const {
-    if (u4h_id() < 0 || a.cols != b.cols) throw std::runtime_error(std::string(name()) + ": paired grouped experts are unsupported");
-    tqllm_cuda::k_expert_matvec2(u4h_id(), static_cast<const uint8_t *>(a.p), a.aux, static_cast<const uint8_t *>(b.p), b.aux, x, ya, yb,
+    const int id = expert_kernel_id();
+    if (id < 0 || a.cols != b.cols) throw std::runtime_error(std::string(name()) + ": paired grouped experts are unsupported");
+    tqllm_cuda::k_expert_matvec2(id, static_cast<const uint8_t *>(a.p), a.aux, static_cast<const uint8_t *>(b.p), b.aux, x, ya, yb,
                                  rows, a.cols, ids, n, topk, s);
 }
 
@@ -182,6 +183,15 @@ bool WeightFormat::grouped_matvec_f32(const Mat & m, const __half * x, float * y
     Mat view = m;
     view.fmt = this;
     return u4h_grouped_matvec_f32(view, x, y, groups, rows_per_group, group_ids, s);
+}
+bool WeightFormat::pair_matvec_f32(const Mat & a, const Mat & b, const __half * x,
+                                   float * ya, float * yb, int n, cudaStream_t s) const {
+    if (a.fmt != b.fmt || a.cols != b.cols || !a.p || !a.aux || !b.p || !b.aux || !x || !ya || !yb) return false;
+    bool dt = false;
+    const int id = pair_matvec_id(dt);
+    if (id < 0) return false;
+    return tqllm_cuda::u4h_pair_matvec_f32(id, dt, static_cast<const uint8_t *>(a.p), a.aux, a.rows, ya,
+                                           static_cast<const uint8_t *>(b.p), b.aux, b.rows, yb, x, a.cols, n, s);
 }
 bool WeightFormat::gemm_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const {
     const int id = u4h_id();

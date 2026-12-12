@@ -185,6 +185,8 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
             result.mat = format->load(raw, rows, cols, put, s());
             if (!result.mat.fmt || result.mat.fmt->basis() != Basis::Plain)
                 throw std::runtime_error("deepseek41: unsupported CUDA weight layout for " + name);
+            if (groups == 1 && (result.mat.fmt->u4h_id() == 6 || result.mat.fmt->u4h_id() == 7))
+                tile_dense(result.mat, s());
         }
         if (groups > 1) {
             const int per_group = rows / groups;
@@ -341,7 +343,9 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         constexpr size_t kHostTierReserve = size_t(16) << 30;
         const size_t min_blocks = size_t(std::max(cfg.n_experts_used * int(local.size()), 256));
         const size_t min_bytes = min_blocks * max_slot_b;
-        const size_t per_rank_avail = avail > kHostTierReserve ? (avail - kHostTierReserve) / ranks : 0;
+        const size_t usable = avail > kHostTierReserve ? avail - kHostTierReserve : 0;
+        const size_t per_rank_avail =
+            (ranks == 2 && tp) ? (usable * size_t(tp->rank() == 0 ? 44 : 56)) / 100 : usable / ranks;
         size_t want_bytes = std::min(per_rank_avail, total_all_experts_b);
         void *mem = nullptr;
         while (want_bytes >= min_bytes) {
