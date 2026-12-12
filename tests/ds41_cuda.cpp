@@ -168,6 +168,105 @@ void test_sqrt_softplus_epsilon() {
     if (!correct) throw std::runtime_error("sqrt-softplus router lost its sum-plus-epsilon normalization");
 }
 
+enum class IndexCase { Plain, All, Sparse, Source, Ties };
+
+template<int T, int pos0, int ratio, int stride, int blocks>
+void test_indexer(IndexCase mode) {
+    constexpr int H = 32, D = 128, B = 8, K = 512, guard = 16, rows = (pos0 + T) / ratio;
+    constexpr float canary = -0x1p100f;
+    const bool masked = mode == IndexCase::All || mode == IndexCase::Sparse;
+    const bool ties = mode == IndexCase::Ties;
+    struct Result {
+        float scores[size_t(T) * stride + 2 * guard], maxima[size_t(T) * blocks];
+        uint8_t mask[size_t(T) * blocks];
+        int ids[size_t(T) * K], counts[T];
+    };
+    struct Fixture {
+        float q[size_t(T) * H * D], w[size_t(T) * H], keys[size_t(rows) * D];
+        float padded_q[size_t(T) * (H + 1) * D], padded_w[size_t(T) * (H + 1)];
+        Result got, ref;
+    };
+    Fixture *x = nullptr;
+    check(cudaMallocManaged(&x, sizeof(Fixture)));
+    try {
+        for (size_t i = 0; i < size_t(T) * H * D; ++i) x->q[i] = ties ? 0.f : std::cos(float(i));
+        for (size_t i = 0; i < size_t(T) * H; ++i) x->w[i] = ties ? 0.f : std::sin(float(i + 1)) / 64;
+        for (size_t i = 0; i < size_t(rows) * D; ++i) x->keys[i] = ties ? 0.f : std::sin(float(i + 7));
+        if (ties) {
+            // A +0, a +inf, a tie spanning rank 512, then one ULP above it in lane 31's last term.
+            x->q[H * D - 1] = x->w[H - 1] = 1.f;
+            for (int k = 1; k < rows; ++k) x->keys[size_t(k) * D + D - 1] = 1.f;
+            x->keys[2 * D - 1] = INFINITY;
+            x->keys[size_t(rows) * D - 1] = 1.f + 0x1p-23f;
+        } else if (mode == IndexCase::All) {
+            // First score: (1 + 2^-24) - 1 rounds to +0; reversing the heads gives 2^-24.
+            std::fill_n(x->keys, D, 0.f);
+            x->keys[0] = 1.f;
+            for (int h = 0; h < H; ++h) x->q[size_t(h) * D] = float(h < 3);
+            x->w[0] = 1.f; x->w[1] = 0x1p-24f; x->w[2] = -1.f;
+        }
+        // An extra zero query head forces the general path without changing any contributing FMA.
+        for (int t = 0; t < T; ++t) {
+            const size_t i = size_t(t) * H, p = size_t(t) * (H + 1);
+            std::copy_n(x->q + i * D, H * D, x->padded_q + p * D);
+            std::copy_n(x->w + i, H, x->padded_w + p);
+            std::fill_n(x->padded_q + (p + H) * D, D, 0.f);
+            x->padded_w[p + H] = 0.f;
+        }
+        auto keep = [&](int t, int b) {
+            if (b >= blocks || b * B >= (pos0 + t + 1) / ratio) return false;
+            return mode == IndexCase::All || (mode == IndexCase::Sparse && t && (b + t) % 3);
+        };
+        auto run = [&](Result &r, float *q, float *w, int heads) {
+            std::fill_n(r.scores, size_t(T) * stride + 2 * guard, canary);
+            std::fill_n(r.maxima, size_t(T) * blocks, canary);
+            std::fill_n(r.ids, size_t(T) * K, -1);
+            std::fill_n(r.counts, T, -1);
+            for (int t = 0; t < T; ++t)
+                for (int b = 0; b < blocks; ++b) r.mask[size_t(t) * blocks + b] = keep(t, b);
+            tqllm_cuda::ds41_indexer_select(q, w, x->keys, r.mask, r.mask, r.ids, r.counts, r.scores + guard,
+                                            r.maxima, heads, D, K, B, 2048, mode == IndexCase::Source, masked,
+                                            ratio, pos0, stride, blocks, T, nullptr);
+            check(cudaDeviceSynchronize());
+        };
+        Result &a = x->got, &b = x->ref;
+        run(b, x->padded_q, x->padded_w, H + 1);
+        run(a, x->q, x->w, H);
+        if (std::memcmp(a.scores, b.scores, sizeof(a.scores)))
+            throw std::runtime_error("index score bits differ at pos0=" + std::to_string(pos0));
+        if (std::memcmp(a.ids, b.ids, sizeof(a.ids)) || std::memcmp(a.counts, b.counts, sizeof(a.counts)) ||
+            std::memcmp(a.mask, b.mask, sizeof(a.mask)) || std::memcmp(a.maxima, b.maxima, sizeof(a.maxima)))
+            throw std::runtime_error("index selection differs at pos0=" + std::to_string(pos0));
+        for (int t = 0; t < T; ++t) {
+            const int n = (pos0 + t + 1) / ratio;
+            if (a.counts[t] != std::min(n, K)) throw std::runtime_error("wrong index count");
+            const float *row = a.scores + guard + size_t(t) * stride;
+            for (int k = 0; k < stride; ++k) {
+                if (k >= n) {
+                    if (row[k] != canary) throw std::runtime_error("index row padding overwritten");
+                } else if (masked && !keep(t, k / B)) {
+                    if (row[k] != -INFINITY) throw std::runtime_error("wrong masked index score");
+                } else if (ties) {
+                    const float want = k == 0 ? 0.f : k == 1 ? INFINITY : k == n - 1 ? 1.f + 0x1p-23f : 1.f;
+                    if (std::memcmp(row + k, &want, sizeof(float))) throw std::runtime_error("wrong tied index score");
+                } else if (row[k] == canary || !std::isfinite(row[k])) {
+                    throw std::runtime_error("missing or non-finite index score");
+                }
+            }
+            if (ties) for (int i = 0; i < K; ++i)
+                if (a.ids[size_t(t) * K + i] != (i == K - 1 ? n - 1 : i + 1))
+                    throw std::runtime_error("wrong index tie order");
+        }
+        for (int i = 0; i < guard; ++i)
+            if (a.scores[i] != canary || a.scores[guard + size_t(T) * stride + i] != canary)
+                throw std::runtime_error("index score guard overwritten");
+    } catch (...) {
+        cudaFree(x);
+        throw;
+    }
+    check(cudaFree(x));
+}
+
 void test_mqa_sparse_attn_512() {
     auto run_case = [](int nh, int D, int win, int pos0, int ckv_rows, int max_topk, bool has_ckv, bool neg_inf_sink,
                        const std::vector<int> &counts) {
@@ -568,6 +667,12 @@ int main() {
         test_hc_mixes<3, 2>(5);
         test_hc_mixes<16, 2>(2);
         test_attention_across_ring_wrap();
+        test_indexer<16, 7885, 1, 409600, 51200>(IndexCase::All);
+        test_indexer<1, 7900, 1, 409600, 51200>(IndexCase::All);
+        test_indexer<1, 7900, 2, 3950, 494>(IndexCase::Plain);
+        test_indexer<16, 1529, 3, 519, 64>(IndexCase::Sparse);  // all dropped, short mask, crosses K
+        test_indexer<33, 0, 2, 19, 3>(IndexCase::Source);  // empty first row, scores even below K
+        test_indexer<1, 518, 1, 519, 65>(IndexCase::Ties);
         test_mqa_sparse_attn_512();
         test_partial_warp_fp4();
         test_sqrt_softplus_epsilon();

@@ -155,6 +155,57 @@ __global__ void k_idx_score(const float * iq, const float * iw, const float * ik
     if (lane == 0) out_row[k] = acc;
 }
 
+constexpr int kIdxHeads = 32, kIdxDim = 128, kIdxBlock = 8, kIdxPack = 4;
+
+// Four adjacent keys share a mask bit and each query load. Interleave independent dots
+// without changing the lane FMA chains, warp reduction or head order of k_idx_score.
+__global__ void k_idx_score_4(const float * iq, const float * iw, const float * ik_cache,
+                              const uint8_t * cand_blk_in, float * scores, bool use_cand_mask,
+                              int ratio, int pos0, int max_valid_stride, int max_blocks_stride) {
+    static_assert(kIdxBlock % kIdxPack == 0);
+    const int t = blockIdx.y, lane = threadIdx.x;
+    const int first = (blockIdx.x * blockDim.y + threadIdx.y) * kIdxPack;
+    const int left = (pos0 + t + 1) / ratio - first;
+    if (left <= 0) return;
+
+    float * out = scores + size_t(t) * max_valid_stride + first;
+    const int b = first / kIdxBlock;
+    if (use_cand_mask && (b >= max_blocks_stride || !cand_blk_in[size_t(t) * max_blocks_stride + b])) {
+        if (lane < kIdxPack && lane < left) out[lane] = -INFINITY;
+        return;
+    }
+
+    float key[kIdxPack][kIdxDim / 32], acc[kIdxPack] = {};
+    #pragma unroll
+    for (int j = 0; j < kIdxPack; ++j) {
+        // Reuse a visible row for unused tail slots; never read beyond the cache.
+        const size_t row = size_t(first) + (j < left ? j : 0);
+        #pragma unroll
+        for (int e = 0; e < kIdxDim / 32; ++e) key[j][e] = ik_cache[row * kIdxDim + lane + 32 * e];
+    }
+    #pragma unroll 4
+    for (int h = 0; h < kIdxHeads; ++h) {
+        const size_t head = size_t(t) * kIdxHeads + h;
+        const float weight = iw[head];
+        float dot[kIdxPack] = {};
+        #pragma unroll
+        for (int e = 0; e < kIdxDim / 32; ++e) {
+            const float q = iq[head * kIdxDim + lane + 32 * e];
+            #pragma unroll
+            for (int j = 0; j < kIdxPack; ++j) dot[j] = __fmaf_rn(q, key[j][e], dot[j]);
+        }
+        #pragma unroll
+        for (int j = 0; j < kIdxPack; ++j) {
+            const float v = common::warp_sum(dot[j]);
+            if (v > 0.0f) acc[j] = __fmaf_rn(v, weight, acc[j]);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < kIdxPack; ++j) if (j < left) out[j] = acc[j];
+    }
+}
+
 __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_t * cand_blk_out,
                                   int cand_blk_size, int cand_top_k_blocks, int ratio, int pos0,
                                   int max_valid_stride, int max_blocks_stride) {
@@ -347,11 +398,18 @@ void ds41_indexer_select(const float * iq, const float * iw, const float * ik_ca
         throw std::runtime_error("ds41_indexer_select: max_valid exceeds scratch stride");
     if (max_valid > 0 && (is_cand_src || max_valid > top_k)) {
         const int warps_per_blk = 4;
-        const dim3 grid(unsigned((max_valid + warps_per_blk - 1) / warps_per_blk), unsigned(T));
+        const bool pack4 = idx_h == kIdxHeads && idx_d == kIdxDim && cand_blk_size == kIdxBlock;
+        const int keys_per_blk = warps_per_blk * (pack4 ? kIdxPack : 1);
+        const dim3 grid(unsigned(1 + (max_valid - 1) / keys_per_blk), unsigned(T));
         const dim3 block(32, warps_per_blk);
-        k_idx_score<<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch,
-                                           idx_h, idx_d, cand_blk_size, use_cand_mask,
-                                           ratio, pos0, max_valid_stride, max_blocks_stride);
+        if (pack4) {
+            k_idx_score_4<<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch, use_cand_mask,
+                                                 ratio, pos0, max_valid_stride, max_blocks_stride);
+        } else {
+            k_idx_score<<<grid, block, 0, s>>>(iq, iw, ik_cache, cand_blk_in, scores_scratch,
+                                               idx_h, idx_d, cand_blk_size, use_cand_mask,
+                                               ratio, pos0, max_valid_stride, max_blocks_stride);
+        }
     }
     if (is_cand_src) {
         k_idx_cand_blocks<<<unsigned(T), 256, 0, s>>>(scores_scratch, bmax_scratch, cand_blk_out,
