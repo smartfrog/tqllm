@@ -10,7 +10,8 @@ namespace tqllm {
 struct Engine;
 class TpComm;
 
-std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context);
+std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context,
+                                       uint64_t total_free_budget = 0);
 std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context,
                                         LayerRange range, std::shared_ptr<TpComm> comm = {},
                                         size_t expert_budget = 0, bool reference_quant = true,

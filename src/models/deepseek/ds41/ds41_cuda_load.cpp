@@ -15,7 +15,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -107,11 +106,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
       index_group(std::min(chunk, kDs41IndexGroup)) {
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
-    {
-        std::ifstream mi("/proc/meminfo");
-        const std::string text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
-        initial_host_avail = std::min(host_available_bytes(text), host_ram_bytes());
-    }
+    initial_host_avail = host_available_ram_bytes();
     auto make_stream = [](auto &owner, const char *what) {
         cudaStream_t st = nullptr;
         ds41_check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), what);
@@ -327,6 +322,19 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             tier_projs[size_t(ll)][size_t(p)] = {layer_shards[size_t(ll)][p], tname, wf, rows, cols, st, ax};
         }
     }
+    size_t model_all_experts_b = 0;
+    for (int l = 0; l < cfg.n_layer; ++l) {
+        const std::string prefix = "blk." + std::to_string(l) + ".";
+        size_t lb = 0;
+        for (int p = 0; p < 3; ++p) {
+            const auto it = g.tensors.find(prefix + kGlmExpertProjection[p]);
+            if (it == g.tensors.end()) { lb = 0; break; }
+            const size_t b = bank_slot_bytes(it->second);
+            if (!b) { lb = 0; break; }
+            lb += b;
+        }
+        model_all_experts_b += lb * size_t(cfg.n_experts);
+    }
     int coherent = 0;
     {
         int dev = 0;
@@ -337,16 +345,15 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     const size_t free_pre = device_free_bytes();
     const bool likely_partial = free_pre < total_all_experts_b + keep_free + padding;
     size_t tier_bytes = 0;
-    const size_t ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
+    const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
+    const int world_ranks = std::max(local_ranks, tp ? tp->world() : 1);
     if (!coherent && tier_ok && likely_partial && max_slot_b > 0) {
-        const size_t avail = initial_host_avail;
-        constexpr size_t kHostTierReserve = size_t(16) << 30;
         const size_t min_blocks = size_t(std::max(cfg.n_experts_used * int(local.size()), 256));
         const size_t min_bytes = min_blocks * max_slot_b;
-        const size_t usable = avail > kHostTierReserve ? avail - kHostTierReserve : 0;
-        const size_t per_rank_avail =
-            (ranks == 2 && tp) ? (usable * size_t(tp->rank() == 0 ? 44 : 56)) / 100 : usable / ranks;
-        size_t want_bytes = std::min(per_rank_avail, total_all_experts_b);
+        const auto tier_plan = ds41_plan_host_tier(
+            initial_host_avail, host_ram_bytes(), total_all_experts_b, model_all_experts_b,
+            local_ranks, world_ranks, min_bytes);
+        size_t want_bytes = tier_plan.want_bytes;
         void *mem = nullptr;
         while (want_bytes >= min_bytes) {
             if (cudaMallocHost(&mem, want_bytes) == cudaSuccess) break;
@@ -382,7 +389,6 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     const auto plan = expert_layer_slots(budget, slot_bytes, spread, cfg.n_experts_used, cfg.n_experts);
     expert_bytes = plan.bytes + padding;
     layer_slot_bytes = std::move(slot_bytes);
-    peer_drip_bytes = size_t(kDs41PeerDripExperts) * *std::max_element(layer_slot_bytes.begin(), layer_slot_bytes.end());
     layer_planned_slots = plan.slots;
     res_slot_cache.resize(local.size());
     const int max_slots = *std::max_element(plan.slots.begin(), plan.slots.end());
@@ -408,7 +414,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     bank->set_loader_drip(true);
     bank->set_adaptive_heat(true);
     if (host_tier_mem && any_partial) {
-        const int readers = std::max(1, std::min(4, int(std::max(1u, std::thread::hardware_concurrency()) / (2 * ranks))));
+        const int readers = std::max(1, std::min(4, int(std::max(1u, std::thread::hardware_concurrency()) / (2 * size_t(local_ranks)))));
         auto load_fn = [projs = std::move(tier_projs)](int l, int expert, char *dst) {
             size_t off = 0;
             for (int p = 0; p < 3; ++p) {
@@ -426,12 +432,16 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         host_tier = std::make_unique<HostExpertTier>(
             int(local.size()), cfg.n_experts, layer_slot_bytes,
             static_cast<char *>(host_tier_mem.get()), tier_bytes, std::move(load_fn), readers);
-        bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/false);
-        std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier %d blocks (%.2f GiB, %d classes, lazy)\n",
-                     lo, hi - 1, host_tier->blocks(), double(tier_bytes) / (size_t(1) << 30), host_tier->classes());
+        const bool tier_copy_back = ds41_host_tier_needs_copy_back(tier_bytes, total_all_experts_b);
+        bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/tier_copy_back);
+        std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier %d blocks (%.2f GiB, %d classes, lazy%s)\n",
+                     lo, hi - 1, host_tier->blocks(), double(tier_bytes) / (size_t(1) << 30), host_tier->classes(),
+                     tier_copy_back ? ", copy-back" : "");
     } else if (host_tier_mem) {
         host_tier_mem.reset();
     }
+    const int drip_experts = host_tier ? kDs41PeerDripExpertsTier : kDs41PeerDripExperts;
+    peer_drip_bytes = size_t(drip_experts) * *std::max_element(layer_slot_bytes.begin(), layer_slot_bytes.end());
     std::fprintf(stderr, "deepseek41: layers %d..%d, expert banks up to %d/%d slots (%.2f GiB planned)\n",
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
 }
@@ -473,8 +483,10 @@ void Ds41Cuda::plan_layer_major(size_t keep_free) {
     }
     const size_t borrowable = ds41_borrowable_bank_bytes(planned_bank_bytes, max_temp_bank);
     const size_t avail = free_headroom + borrowable;
-    const int max_win = int(std::min<size_t>(capacity, size_t(kDs41PrefillMax)));
-    pf_window = ds41_choose_prefill_window(avail, max_win, chunk, [this](int w) { return work_bytes_for(w); });
+    const int max_slots = layer_planned_slots.empty() ? 0 : *std::max_element(layer_planned_slots.begin(), layer_planned_slots.end());
+    const auto work_fn = [this](int w) { return work_bytes_for(w); };
+    const int max_win = ds41_prefill_window_limit(capacity, free_headroom, chunk, work_fn, host_tier != nullptr, max_slots);
+    pf_window = ds41_choose_prefill_window(avail, max_win, chunk, work_fn);
     if (!tp) {
         if (pf_window >= 2 * chunk)
             std::fprintf(stderr, "deepseek41: layers %d..%d, layer-major prefill window %d tokens (MMQ grouped experts)\n",
@@ -577,27 +589,34 @@ size_t Ds41Cuda::kv_device_bytes() const {
     return bytes;
 }
 
-std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context) {
+std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context,
+                                       uint64_t total_free_budget) {
     const uint64_t row = sizeof(float) * uint64_t(cfg.head_dim);
     const bool fp4_kv = (cfg.head_dim % 32) == 0 && (cfg.indexer_head_dim % 32) == 0;
     const uint64_t comp_row = fp4_kv
                                   ? uint64_t(tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) +
                                              tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32))
                                   : row + sizeof(float) * uint64_t(cfg.indexer_head_dim);
-    const uint64_t bank_slots = uint64_t(std::min(cfg.n_experts, std::max(cfg.n_experts_used, 128)));
     const uint64_t swa_rows = std::min<uint64_t>(context, uint64_t(cfg.sliding_window) + std::max(kDs41Chunk - 1, kDs41PrefixSlack));
     std::vector<uint64_t> costs(cfg.n_layer, row * swa_rows);
+    std::vector<uint64_t> exp_slot(cfg.n_layer, 0);
     for (const auto &[name, tensor] : g.tensors) {
         if (name.compare(0, 4, "blk.") != 0 || name.find("_vl.") != std::string::npos) continue;
         const int layer = std::stoi(name.substr(4));
         if (layer >= 0 && layer < cfg.n_layer) {
             const auto slot = name.find("_exps.weight") != std::string::npos ? bank_slot_bytes(tensor) : 0;
-            costs[layer] += slot ? slot * bank_slots : tensor.bytes;
+            if (slot) exp_slot[layer] += slot;
+            else costs[layer] += tensor.bytes;
         }
     }
     for (int l = 0; l < cfg.n_layer; ++l)
         if (cfg.is_kv_source(l))
             costs[l] += uint64_t(context / cfg.compress_ratios[l]) * comp_row;
+    const uint64_t non_expert_bytes = std::accumulate(costs.begin(), costs.end(), uint64_t(0));
+    const uint64_t slot_bytes_sum = std::accumulate(exp_slot.begin(), exp_slot.end(), uint64_t(0));
+    const uint64_t bank_slots =
+        ds41_estimate_split_slots(total_free_budget, non_expert_bytes, slot_bytes_sum, cfg.n_experts_used, cfg.n_experts);
+    for (int l = 0; l < cfg.n_layer; ++l) costs[l] += exp_slot[l] * bank_slots;
     return costs;
 }
 

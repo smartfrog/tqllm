@@ -1456,7 +1456,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     const auto proj = bank->begin_prefill_window(local_layer, tail_cnt, total_cnt, planned_slots, layer_borrowed);
                     const auto planned = ds41_plan_prefill_lots(
                         buckets, tail_start, res_mask, planned_slots, pf.batch_cap, layer_borrowed, temp_slots,
-                        proj.empty() ? nullptr : &proj, ExpertHeatPolicy::kScanSlots, ExpertHeatPolicy::kProbationSlots);
+                        proj.empty() ? nullptr : &proj, ExpertHeatPolicy::scan_slots_for(planned_slots),
+                        ExpertHeatPolicy::probation_slots_for(planned_slots));
                     if (layer_borrowed) {
                         auto &tail = borrow.hot->tail[local_layer];
                         tail = ds41_update_tail_hot(tail, planned.tail_hot, n, planned_slots);

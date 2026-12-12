@@ -30,6 +30,19 @@ struct ExpertHeatPolicy {
     static constexpr int kScanSlots = 16;
     static constexpr int kProbationSlots = 6;
 
+    // Scale scan and probation windows proportionally on smaller banks (12-16 GB GPUs) while keeping
+    // kScanSlots (16) and kProbationSlots (6) on 24 GB+ banks (cap >= 128 / >= 96).
+    static constexpr int scan_slots_for(int cap) noexcept {
+        if (cap <= 8) return 0;
+        const int s = cap / 8;
+        return s < 4 ? 4 : (s > kScanSlots ? kScanSlots : s);
+    }
+    static constexpr int probation_slots_for(int cap) noexcept {
+        if (cap <= 8) return 0;
+        const int p = cap / 16;
+        return p < 2 ? 2 : (p > kProbationSlots ? kProbationSlots : p);
+    }
+
     struct LayerSnapshot {
         std::vector<float> short_h;
         std::vector<float> long_h;
@@ -214,7 +227,7 @@ struct ExpertHeatPolicy {
                     w_long[size_t(layer)] = std::max(0.0f, w_long[size_t(layer)] - 0.04f);
             }
             decay_layer(layer, kShortDecay, missing.size() >= 3 ? kLongBurstDecay : kLongDecay);
-            const int eff_prob = cap > kProbationSlots ? kProbationSlots : 0;
+            const int eff_prob = probation_slots_for(cap);
             if (eff_prob > 0) {
                 mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
                 use_prob_lru = w_long[size_t(layer)] >= kProbLruThresh;

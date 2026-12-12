@@ -229,7 +229,16 @@ void test_tail_hot_across_windows() {
 }
 void test_adaptive_heat_policy() {
     using namespace tqllm;
-    check(kDs41PeerDripExperts == 18, "peer drip budget sized for host-tier peer refill");
+    check(kDs41PeerDripExperts == 12 && kDs41PeerDripExpertsTier == 18,
+          "peer drip budget distinguishes GGUF repack (12) vs pinned host tier (18)");
+    check(ExpertHeatPolicy::scan_slots_for(136) == 16 && ExpertHeatPolicy::probation_slots_for(136) == 6,
+          "24 GB+ banks keep full 16 scan slots and 6 probation slots");
+    check(ExpertHeatPolicy::scan_slots_for(64) == 8 && ExpertHeatPolicy::probation_slots_for(64) == 4,
+          "16 GB banks scale scan and probation windows proportionally");
+    check(ExpertHeatPolicy::scan_slots_for(32) == 4 && ExpertHeatPolicy::probation_slots_for(32) == 2,
+          "12 GB banks scale scan and probation windows proportionally");
+    check(ExpertHeatPolicy::scan_slots_for(8) == 0 && ExpertHeatPolicy::probation_slots_for(8) == 0,
+          "tiny banks disable scan/probation windows cleanly");
 
     // 1. Online ARC-Heat: repeated prefill overlap boosts w_long; topic shift collapses w_long.
     const int E = 40, cap = 20;
@@ -264,28 +273,44 @@ void test_adaptive_heat_policy() {
     check(pol.w_long[0] <= w_before_shift * 0.26f && pol.long_h[0] <= l0_before_shift * 0.51f,
           "topic shift rapidly collapses w_long and decays stale long_h");
 
-    // 2. Scan protection & decode probation LRU: top (cap - scan_k) / (cap - prob_k) residents protected.
+    // 2. Scan protection & decode probation LRU: top (cap - prob_k) residents protected on scaled banks.
     ExpertHeatPolicy p2;
-    p2.init(1, 32);
+    p2.init(1, 128);
     p2.w_long[0] = 0.5f;
-    for (int e = 0; e < 20; ++e) { p2.short_h[size_t(e)] = float(20 - e); p2.long_h[size_t(e)] = float(40 - e); }
-    std::vector<int> s2(20);
+    for (int e = 0; e < 96; ++e) { p2.short_h[size_t(e)] = float(96 - e); p2.long_h[size_t(e)] = float(192 - e); }
+    std::vector<int> s2(96);
     std::iota(s2.begin(), s2.end(), 0);
-    std::vector<uint64_t> a2(20);
-    for (int j = 0; j < 20; ++j) a2[size_t(j)] = uint64_t(100 - j);  // slot 19 is oldest among probation 14..19
-    a2[14] = 1;  // make slot 14 the oldest among the bottom 6 probation slots (14..19)
-    std::vector<uint8_t> drip(20, 0), prot2;
+    std::vector<uint64_t> a2(96);
+    for (int j = 0; j < 96; ++j) a2[size_t(j)] = uint64_t(200 - j);
+    a2[90] = 1;  // make slot 90 the oldest among the bottom 6 probation slots (90..95)
+    std::vector<uint8_t> drip(96, 0), prot2;
     bool use_lru = false;
-    p2.prepare_decode(0, 20, s2, a2, {25}, prot2, use_lru);
-    check(use_lru, "decode probation activates LRU when w_long >= 0.25 and cap > 6");
+    p2.prepare_decode(0, 96, s2, a2, {105}, prot2, use_lru);
+    check(use_lru, "decode probation activates LRU when w_long >= 0.25 and cap >= 96");
     bool skipped = false;
     const int vic = p2.pick_victim(0, s2, a2, drip, [](int) { return false; }, prot2, use_lru, skipped);
-    check(vic == 14, "probation LRU evicts oldest probation slot (14) while protecting top 14 blended residents");
+    check(vic == 90, "probation LRU evicts oldest probation slot (90) while protecting top 90 blended residents");
+
+    // 2b. Smaller 32-slot bank scales probation to 2 slots (30..31).
+    ExpertHeatPolicy p_small;
+    p_small.init(1, 48);
+    p_small.w_long[0] = 0.5f;
+    for (int e = 0; e < 32; ++e) { p_small.short_h[size_t(e)] = float(32 - e); p_small.long_h[size_t(e)] = float(64 - e); }
+    std::vector<int> s_sm(32);
+    std::iota(s_sm.begin(), s_sm.end(), 0);
+    std::vector<uint64_t> a_sm(32, 50);
+    a_sm[26] = 1;  // older, but protected (top 30)
+    a_sm[30] = 2;  // oldest among bottom 2 probation slots (30..31)
+    std::vector<uint8_t> drip_sm(32, 0), prot_sm;
+    bool use_lru_sm = false;
+    p_small.prepare_decode(0, 32, s_sm, a_sm, {40}, prot_sm, use_lru_sm);
+    const int vic_sm = p_small.pick_victim(0, s_sm, a_sm, drip_sm, [](int) { return false; }, prot_sm, use_lru_sm, skipped);
+    check(use_lru_sm && vic_sm == 30, "32-slot bank protects top 30 residents and runs probation LRU over bottom 2");
 
     // 3. Snapshot save/restore preserves exact state (used by drip_from_loader).
     const auto snap = p2.save_layer(0);
-    p2.prepare_decode(0, 20, s2, a2, {25, 26, 27}, prot2, use_lru);
-    p2.credit_decode(0, {25, 26, 27});
+    p2.prepare_decode(0, 96, s2, a2, {105, 106, 107}, prot2, use_lru);
+    p2.credit_decode(0, {105, 106, 107});
     check(p2.w_long[0] != snap.w_long, "decode burst mutates policy state");
     p2.restore_layer(0, snap);
     check(p2.w_long[0] == snap.w_long && p2.short_h == snap.short_h && p2.long_h == snap.long_h,
@@ -332,10 +357,10 @@ void test_adaptive_heat_policy() {
     const auto bplan = ds41_plan_prefill_lots(bbuck, 10, std::vector<uint8_t>(60, 0), 128, 4096, true, 48);
     check(bplan.lots.size() == 3 && bplan.lots[0].size() == 24 && bplan.lots[1].size() == 24,
           "borrowed 48-slot temp bank ping-pongs in 24-expert lots");
-    std::vector<uint8_t> avoid(20, 0);
-    for (int j = 14; j < 19; ++j) avoid[size_t(j)] = 1;  // mark 14..18 in-use; only 19 is free in probation
+    std::vector<uint8_t> avoid(96, 0);
+    for (int j = 90; j < 95; ++j) avoid[size_t(j)] = 1;  // mark 90..94 in-use; only 95 is free in probation
     const int vic_disjoint = p2.pick_victim(0, s2, a2, drip, [](int) { return false; }, prot2, use_lru, skipped, &avoid);
-    check(vic_disjoint == 19, "pick_victim avoids in-use slots before falling back");
+    check(vic_disjoint == 95, "pick_victim avoids in-use slots before falling back");
 
     // 7. Condition C2: ds41_prefill_attn_chunk caps intermediate windows so 2*q/attended fits inside down_b.
     Ds41WorkShape full{};
@@ -364,6 +389,47 @@ void test_adaptive_heat_policy() {
     check(iplan.is_cold_lot.back() == 0 &&
           std::find(iplan.lots.back().begin(), iplan.lots.back().end(), 159) != iplan.lots.back().end(),
           "interleaved hot misses still land in final lot");
+
+    // 9. Cross-hardware generalization: host tier sizing, copy_back switch, split slots, prefill window cap.
+    constexpr size_t GiB = size_t(1) << 30;
+    // 9a. Proportional 2-GPU host tier on asymmetric expert bytes (no hardcoded 44/56):
+    const auto tp0 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 60 * GiB, 100 * GiB, 2, 2, 2 * GiB);
+    const auto tp1 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 100 * GiB, 2, 2, 2 * GiB);
+    check(tp0.reserve_bytes == 16 * GiB && tp0.want_bytes == 48 * GiB && tp1.want_bytes == 32 * GiB,
+          "2-GPU host tier splits usable RAM proportionally to each rank's actual expert bytes");
+    check(tp0.copy_back && tp1.copy_back, "partial (<85%) host tier enables exclusive copy_back");
+    // 9b. Near-full (>=85%) host tier disables copy_back to avoid D2H traffic during prefill scans:
+    const auto tp_full = ds41_plan_host_tier(96 * GiB, 128 * GiB, 37 * GiB, 84 * GiB, 2, 2, 2 * GiB);
+    check(tp_full.want_bytes >= 35 * GiB && !tp_full.copy_back,
+          "high-coverage (>=85%) host tier disables copy_back");
+    // 9c. 32 GiB host reserves 8 GiB (host_total / 4) and enables copy_back; 16 GiB disables cleanly if below min:
+    const auto tp_32 = ds41_plan_host_tier(24 * GiB, 32 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
+    check(tp_32.reserve_bytes == 8 * GiB && tp_32.want_bytes == 8 * GiB && tp_32.copy_back,
+          "32 GiB machine reserves 8 GiB and builds exclusive copy-back tier");
+    const auto tp_16 = ds41_plan_host_tier(9 * GiB, 16 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
+    check(tp_16.want_bytes == 0, "16 GiB machine below min_bytes cleanly disables host tier");
+    // 9d. 4-GPU single-node and 2-node multi-node share correctly:
+    const auto tp_4g = ds41_plan_host_tier(96 * GiB, 128 * GiB, 30 * GiB, 100 * GiB, 4, 4, 2 * GiB);
+    check(tp_4g.want_bytes == 24 * GiB, "4-GPU single-node splits proportionally by rank_experts / model_experts");
+    const auto tp_mn = ds41_plan_host_tier(96 * GiB, 128 * GiB, 30 * GiB, 100 * GiB, 2, 4, 2 * GiB);
+    check(tp_mn.want_bytes == 30 * GiB, "multi-node divides local RAM by local_ranks and caps at rank_experts");
+    // 9e. Dynamic split slot estimation across 16/24/48/80 GB GPU clusters:
+    const uint64_t non_exp = 11 * GiB;
+    const uint64_t slot_sum = 250 * (uint64_t(1) << 20);  // 250 MiB across all layers for 1 slot/layer
+    check(ds41_estimate_split_slots(27 * GiB, non_exp, slot_sum, 6, 384) == 65, "16 GB cluster estimates ~65 slots");
+    check(ds41_estimate_split_slots(42 * GiB, non_exp, slot_sum, 6, 384) == 126, "24 GB cluster estimates ~126 slots");
+    check(ds41_estimate_split_slots(150 * GiB, non_exp, slot_sum, 6, 384) == 384, "80 GB cluster clamps at n_experts");
+    check(ds41_estimate_split_slots(0, non_exp, slot_sum, 6, 384) == 128, "zero budget falls back to 128 slots");
+    // 9f. Prefill window limit: 8192 with wide banks+host tier or ample free headroom; 4096 when small/no-tier borrows:
+    auto lin_work = [](int w) -> size_t { return size_t(w) * (256u << 10); };  // 256 KiB/tok -> 4096=1G, 8192=2G
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, true, 120) == 8192,
+          "wide banks + host tier allow 8192-token 1-pass prefill");
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, false, 120) == 4096,
+          "without host tier, borrowed prefill caps at 4096 tokens");
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, true, 64) == 4096,
+          "small (<96 slot) banks cap borrowed prefill at 4096 tokens");
+    check(ds41_prefill_window_limit(409600, 2 * GiB, 64, lin_work, false, 384) == 8192,
+          "large free headroom allows 8192-token prefill without borrowing");
 }
 }  // namespace
 

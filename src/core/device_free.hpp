@@ -77,6 +77,20 @@ inline size_t host_available_bytes(const std::string & meminfo_text) {
     }
     return avail;
 }
+// Cross-platform available host RAM capped by the process RAM limit (Linux /proc/meminfo + cgroup, Windows GlobalMemoryStatusEx).
+inline size_t host_available_ram_bytes() {
+    const size_t limit = host_ram_bytes();
+    std::ifstream mi("/proc/meminfo");
+    if (mi) {
+        const std::string text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
+        if (!text.empty()) {
+            const size_t avail = host_available_bytes(text);
+            return limit ? std::min(avail, limit) : avail;
+        }
+    }
+    const size_t os_avail = tqllm::os::available_ram_bytes();
+    return limit ? std::min(os_avail, limit) : os_avail;
+}
 inline size_t usable_free_bytes(size_t cuda_free, size_t total, bool integrated, const std::string & meminfo) {
     return integrated ? std::min(total, std::max(cuda_free, meminfo_available(meminfo))) : cuda_free;
 }

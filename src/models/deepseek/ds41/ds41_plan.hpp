@@ -24,12 +24,14 @@ namespace tqllm {
 
 inline constexpr int kDs41PlanChunk = 64;
 inline constexpr int kDs41PlanAttnChunk = 960;
+inline constexpr int kDs41PlanPrefillBaseMax = 4096;
 inline constexpr int kDs41PlanPrefillMax = 8192;
 inline constexpr int kDs41PlanBatchAssign = 4096;
 inline constexpr int kDs41PlanTailTokens = 256;
 inline constexpr int kDs41TempBankSlots = 48;
 inline constexpr int kDs41RefillSeedSlots = 16;
-inline constexpr int kDs41PeerDripExperts = 18;
+inline constexpr int kDs41PeerDripExperts = 12;      // GGUF repack refill without pinned host tier
+inline constexpr int kDs41PeerDripExpertsTier = 18;  // direct PCIe DMA refill with pinned host tier
 inline constexpr int kDs41IdleDrainMs = 250;  // drain_idle's refill budget between requests
 inline constexpr size_t kDs41MinDecodeReserve = size_t(384) << 20;
 inline constexpr size_t kDs41PrefillMargin = size_t(384) << 20;
@@ -148,6 +150,72 @@ inline int ds41_choose_prefill_window(size_t avail_bytes, int max_win, int chunk
         if (work_bytes(w) <= avail_bytes) return w;
     }
     return 0;
+}
+
+// Cap the borrowed layer-major prefill window on smaller GPUs or without a pinned host tier:
+// allow >4096 tokens when free VRAM covers it without borrowing, or when banks are wide (>=96 slots)
+// and a pinned host tier makes post-prefill bank refill fast.
+inline int ds41_prefill_window_limit(size_t capacity, size_t free_headroom, int chunk,
+                                     const std::function<size_t(int)> &work_bytes,
+                                     bool has_host_tier, int max_slots) {
+    const int cap_max = int(std::min<size_t>(capacity, size_t(kDs41PlanPrefillMax)));
+    if (has_host_tier && max_slots >= 96) return cap_max;
+    const int base_max = int(std::min<size_t>(capacity, size_t(kDs41PlanPrefillBaseMax)));
+    const int no_borrow = ds41_choose_prefill_window(free_headroom, cap_max, chunk, work_bytes);
+    return std::max(base_max, no_borrow);
+}
+
+// Estimate average resident expert slots per layer for multi-GPU layer-split cost balancing from real
+// cluster free VRAM, falling back to 128 when free VRAM is unknown (unit tests or zero budget).
+inline uint64_t ds41_estimate_split_slots(uint64_t total_free_budget, uint64_t non_expert_bytes,
+                                          uint64_t slot_bytes_sum, int n_experts_used, int n_experts) {
+    const uint64_t lo = uint64_t(std::max(1, n_experts_used));
+    const uint64_t hi = uint64_t(std::max(int(lo), n_experts));
+    if (!total_free_budget || !slot_bytes_sum) return std::min(hi, std::max<uint64_t>(lo, 128));
+    if (total_free_budget <= non_expert_bytes) return lo;
+    const uint64_t est = (total_free_budget - non_expert_bytes) / slot_bytes_sum;
+    return std::clamp(est, lo, hi);
+}
+
+// Whether a pinned host expert tier should copy evicted VRAM experts back to host RAM (exclusive L2):
+// enabled when the tier holds < 85 % of this rank's experts (e.g. 32-64 GB RAM machines) to avoid
+// re-reading/repacking from disk, disabled at >= 85 % to avoid D2H traffic during prefill scans.
+inline bool ds41_host_tier_needs_copy_back(size_t tier_bytes, size_t rank_experts_bytes) {
+    if (!tier_bytes || !rank_experts_bytes) return false;
+    return tier_bytes < rank_experts_bytes - (rank_experts_bytes * 15) / 100;
+}
+
+struct Ds41HostTierPlan {
+    size_t want_bytes = 0;
+    size_t reserve_bytes = 0;
+    bool copy_back = false;
+};
+
+// Size one rank's lazy pinned host expert tier from available/total host RAM and actual GGUF expert bytes:
+// - Reserves clamp(host_total / 4, 8 GiB, 16 GiB) for OS, page cache, and prompt buffers.
+// - On single-node multi-GPU (local_ranks == world_ranks), splits usable RAM proportionally to each rank's
+//   actual expert bytes (handles asymmetric GPUs and mixed-quant layers without hardcoded ratios).
+inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total,
+                                            size_t rank_experts_bytes, size_t model_experts_bytes,
+                                            int local_ranks, int world_ranks, size_t min_bytes) {
+    Ds41HostTierPlan plan{};
+    constexpr size_t kMinReserve = size_t(8) << 30;
+    constexpr size_t kMaxReserve = size_t(16) << 30;
+    plan.reserve_bytes = host_total ? std::clamp(host_total / 4, kMinReserve, kMaxReserve) : kMaxReserve;
+    if (!rank_experts_bytes || host_avail <= plan.reserve_bytes) return plan;
+    const size_t usable = host_avail - plan.reserve_bytes;
+    const int loc = std::max(1, local_ranks);
+    const int wrd = std::max(loc, world_ranks);
+    size_t per_rank = usable / size_t(loc);
+    if (loc > 1 && loc == wrd && model_experts_bytes >= rank_experts_bytes && model_experts_bytes > 0) {
+        const double share = double(rank_experts_bytes) / double(model_experts_bytes);
+        per_rank = std::min(usable, size_t(double(usable) * share));
+    }
+    const size_t want = std::min(per_rank, rank_experts_bytes);
+    if (want < min_bytes) return plan;
+    plan.want_bytes = want;
+    plan.copy_back = ds41_host_tier_needs_copy_back(want, rank_experts_bytes);
+    return plan;
 }
 
 // Choose unbuilt layers to keep bankless during a cold-start prefill so lazy full-bank allocations
@@ -309,24 +377,25 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     std::sort(hot_misses.begin(), hot_misses.end(), colder);
 
     // Keep cold lots small enough that MixedExpertCache never has to evict the hot resident set,
-    // and split available scan slots in half (ping-pong) when >= 16 so DMA/split(li+1) overlaps MMQ(li).
+    // and split available scan slots in half (ping-pong) when >= 8 so DMA/split(li+1) overlaps MMQ(li).
     const int protected_res = std::min(hot_res, (slots_bank * 3) / 4);
     const int avail_scan = (use_proj && scan_slots > 0)
                                ? std::max(1, std::min(slots_bank, std::max(scan_slots, slots_bank - target_res)))
                                : std::max(1, std::min(slots_bank, std::max(slots_bank - protected_res, slots_bank / 4)));
-    const int cold_lot_cap = (use_proj && scan_slots > 0 && avail_scan >= 16) ? (avail_scan / 2) : avail_scan;
+    const int cold_lot_cap = (use_proj && scan_slots > 0 && avail_scan >= 8) ? (avail_scan / 2) : avail_scan;
 
-    if (use_proj && scan_slots > 0 && avail_scan >= 16 && res_ids.size() > 32 && !cold_misses.empty()) {
+    if (use_proj && scan_slots > 0 && avail_scan >= 8 && res_ids.size() > size_t(std::max(avail_scan, 16)) && !cold_misses.empty()) {
         // Interleave small resident sub-lots between cold scan lots so resident MMQ compute hides
         // behind cold-lot PCIe DMA instead of exposing a single giant Lot-0 MMQ bubble.
         // Sort residents colder-first so all unprotected bottom scan-slot residents run in Res_0 BEFORE Cold_0.
         std::sort(res_ids.begin(), res_ids.end(), colder);
-        const size_t head_n = std::min(res_ids.size(), size_t(std::max(avail_scan, 20)));
+        const int res_step = std::clamp(slots_bank / 6, 8, 20);
+        const size_t head_n = std::min(res_ids.size(), size_t(std::max(avail_scan, res_step)));
         std::vector<int> res_head(res_ids.begin(), res_ids.begin() + long(head_n));
         std::vector<int> res_tail(res_ids.begin() + long(head_n), res_ids.end());
         std::vector<std::vector<int>> res_lots, cold_lots;
         pack_into(res_head, int(head_n), res_lots);
-        pack_into(res_tail, 20, res_lots);
+        pack_into(res_tail, res_step, res_lots);
         pack_into(cold_misses, cold_lot_cap, cold_lots);
         out.cold_lot_begin = 1;
         size_t ri = 0, ci = 0;

@@ -1264,7 +1264,7 @@ static void run() {
         std::puts("unregistered prepacked + alternating staging/device_staging sizes PASS");
     }
     {   // Adaptive ARC-Heat scan-resistant prefill + decode probation + ranking.
-        const int cap = 20, exps = 40;
+        const int cap = 64, exps = 80;
         MixedExpertCache::Source src_a = [&](int, int e) -> std::array<ExpertPayload, 3> {
             const auto & r = raw[size_t(e % experts)];
             return {{{types[0][0], {r[0].data(), r[0].size()}},
@@ -1273,18 +1273,18 @@ static void run() {
         };
         MixedExpertCache arc(1, exps, hidden, ff, cap, size_t(1) << 30, src_a, nullptr);
         arc.set_adaptive_heat(true);
-        // Warm bank with 20 experts (0..19) and heavily decode experts 0..3 so they are top-4 blended residents.
+        // Warm bank with 64 experts (0..63) and heavily decode experts 0..3 so they are top-4 blended residents.
         std::vector<int> init_ids(static_cast<size_t>(cap));
         for (int e = 0; e < cap; ++e) init_ids[size_t(e)] = e;
         arc.prepare_for_compute(0, init_ids);
         for (int step = 0; step < 6; ++step) arc.prepare_for_compute(0, {0, 1, 2, 3});
-        // Stream 16 cold prefill misses (20..35) with protect_scan=true: top (20 - 16) = 4 residents (0..3) must survive!
+        // Stream 8 cold prefill misses (64..71) with protect_scan=true: scan_slots_for(64)==8, top 56 survive!
         std::vector<int> tc(static_cast<size_t>(exps), 0), tot(static_cast<size_t>(exps), 1);
         for (int e = 0; e < 4; ++e) tc[size_t(e)] = 10;
         const auto proj = arc.begin_prefill_window(0, tc, tot, cap, false);
-        require(proj.empty() || (proj[0] > proj[20] && proj[3] > proj[20]), "adaptive prefill projects hot residents above cold");
+        require(proj.empty() || (proj[0] > proj[64] && proj[3] > proj[64]), "adaptive prefill projects hot residents above cold");
         arc.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, false);
-        arc.prepare_prefill_lot(0, {20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}, 0, true);
+        arc.prepare_prefill_lot(0, {64, 65, 66, 67, 68, 69, 70, 71}, 0, true);
         arc.wait_misses();
         if (!proj.empty()) {  // PCIe discrete GPU (!host_coherent)
             for (int e = 0; e < 4; ++e)
@@ -1292,14 +1292,14 @@ static void run() {
             const auto hot = arc.hot_resident_experts(0);
             require(hot.size() == size_t(cap) && hot[0] < 4 && hot[3] < 4, "hot_resident_experts ranks by blended ARC-Heat");
         }
-        // Ping-pong disjoint in_use prefill lots on miss_stream (8 + 8 across the 16 scan slots):
+        // Ping-pong disjoint in_use prefill lots on miss_stream (4 + 4 across the 8 scan slots):
         cudaStream_t ms = nullptr;
         require(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking) == cudaSuccess, "create miss stream");
         arc.set_miss_stream(ms);
         arc.set_loader_miss_pipeline(true);
-        const auto s_a = arc.prepare_prefill_lot(0, {20, 21, 22, 23, 24, 25, 26, 27}, 0, true);
+        const auto s_a = arc.prepare_prefill_lot(0, {64, 65, 66, 67}, 0, true);
         arc.wait_misses();
-        const auto s_b = arc.prepare_prefill_lot(0, {28, 29, 30, 31, 32, 33, 34, 35}, 0, true);
+        const auto s_b = arc.prepare_prefill_lot(0, {68, 69, 70, 71}, 0, true);
         arc.wait_misses();
         // s_b must have landed in slots disjoint from s_a (ping-pong overlap with MMQ on s_a).
         for (int a : s_a) for (int b : s_b)
@@ -1309,7 +1309,7 @@ static void run() {
         std::puts("adaptive ARC-Heat scan-resistant prefill, ping-pong disjoint overlap & ranking PASS");
     }
     {   // Demand-only HostExpertTier + prepare_prefill_lot disjoint ping-pong + set_loader_drip refill.
-        const int cap = 20, exps = 40;
+        const int cap = 64, exps = 80;
         MixedExpertCache::Source src_t = [&](int, int e) -> std::array<ExpertPayload, 3> {
             const auto & r = raw[size_t(e % experts)];
             return {{{types[0][0], {r[0].data(), r[0].size()}},
@@ -1330,18 +1330,18 @@ static void run() {
             tc.set_adaptive_heat(true);
             tc.set_loader_drip(true);
             tc.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/false);
-            // Warm bank with 20 experts, heat 0..3 as top-4 protected residents, then ping-pong with interleaved hit sub-lot.
+            // Warm bank with 64 experts, heat 0..3 as top-4 protected residents, then ping-pong with interleaved hit sub-lot.
             std::vector<int> init_ids(static_cast<size_t>(cap));
             for (int e = 0; e < cap; ++e) init_ids[size_t(e)] = e;
             tc.prepare_for_compute(0, init_ids);
             for (int step = 0; step < 6; ++step) tc.prepare_for_compute(0, {0, 1, 2, 3});
-            const auto s_a = tc.prepare_prefill_lot(0, {20, 21, 22, 23, 24, 25, 26, 27}, 0, true);
+            const auto s_a = tc.prepare_prefill_lot(0, {64, 65, 66, 67}, 0, true);
             tc.wait_misses();
             // Interleaved pure-hit resident sub-lot must not break disjoint scan-slot ping-pong for the next cold lot.
             const auto s_hit = tc.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, false);
             require(tc.last_missed() == std::vector<uint8_t>(4, 0), "interleaved protected resident sub-lot must have 0 misses");
             tc.wait_misses();
-            const auto s_b = tc.prepare_prefill_lot(0, {28, 29, 30, 31, 32, 33, 34, 35}, 0, true);
+            const auto s_b = tc.prepare_prefill_lot(0, {68, 69, 70, 71}, 0, true);
             tc.wait_misses();
             for (int a : s_a) for (int b : s_b)
                 require(a != b, "host-tier ping-pong prefill lot overlapped in-use slots of previous lot");

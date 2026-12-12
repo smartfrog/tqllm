@@ -89,17 +89,22 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     {
         std::vector<uint64_t> cost; uint64_t fixed = 0;
         std::function<bool(uint32_t)> clean_cut;
+        const size_t fr = device_free_bytes();
         if (ds) {
             ds_cfg = ds41_parse_config(*ds);
             ds41_validate_schema(*ds, ds_cfg);
             check_ds41_split(*comm, *ds, ds_cfg, c, o, margin);
-            cost = ds41_split_costs(*ds, ds_cfg, c);
             fixed = std::max(uint64_t(2) << 30, margin) + ds->tensors.at("output.weight").bytes;
+            const uint64_t my_budget = fr > fixed ? uint64_t(fr) - fixed : 0;
+            std::vector<uint64_t> all_budgets(static_cast<size_t>(comm->world()), 0);
+            comm->ctl_all_gather(&my_budget, all_budgets.data(), sizeof my_budget);
+            uint64_t total_budget = 0;
+            for (uint64_t b : all_budgets) total_budget += b;
+            cost = ds41_split_costs(*ds, ds_cfg, c, total_budget);
             clean_cut = [&](uint32_t cut) { return ds41_cut(ds_cfg, int(cut)).clean(); };
         } else {
             qwen35_split_costs(m, c, slots, o, cost, fixed);
         }
-        const size_t fr = device_free_bytes();
         const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at, {}, clean_cut);
         o.split_at = range_bounds(ranges);
         ds_range = ranges[o.tp_rank];

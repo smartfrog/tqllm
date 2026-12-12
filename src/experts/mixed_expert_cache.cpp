@@ -941,7 +941,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     const bool use_adaptive = s.adaptive_heat && !host_coherent(), restore_policy_on_err = use_adaptive && !temporary_slots && !prefill_lot;
     std::vector<uint8_t> protected_slots; bool use_prob_lru = false; ExpertHeatPolicy::LayerSnapshot policy_snap;
     if (use_adaptive && !temporary_slots) {
-        if (prefill_lot) { if (protect_scan) s.policy.mark_top_slots(layer, bank->ids, bank->ages, std::max(0, bank->cap - ExpertHeatPolicy::kScanSlots), protected_slots); }
+        if (prefill_lot) { if (protect_scan) s.policy.mark_top_slots(layer, bank->ids, bank->ages, std::max(0, bank->cap - ExpertHeatPolicy::scan_slots_for(bank->cap)), protected_slots); }
         else { policy_snap = s.policy.save_layer(layer); s.policy.prepare_decode(layer, bank->cap, bank->ids, bank->ages, missing, protected_slots, use_prob_lru); }
     }
     try {
