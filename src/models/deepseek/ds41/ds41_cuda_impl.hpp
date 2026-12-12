@@ -78,17 +78,19 @@ struct Ds41Kv {
 };
 
 struct Ds41PrefillWork {
-    cudaStream_t stream = nullptr;
+    cudaStream_t stream = nullptr, miss_stream = nullptr;
     int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0, cand_stride = 0;
     size_t q_floats = 0, attended_floats = 0, cand_bytes = 0;
     std::vector<Ds41Allocation> owned;
-    Ds41Allocation groups_alloc;
-    int *d_groups = nullptr;
-    size_t groups_cap = 0;
+    Ds41Allocation groups_alloc[2];
+    int *d_groups[2]{};
+    size_t groups_cap[2]{};
 
     int *h_meta[2]{};
     size_t h_meta_cap[2]{};
     cudaEvent_t meta_ev[2]{};
+    cudaEvent_t meta_done[2]{};
+    int *pinned_all_ids = nullptr;
 
     float *h = nullptr, *pre = nullptr, *post = nullptr, *comb = nullptr, *y = nullptr, *weights = nullptr;
     float *qr = nullptr, *kv = nullptr, *mix = nullptr, *route_scores = nullptr, *iw = nullptr;
@@ -96,12 +98,11 @@ struct Ds41PrefillWork {
     __half *xh = nullptr, *batch_xh = nullptr, *batch_act = nullptr;
     __nv_bfloat16 *down_b = nullptr, *batch_gate_b = nullptr, *batch_up_b = nullptr, *batch_down_b = nullptr;
     int *ids = nullptr, *topk_ids = nullptr, *topk_counts = nullptr;
-    int *d_counts = nullptr, *d_tok_of = nullptr, *d_asg_of = nullptr;
+    int *d_counts[2]{}, *d_tok_of[2]{}, *d_asg_of[2]{};
     int2 *d_tiles = nullptr;
     uint8_t *cand = nullptr;
     void *mq_x = nullptr, *mq_a = nullptr;
 
-    std::vector<int> h_all_ids;
     std::vector<std::vector<int>> buckets;
 
     template <class T = float>
@@ -112,17 +113,18 @@ struct Ds41PrefillWork {
         owned.emplace_back(p);
         return static_cast<T *>(p);
     }
-    void ensure_groups(size_t need) {
-        if (need <= groups_cap) return;
+    void ensure_groups(int buf, size_t need) {
+        if (need <= groups_cap[buf]) return;
         ds41_check(cudaStreamSynchronize(stream), "growing layer-major expert groups");
-        groups_alloc.reset();
-        d_groups = nullptr;  // a failed allocation below leaves no stale buffer behind
-        groups_cap = 0;
+        if (miss_stream) ds41_check(cudaStreamSynchronize(miss_stream), "growing layer-major expert groups (miss)");
+        groups_alloc[buf].reset();
+        d_groups[buf] = nullptr;  // a failed allocation below leaves no stale buffer behind
+        groups_cap[buf] = 0;
         void *p = nullptr;
         ds41_check(cudaMalloc(&p, need * sizeof(int)), "allocating layer-major expert groups");
-        groups_alloc.reset(p);
-        d_groups = static_cast<int *>(p);
-        groups_cap = need;
+        groups_alloc[buf].reset(p);
+        d_groups[buf] = static_cast<int *>(p);
+        groups_cap[buf] = need;
     }
     int *ensure_meta(int buf, size_t need) {
         if (meta_ev[buf]) ds41_check(cudaEventSynchronize(meta_ev[buf]), "waiting for prefill metadata upload");
@@ -138,7 +140,10 @@ struct Ds41PrefillWork {
     }
     ~Ds41PrefillWork() {
         if (stream) cudaStreamSynchronize(stream);
+        if (miss_stream) cudaStreamSynchronize(miss_stream);
+        if (pinned_all_ids) cudaFreeHost(pinned_all_ids);
         for (int b = 0; b < 2; ++b) {
+            if (meta_done[b]) cudaEventDestroy(meta_done[b]);
             if (meta_ev[b]) cudaEventDestroy(meta_ev[b]);
             if (h_meta[b]) cudaFreeHost(h_meta[b]);
         }
@@ -265,6 +270,7 @@ struct Ds41Cuda final : Engine {
     Ds41HostAllocation host_tier_mem;
     std::unique_ptr<HostExpertTier> host_tier;
     std::unique_ptr<MixedExpertCache> bank;
+    cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<Ds41PrefillWork> pf_work;
     Ds41RowReader embedding, engram;
     std::vector<int32_t> history;

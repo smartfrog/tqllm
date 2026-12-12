@@ -70,6 +70,11 @@ void ds41_gather_rows_h(const __half * src, const int * row_ids, __half * dst, i
 void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv_bfloat16 * dst,
                             int rows, int width, cudaStream_t s);
 
+// Upload small decode slot/assignment ID arrays (K <= 16) via kernel launch params so the compute
+// stream never contends with miss_stream on the single PCIe H2D copy engine.
+void ds41_store_decode_ids(int * slots_out, int * asg_out, const int * slots_in, const int * asg_in,
+                           int K, cudaStream_t s);
+
 // ---- ds41_attn.cu ----
 
 // Write kv[T, D] into ring[(pos0 + t) % ring_cap, D].

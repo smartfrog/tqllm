@@ -338,7 +338,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     const size_t ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
     if (!coherent && tier_ok && likely_partial && max_slot_b > 0) {
         const size_t avail = initial_host_avail;
-        constexpr size_t kHostTierReserve = size_t(20) << 30;
+        constexpr size_t kHostTierReserve = size_t(16) << 30;
         const size_t min_blocks = size_t(std::max(cfg.n_experts_used * int(local.size()), 256));
         const size_t min_bytes = min_blocks * max_slot_b;
         const size_t per_rank_avail = avail > kHostTierReserve ? (avail - kHostTierReserve) / ranks : 0;
@@ -397,7 +397,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     auto caps = plan.slots;
     for (int &cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
-    bank->set_miss_stream(miss_stream.get());
+    bank_miss_stream = bank->set_miss_stream(miss_stream.get());
     // Overlap CPU GGUF expert repacking with the PCIe copies of earlier misses on the miss stream.
     bank->set_loader_miss_pipeline(true);
     // lent banks come back with their hottest experts; the rest drip in while the ranks wait on each other or idle

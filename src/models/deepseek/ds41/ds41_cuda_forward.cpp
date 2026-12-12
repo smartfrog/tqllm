@@ -442,10 +442,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
                     ++hi_i;
                 }
             }
-            ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
-                                      cudaMemcpyHostToDevice, s()), "uploading split expert slot IDs");
-            ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
-                                      cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
+            ds41_store_decode_ids(expert_ids, decode_asg_ids, slot_buf, asg_buf, K, s());
             auto project_assignments = [&](int offset, int count) {
                 const int *slot_ids = expert_ids + offset;
                 g.fmt->expert_matvec(g, expert_input, gate_b, F, slot_ids, 1, count, false, s());
@@ -462,8 +459,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             lap(Ds41Prof::expert);
         } else {
             std::copy_n(slots.data(), K, slot_buf);
-            ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
-                                      cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
+            ds41_store_decode_ids(expert_ids, nullptr, slot_buf, nullptr, K, s());
             if (n_miss > 0) bank->wait_misses();
             lap(Ds41Prof::load);
             g.fmt->expert_matvec(g, expert_input, gate_b, F, expert_ids, 1, K, false, s());
@@ -753,6 +749,7 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     const int max_slots = bank->slots();
     auto w = std::make_unique<Ds41PrefillWork>();
     w->stream = s();
+    w->miss_stream = bank_miss_stream;
     w->win_cap = win_cap;
     w->cand_stride = cand_stride;
     w->batch_cap = std::min(kDs41BatchAssign, win_cap * K);
@@ -805,15 +802,20 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     w->batch_up_b = w->alloc<__nv_bfloat16>(size_t(w->batch_cap) * F);
     w->batch_act = w->alloc<__half>(size_t(w->batch_cap) * F);
     w->batch_down_b = w->alloc<__nv_bfloat16>(size_t(w->batch_cap) * H);
-    w->d_counts = w->alloc<int>(size_t(max_slots));
-    w->d_tok_of = w->alloc<int>(size_t(w->batch_cap));
-    w->d_asg_of = w->alloc<int>(size_t(w->batch_cap));
+    for (int b = 0; b < 2; ++b) {
+        w->d_counts[b] = w->alloc<int>(size_t(max_slots));
+        w->d_tok_of[b] = w->alloc<int>(size_t(w->batch_cap));
+        w->d_asg_of[b] = w->alloc<int>(size_t(w->batch_cap));
+    }
     w->d_tiles = w->alloc<int2>(size_t(w->tiles_cap));
     if (H % 128 == 0) w->mq_x = w->alloc<uint8_t>(mmq_act_bytes(w->batch_cap, H));
     if (F % 128 == 0) w->mq_a = w->alloc<uint8_t>(mmq_act_bytes(w->batch_cap, F));
-    for (int b = 0; b < 2; ++b)
+    for (int b = 0; b < 2; ++b) {
         ds41_check(cudaEventCreateWithFlags(&w->meta_ev[b], cudaEventDisableTiming), "creating prefill metadata event");
-    w->h_all_ids.resize(size_t(win_cap) * K);
+        ds41_check(cudaEventCreateWithFlags(&w->meta_done[b], cudaEventDisableTiming), "creating prefill metadata done event");
+    }
+    ds41_check(cudaMallocHost(reinterpret_cast<void **>(&w->pinned_all_ids), size_t(win_cap) * K * sizeof(int)),
+               "allocating pinned layer-major routed IDs");
     w->buckets.resize(static_cast<size_t>(E));
     pf_work = std::move(w);
     return *pf_work;
@@ -954,7 +956,6 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
     const int D = cfg.head_dim, heads = cfg.n_heads;
     const int req_win = std::min(int(full_total - cached), pf_window);
     const int attn_chunk = std::min(pf.attn_chunk, ds41_prefill_attn_chunk(work_shape(), std::max(n, req_win)));
-    auto &h_all_ids = pf.h_all_ids;
     auto &buckets = pf.buckets;
     uint32_t next_out = 0;
     Ds41CancelGate gate{tp.get(), true};
@@ -1135,13 +1136,17 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 }
                 lap(Ds41Prof::expert);
             } else {
-                // Full-window FFN prepare, router, FP16 routed input, and batched shared expert.
+                // Full-window FFN prepare, router, pinned routed-ID D2H overlapped with shared expert GEMMs.
+                const size_t total_asg = size_t(n) * K;
                 {
                 ScopedInputHalf big_in(input_half, input_half_elems, pf.batch_xh, big_in_elems);
                 prepare_into(w.ffn, pf.h, pf.pre, pf.y, pf.mix, pf.post, pf.comb, n);
                 project(w.router.mat, pf.y, pf.route_scores, n);
                 moe_common::route_sqrt_softplus(pf.route_scores, w.router_bias, pf.ids, pf.weights, E, K,
                                                 cfg.expert_weights_norm, cfg.expert_weights_scale, s(), n);
+                ds41_check(cudaMemcpyAsync(pf.pinned_all_ids, pf.ids, total_asg * sizeof(int),
+                                          cudaMemcpyDeviceToHost, s()), "reading layer-major routed experts");
+                ds41_check(cudaEventRecord(route_ev.get(), s()), "recording prefill router event");
                 f32_to_half_rows(pf.y, pf.xh, n, H, s());
                 if (cfg.n_expert_shared) {
                     const int sh_w = F * cfg.n_expert_shared;
@@ -1167,7 +1172,6 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 }
                 }
 
-                const size_t total_asg = size_t(n) * K;
                 const bool layer_borrowed = size_t(local_layer) < borrow.is_borrowed.size() && borrow.is_borrowed[size_t(local_layer)];
 
                 // v3 full-bank fast path: 100% GPU resident routing + MMQ device tiles (zero D2H sync, zero CPU bucketing).
@@ -1199,22 +1203,22 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                                       cudaMemcpyHostToDevice, s()), "uploading full-bank slot map");
                         }
                         const size_t group_ints = size_t(E) * size_t(n);
-                        pf.ensure_groups(group_ints);
+                        pf.ensure_groups(0, group_ints);
                         mmq_build_resident_pass(pf.ids, int(total_asg), static_cast<const int *>(ent.dev.get()), E, n,
-                                                pf.d_counts, pf.d_groups, s());
+                                                pf.d_counts[0], pf.d_groups[0], s());
                         mmq_quantize_act(pf.xh, n, H, pf.mq_x, s(), mmq_needs_ds4(gfid));
                         const bool ok_g = mmq_expert_gemm(gfid, static_cast<const uint8_t *>(gm.p), gm.aux, false, F, H,
-                                                          pf.d_counts, nullptr, pf.d_groups, n, E, K, pf.mq_x, n,
+                                                          pf.d_counts[0], nullptr, pf.d_groups[0], n, E, K, pf.mq_x, n,
                                                           pf.batch_gate_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg));
                         const bool ok_u = ok_g && mmq_expert_gemm(ufid, static_cast<const uint8_t *>(um.p), um.aux, false, F, H,
-                                                                  pf.d_counts, nullptr, pf.d_groups, n, E, K, pf.mq_x, n,
+                                                                  pf.d_counts[0], nullptr, pf.d_groups[0], n, E, K, pf.mq_x, n,
                                                                   pf.batch_up_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg));
                         if (!ok_u)
                             throw std::runtime_error("deepseek41: full-bank MMQ gate/up GEMM failed");
                         moe_common::swiglu_clamp_bf16(pf.batch_gate_b, pf.batch_up_b, pf.batch_act, int(total_asg) * F, limit, s());
                         mmq_quantize_act(pf.batch_act, int(total_asg), F, pf.mq_a, s(), mmq_needs_ds4(dfid));
                         if (!mmq_expert_gemm(dfid, static_cast<const uint8_t *>(dm.p), dm.aux, false, H, F,
-                                             pf.d_counts, nullptr, pf.d_groups, n, E, 1, pf.mq_a, int(total_asg),
+                                             pf.d_counts[0], nullptr, pf.d_groups[0], n, E, 1, pf.mq_a, int(total_asg),
                                              pf.down_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg)))
                             throw std::runtime_error("deepseek41: full-bank MMQ down GEMM failed");
                         used_gpu_resident = true;
@@ -1222,15 +1226,14 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 }
 
                 if (!used_gpu_resident) {
-                    // Read routed IDs for all n tokens and group by expert so every cold expert loads at most once.
-                    ds41_check(cudaMemcpyAsync(h_all_ids.data(), pf.ids, total_asg * sizeof(int),
-                                              cudaMemcpyDeviceToHost, s()), "reading layer-major routed experts");
-                    synchronize();
+                    // Wait only for routed IDs D2H (already recorded before shared expert GEMMs) and bucket on CPU
+                    // while the GPU executes the shared expert.
+                    ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for layer-major routed experts");
                     lap(Ds41Prof::route);
 
                     for (auto &b : buckets) b.clear();
                     for (size_t a = 0; a < total_asg; ++a) {
-                        const int id = h_all_ids[a];
+                        const int id = pf.pinned_all_ids[a];
                         if (id < 0 || id >= E)
                             throw std::runtime_error("deepseek41: routed expert ID out of range: " + std::to_string(id));
                         buckets[size_t(id)].push_back(int(a));
@@ -1300,10 +1303,10 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                             a_batch += c;
                         }
                         const size_t group_ints = size_t(slots_bank) * size_t(cap);
-                        pf.ensure_groups(group_ints);
                         const int buf = int(li & 1u);
                         const size_t need_ints = size_t(slots_bank) + group_ints + size_t(a_batch) * 2;
                         int *meta = pf.ensure_meta(buf, need_ints);
+                        pf.ensure_groups(buf, group_ints);
                         int *h_counts = meta;
                         int *h_groups = h_counts + slots_bank;
                         int *h_tok_of = h_groups + group_ints;
@@ -1325,18 +1328,23 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                             }
                         }
 
-                        ds41_check(cudaMemcpyAsync(pf.d_counts, h_counts, size_t(slots_bank) * sizeof(int),
-                                                  cudaMemcpyHostToDevice, s()), "uploading expert counts");
-                        ds41_check(cudaMemcpyAsync(pf.d_groups, h_groups, group_ints * sizeof(int),
-                                                  cudaMemcpyHostToDevice, s()), "uploading expert groups");
-                        ds41_check(cudaMemcpyAsync(pf.d_tok_of, h_tok_of, size_t(a_batch) * sizeof(int),
-                                                  cudaMemcpyHostToDevice, s()), "uploading expert token map");
-                        ds41_check(cudaMemcpyAsync(pf.d_asg_of, h_asg_of, size_t(a_batch) * sizeof(int),
-                                                  cudaMemcpyHostToDevice, s()), "uploading expert assignment map");
-                        ds41_check(cudaEventRecord(pf.meta_ev[buf], s()), "recording prefill metadata event");
-
-                        ds41_gather_rows_h(pf.xh, pf.d_tok_of, pf.batch_xh, a_batch, H, s());
+                        // Upload lot metadata on miss_stream right after expert DMA so s() has zero H2D copies
+                        // in the lot loop and never stalls behind the next lot's high-priority expert DMA.
+                        cudaStream_t m_s = bank_miss_stream ? bank_miss_stream : s();
+                        ds41_check(cudaMemcpyAsync(pf.d_counts[buf], h_counts, size_t(slots_bank) * sizeof(int),
+                                                  cudaMemcpyHostToDevice, m_s), "uploading expert counts");
+                        ds41_check(cudaMemcpyAsync(pf.d_groups[buf], h_groups, group_ints * sizeof(int),
+                                                  cudaMemcpyHostToDevice, m_s), "uploading expert groups");
+                        ds41_check(cudaMemcpyAsync(pf.d_tok_of[buf], h_tok_of, size_t(a_batch) * sizeof(int),
+                                                  cudaMemcpyHostToDevice, m_s), "uploading expert token map");
+                        ds41_check(cudaMemcpyAsync(pf.d_asg_of[buf], h_asg_of, size_t(a_batch) * sizeof(int),
+                                                  cudaMemcpyHostToDevice, m_s), "uploading expert assignment map");
+                        if (m_s != s()) {
+                            ds41_check(cudaEventRecord(pf.meta_done[buf], m_s), "recording prefill metadata done event");
+                            ds41_check(cudaStreamWaitEvent(s(), pf.meta_done[buf], 0), "waiting for prefill metadata upload");
+                        }
                         bank->wait_misses();
+                        ds41_gather_rows_h(pf.xh, pf.d_tok_of[buf], pf.batch_xh, a_batch, H, s());
                         lap(Ds41Prof::load);
 
                         const auto g = bank->gate(), u = bank->up(), dm = bank->down();
@@ -1350,13 +1358,13 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                     q_mode = mode;
                                 }
                                 if (!mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux, false, rows, cols,
-                                                     pf.d_counts, h_counts, pf.d_groups, cap, slots_bank, 1, yq, a_batch,
+                                                     pf.d_counts[buf], h_counts, pf.d_groups[buf], cap, slots_bank, 1, yq, a_batch,
                                                      yout, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr)) {
                                     throw std::runtime_error(std::string("deepseek41: MMQ expert GEMM refused ") + m.fmt->name());
                                 }
                                 return;
                             }
-                            if (!m.fmt->expert_gemm(m, xin, yout, rows, pf.d_counts, pf.d_groups, cap, slots_bank, 1, true, s()))
+                            if (!m.fmt->expert_gemm(m, xin, yout, rows, pf.d_counts[buf], pf.d_groups[buf], cap, slots_bank, 1, true, s()))
                                 throw std::runtime_error(std::string("deepseek41: no grouped expert GEMM for ") + m.fmt->name());
                         };
                         int qx_mode = -1, qa_mode = -1;
@@ -1364,14 +1372,18 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                         run_proj(u, F, H, pf.batch_xh, pf.batch_up_b, pf.mq_x, qx_mode);
                         moe_common::swiglu_clamp_bf16(pf.batch_gate_b, pf.batch_up_b, pf.batch_act, a_batch * F, limit, s());
                         run_proj(dm, H, F, pf.batch_act, pf.batch_down_b, pf.mq_a, qa_mode);
-                        ds41_scatter_rows_bf16(pf.batch_down_b, pf.d_asg_of, pf.down_b, a_batch, H, s());
+                        ds41_scatter_rows_bf16(pf.batch_down_b, pf.d_asg_of[buf], pf.down_b, a_batch, H, s());
+                        ds41_check(cudaEventRecord(pf.meta_ev[buf], s()), "recording prefill metadata event");
                         lap(Ds41Prof::expert);
                     }
                     if (layer_borrowed) {
                         temp_bank.bank = nullptr;
                         bank->release_bank(local_layer);
                     }
-                    if (route_trace.prefill) trace_prefill_layer(l, wpos, n, h_all_ids, before);
+                    if (route_trace.prefill) {
+                        std::vector<int> trace_ids(pf.pinned_all_ids, pf.pinned_all_ids + total_asg);
+                        trace_prefill_layer(l, wpos, n, trace_ids, before);
+                    }
                 }
                 // Deterministic reduction in fixed k = 0..K-1 order (bit-identical across bank sizes/residency).
                 moe_common::moe_sum(pf.down_b, pf.weights, cfg.n_expert_shared ? pf.y : nullptr, pf.y, K, H, s(), n);

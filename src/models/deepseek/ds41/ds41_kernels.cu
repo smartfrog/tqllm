@@ -580,4 +580,33 @@ void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv
     k_scatter_rows_bf16<<<unsigned((n + 255) / 256), 256, 0, s>>>(src, row_ids, dst, rows, width);
 }
 
+namespace {
+struct Int16Pack { int v[16]; };
+__global__ void k_store_decode_ids(int * __restrict__ slots_out, int * __restrict__ asg_out,
+                                   Int16Pack s_in, Int16Pack a_in, int K) {
+    const int i = threadIdx.x;
+    if (i < K) {
+        slots_out[i] = s_in.v[i];
+        if (asg_out) asg_out[i] = a_in.v[i];
+    }
+}
+}  // namespace
+
+void ds41_store_decode_ids(int * slots_out, int * asg_out, const int * slots_in, const int * asg_in,
+                           int K, cudaStream_t s) {
+    if (K <= 0) return;
+    if (K > 16) {
+        cudaMemcpyAsync(slots_out, slots_in, size_t(K) * sizeof(int), cudaMemcpyHostToDevice, s);
+        if (asg_out && asg_in)
+            cudaMemcpyAsync(asg_out, asg_in, size_t(K) * sizeof(int), cudaMemcpyHostToDevice, s);
+        return;
+    }
+    Int16Pack sp{}, ap{};
+    for (int i = 0; i < K; ++i) {
+        sp.v[i] = slots_in[i];
+        if (asg_in) ap.v[i] = asg_in[i];
+    }
+    k_store_decode_ids<<<1, 32, 0, s>>>(slots_out, asg_out, sp, ap, K);
+}
+
 }  // namespace tqllm_cuda
