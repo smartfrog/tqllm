@@ -3,6 +3,7 @@
 #include "cuda_compat.hpp"
 #include "expert_bank_plan.hpp"
 #include "moe_kernels.cuh"
+#include "udq_gpu_repack.cuh"
 #include "debug.hpp"
 #include "device_free_cuda.hpp"
 #include "tqueue.hpp"
@@ -177,6 +178,7 @@ struct MixedExpertCache::State {
         std::swap(staging_bytes, staging_alt_bytes);
         std::swap(staging_ready, staging_alt_ready);
     }
+    tqllm_cuda::UdqGpuRepackBuffer raw_repack;
     char * device_staging = nullptr; size_t device_staging_bytes = 0;  // prepacked misses: one upload per prepare, then device-side scatter
     cudaStream_t miss_stream = nullptr; cudaEvent_t miss_done = nullptr; bool miss_pending = false;
     // TQueue: the cache owns its demand-miss stream (high priority; a caller's stream only switches split mode on, so the
@@ -203,6 +205,7 @@ struct MixedExpertCache::State {
         if (stream != cudaStreamPerThread) checked(cudaStreamWaitEvent(cudaStreamPerThread, drip_done, 0));
         if (miss_stream) checked(cudaStreamWaitEvent(miss_stream, drip_done, 0));
         if (own_miss && own_miss != miss_stream) checked(cudaStreamWaitEvent(own_miss, drip_done, 0));
+        checked(raw_repack.wait_event(drip_done));
         ++counters.pf_pending; drip_unmark();
     }
     // paths that rebuild or rewrite banks without prepare()'s wait on a bank's ready event wait for the drip first
@@ -304,6 +307,7 @@ struct MixedExpertCache::State {
         if (staging_alt_ready) cudaEventDestroy(staging_alt_ready);
         if (staging_alt) cudaFreeHost(staging_alt);
         if (staging) cudaFreeHost(staging);
+        raw_repack.destroy();
         if (device_staging) cudaFree(device_staging);
         if (pf_staging) cudaFree(pf_staging);
     }
@@ -715,11 +719,42 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         return expert_weight_format(type)->has_load_into();
     });
     constexpr size_t kLoaderLot = 8;
+    constexpr size_t kGpuRepackMin = 5;
     const bool pipeline_eligible = s.pipeline_loader_misses && all_load_into && s.miss_stream && !incoming.empty() &&
                                    !s.prepacked && !s.batch_source && !s.async_batch_source && s.start_repack_pool();
-    const bool pipeline = pipeline_eligible && incoming.size() > kLoaderLot;
-    const bool early_dma = pipeline_eligible && incoming.size() <= kLoaderLot;
-    if ((s.staged_misses || all_loader) && !incoming.empty()) {
+    bool gpu_repack = pipeline_eligible && incoming.size() >= kGpuRepackMin &&
+                      s.hidden > 0 && s.ff > 0 && (s.hidden % 256) == 0 && (s.ff % 256) == 0;
+    std::array<int, 3> gpu_repack_kind{}, gpu_repack_blocks{};
+    std::array<size_t, 3> gpu_raw_off{}, gpu_raw_bytes{};
+    size_t gpu_raw_slot_bytes = 0;
+    if (gpu_repack) {
+        for (int p = 0; p < 3 && gpu_repack; ++p) {
+            const int kind = expert_weight_format(types[size_t(p)])->gpu_repack_kind();
+            const int rows = p == 2 ? s.hidden : s.ff, cols = p == 2 ? s.ff : s.hidden;
+            if (!bank->matrices[p].p || !bank->matrices[p].aux ||
+                !tqllm_cuda::udq_gpu_repack_plane_sizes(kind, rows, cols, bank->stride[p], bank->aux_stride[p],
+                                                        gpu_repack_blocks[size_t(p)], gpu_raw_bytes[size_t(p)])) {
+                gpu_repack = false;
+            } else {
+                gpu_repack_kind[size_t(p)] = kind;
+                gpu_raw_off[size_t(p)] = gpu_raw_slot_bytes;
+                gpu_raw_slot_bytes += gpu_raw_bytes[size_t(p)];
+            }
+        }
+        for (size_t i = 0; i < incoming.size() && gpu_repack; ++i)
+            for (int p = 0; p < 3 && gpu_repack; ++p)
+                if (incoming[i].payload[p].type != types[size_t(p)] || !incoming[i].payload[p].bytes.data ||
+                    incoming[i].payload[p].bytes.size != gpu_raw_bytes[size_t(p)])
+                    gpu_repack = false;
+        if (gpu_repack) {
+            cudaError_t sync_err = cudaSuccess;
+            gpu_repack = s.raw_repack.ensure(gpu_raw_slot_bytes, s.miss_stream, sync_err);
+            checked(sync_err);
+        }
+    }
+    const bool pipeline = pipeline_eligible && !gpu_repack && incoming.size() > kLoaderLot;
+    const bool early_dma = pipeline_eligible && !gpu_repack && incoming.size() <= kLoaderLot;
+    if ((s.staged_misses || (all_loader && !gpu_repack)) && !incoming.empty()) {
         if (s.staged_misses && !stream_payloads) for (const auto & item : incoming) for (int p=0;p<3;++p)
             if (!item.payload[p].row_layout || bank->aux_stride[p] || item.payload[p].bytes.size != bank->stride[p])
                 throw std::invalid_argument("mixed cache: staged misses require bank-layout data without aux");
@@ -728,7 +763,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     }
     const bool split = split_bank_layout_misses() || (this->split() && all_loader);
     size_t staging_experts = pipeline ? kLoaderLot : 0;
-    if (!s.tier && !pipeline) for (const auto & item : incoming) {
+    if (!s.tier && !pipeline && !gpu_repack) for (const auto & item : incoming) {
         const bool direct_reg = !stream_payloads && s.prepacked && s.registered && split && !host_coherent() &&
                                 item.prepacked != nullptr;
         if (!direct_reg) ++staging_experts;
@@ -772,9 +807,15 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         }
     };
     // Split mode: misses upload on the miss stream once the compute stream has released this bank.
+    // On GPU repack, H2D lands in private raw_dev[0..1], so only raw_split_stream waits on bank release.
     cudaStream_t up = split ? s.miss_stream : s.stream;
-    if (split && !incoming.empty() && bank->used) checked(cudaStreamWaitEvent(up, bank->released, 0));
-    if (split && !incoming.empty() && bank->ready) checked(cudaStreamWaitEvent(up, bank->ready, 0));  // a victim may be an in-flight prefetch
+    if (gpu_repack) {
+        if (bank->used) checked(s.raw_repack.wait_event(bank->released));
+        if (bank->ready) checked(s.raw_repack.wait_event(bank->ready));
+    } else {
+        if (split && !incoming.empty() && bank->used) checked(cudaStreamWaitEvent(up, bank->released, 0));
+        if (split && !incoming.empty() && bank->ready) checked(cudaStreamWaitEvent(up, bank->ready, 0));  // a victim may be an in-flight prefetch
+    }
     bool dma_issued = false, used_staging_up = false, used_staging_stream = false;
     size_t offset = 0;
     size_t read_at = 0;
@@ -881,14 +922,23 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             repacked[0].p[size_t(p)] = m.p; repacked[0].aux[size_t(p)] = m.aux;
         });
     };
-    if (all_loader) {
+    if (all_loader && !gpu_repack) {
         host_idle = true;  // staging_ready for this swapped staging buffer was synchronized above
         repacked.resize(pipeline ? kLoaderLot : early_dma ? 1 : incoming.size());
         if (!pipeline && !early_dma) repack(0, incoming.size());
     }
     try {
     for (size_t in_idx = 0; in_idx < incoming.size(); ++in_idx) {
-        if (pipeline && in_idx % kLoaderLot == 0) {
+        if (gpu_repack) {
+            const int slot_h = int(in_idx & 1u);
+            checked(s.raw_repack.wait_host_slot(slot_h));
+            auto * pool = s.start_repack_pool();
+            if (!pool) throw std::logic_error("mixed cache: repack pool unavailable");
+            pool->run(3, [&](int p) {
+                std::memcpy(s.raw_repack.host[slot_h] + gpu_raw_off[size_t(p)],
+                            incoming[in_idx].payload[p].bytes.data, gpu_raw_bytes[size_t(p)]);
+            });
+        } else if (pipeline && in_idx % kLoaderLot == 0) {
             if (in_idx) {
                 s.swap_staging();
                 if (s.staging_ready) checked(cudaEventSynchronize(s.staging_ready));
@@ -1035,6 +1085,23 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             }
             s.counters.transfer_bytes += total;
             batch_commit.push_back({id, target});
+        } else if (gpu_repack) {
+            const int slot_h = int(in_idx & 1u);
+            dma_issued = true;
+            tqllm_cuda::UdqSplitJob job{};
+            for (int p = 0; p < 3; ++p) {
+                const auto & destination = bank->matrices[p];
+                job.plane[p] = {
+                    s.raw_repack.dev[slot_h] + gpu_raw_off[size_t(p)],
+                    static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p],
+                    static_cast<char *>(const_cast<void *>(destination.aux)) + size_t(target) * bank->aux_stride[p],
+                    gpu_repack_blocks[size_t(p)], gpu_repack_kind[size_t(p)],
+                };
+            }
+            checked(s.raw_repack.submit_slot(slot_h, gpu_raw_slot_bytes, up, job));
+            s.counters.transfer_bytes += gpu_raw_slot_bytes;
+            ++s.counters.loader_miss_lots;
+            batch_commit.push_back({id, target});
         } else if (!repacked.empty()) {
             if (early_dma && in_idx == 0 && half_first) {
                 auto queue_half = [&](int part) {
@@ -1161,6 +1228,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             checked(cudaEventRecord(s.staging_ready, used_staging_up ? up : s.stream));
         }
     }
+    if (gpu_repack) checked(s.raw_repack.join_last(incoming.size(), up));
     if (split && (!scatter.empty() || !direct.empty() || dma_issued || !picked.empty())) {
         if (!s.miss_done) checked(cudaEventCreateWithFlags(&s.miss_done, cudaEventDisableTiming));
         checked(cudaEventRecord(s.miss_done, up)); s.miss_pending = true;
@@ -1168,11 +1236,12 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     } catch (...) {
         for (auto [id, target] : batch_commit) { if (bank->ids[target] == id) bank->ids[target] = -1; if (s.where[id] == target) s.where[id] = -1; }
         // A later read or submission may fail after earlier records started DMA. Drain every submitted stream.
-        if (!s.tier && !pipeline && !early_dma) try { flush_batch(); } catch (...) {}
+        if (!s.tier && !pipeline && !early_dma && !gpu_repack) try { flush_batch(); } catch (...) {}
         if (dma_issued || used_staging_up || !direct.empty() || !picked.empty()) cudaStreamSynchronize(up);
+        if (gpu_repack) s.raw_repack.drain_noexcept();
         if (used_staging_stream || !scatter.empty() || (!split && !direct.empty())) cudaStreamSynchronize(s.stream);
         for (int id : demoted) s.tier->discard(layer, id);
-        if (pipeline || early_dma) {
+        if (pipeline || early_dma || gpu_repack) {
             // run() has finished every repack task even on error; leave the next prepare on the serial path.
             s.repack_pool.reset();
             s.pipeline_loader_misses = false;
@@ -1495,7 +1564,11 @@ int MixedExpertCache::drip_from_loader(size_t budget) {
 void MixedExpertCache::set_loader_drip(bool on) { state_->loader_drip = on; }
 cudaStream_t MixedExpertCache::set_miss_stream(cudaStream_t m) {
     auto & s = *state_;
-    if (!m) { if (s.own_miss) checked(cudaStreamSynchronize(s.own_miss)); s.miss_stream = nullptr; s.bound = nullptr; return nullptr; }
+    if (!m) {
+        if (s.own_miss) checked(cudaStreamSynchronize(s.own_miss));
+        checked(s.raw_repack.sync_split());
+        s.miss_stream = nullptr; s.bound = nullptr; return nullptr;
+    }
     s.bound = m;
     if (!s.own_miss) {
         int least = 0, greatest = 0; checked(cudaDeviceGetStreamPriorityRange(&least, &greatest));
@@ -1877,7 +1950,9 @@ void apply_layer_slots(MixedExpertCache & cache, const std::string & experts_pat
 uint64_t MixedExpertCache::clock() const { return state_->clock; }
 void MixedExpertCache::set_clock(uint64_t c) { state_->clock = c; }
 void MixedExpertCache::clear() {
-    auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.drip_quiesce(); s.active = -1; s.banks.clear(); s.refill_queue.clear();
+    auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.drip_quiesce();
+    checked(s.raw_repack.sync_split());
+    s.active = -1; s.banks.clear(); s.refill_queue.clear();
     std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); s.counters = {}; s.peak = s.clock = 0;
 }
 }

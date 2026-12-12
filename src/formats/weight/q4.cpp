@@ -1200,6 +1200,7 @@ struct UdqLoader final : WeightFormat {
     }
     bool has_load_into() const override { return true; }
     bool has_row_split_load_into() const override { return true; }
+    int gpu_repack_kind() const override { return gguf_type == 19 ? 1 : gguf_type == 16 ? 2 : 0; }
     bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
                    void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
                    Mat & out) const override {

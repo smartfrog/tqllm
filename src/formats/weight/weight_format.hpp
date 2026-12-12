@@ -75,6 +75,9 @@ struct WeightFormat {
     // True when load_into() writes independent row-major halves: two rows/2 calls into half-sized slices
     // of raw/dst_p/dst_aux are byte-identical to one full rows call.
     virtual bool has_row_split_load_into() const { return false; }
+    // Nonzero when the raw GGUF payload can be uploaded directly and split into data/aux planes on device:
+    // 1 = IQ1_S (50 -> 32 + 20 per 256 weights), 2 = IQ2_XXS (66 -> 64 + 4).
+    virtual int gpu_repack_kind() const { return 0; }
     virtual bool load_into(const char * /*raw*/, size_t /*raw_bytes*/, int /*rows*/, int /*cols*/,
                            void * /*dst_p*/, size_t /*dst_bytes*/, void * /*dst_aux*/, size_t /*aux_bytes*/,
                            Mat & /*out*/) const {

@@ -1,5 +1,6 @@
 #include "host_expert_tier.hpp"
 #include "tq3_expert_cache.hpp"
+#include "udq_gpu_repack.cuh"
 #include "device_cap.h"
 #include <algorithm>
 #include <atomic>
@@ -438,6 +439,226 @@ static void run_small_miss_early_dma() {
     check(cudaStreamDestroy(misses));
     check(cudaStreamDestroy(compute));
     std::puts("small-miss early DMA: half+each bitwise parity, fallback, compute fence and fault rollback PASS");
+}
+
+static void run_gpu_repack_pipeline() {
+    constexpr int hidden = 512, ff = 256, slots = 18, experts = 2 * slots, layers = 3;
+    const std::array<std::array<uint32_t, 3>, layers> types{{{19, 19, 19}, {19, 19, 16}, {16, 16, 16}}};
+    std::array<std::array<std::vector<char>, 3>, layers * experts> raw;
+    std::array<size_t, layers> raw_expert_bytes{};
+    std::mt19937 rng(1337);
+    for (int l = 0; l < layers; ++l) {
+        size_t sum = 0;
+        for (int p = 0; p < 3; ++p) {
+            uint64_t block, bytes;
+            require(gguf_block_layout(types[l][p], block, bytes), "missing gpu-repack test layout");
+            sum += size_t(hidden) * size_t(ff) / size_t(block) * size_t(bytes);
+        }
+        raw_expert_bytes[l] = sum;
+        for (int e = 0; e < experts; ++e) for (int p = 0; p < 3; ++p) {
+            uint64_t block, bytes;
+            require(gguf_block_layout(types[l][p], block, bytes), "missing gpu-repack test layout");
+            auto & data = raw[l * experts + e][p];
+            data.resize(size_t(hidden) * size_t(ff) / size_t(block) * size_t(bytes));
+            for (auto & byte : data) byte = char(rng() & 255);
+        }
+    }
+    auto source = [&](int l, int id) {
+        std::array<ExpertPayload, 3> payload;
+        for (int p = 0; p < 3; ++p) {
+            const auto & data = raw[l * experts + id][p];
+            payload[p] = {types[l][p], {data.data(), data.size()}};
+        }
+        return payload;
+    };
+    std::vector<int> first, second;
+    for (int i = 0; i < slots; ++i) { first.push_back(slots - 1 - i); second.push_back(slots + i); }
+
+    cudaStream_t compute, misses;
+    check(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
+    check(cudaStreamCreateWithFlags(&misses, cudaStreamNonBlocking));
+    auto read_bank_async = [&](const MixedExpertCache::BankLayout & bank, char * out) {
+        for (int p = 0; p < 6; ++p) if (const size_t bytes = bank.piece[p] * slots) {
+            check(cudaMemcpyAsync(out, bank.dst[p], bytes, cudaMemcpyDeviceToHost, compute));
+            out += bytes;
+        }
+    };
+
+    std::array<std::vector<int>, layers> ref_init, ref_repl, ref_mix;
+    std::array<std::vector<char>, layers> ref_bytes, ref_mix_bytes;
+    for (bool pipeline : {false, true}) {
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(64) << 20, source, compute);
+        cache.set_miss_stream(misses);
+        cache.set_loader_miss_pipeline(pipeline);
+        for (int l = 0; l < layers; ++l) {
+            const auto init_slots = cache.prepare(l, first);
+            cache.wait_misses();
+            const auto layout = cache.bank_layout(l);
+            size_t bank_bytes = 0;
+            for (size_t piece : layout.piece) bank_bytes += piece * slots;
+            const size_t packed_expert_bytes = bank_bytes / size_t(slots);
+            require(raw_expert_bytes[l] < packed_expert_bytes, "expected raw GGUF bytes smaller than repacked");
+
+            char * readback = nullptr;
+            check(cudaMallocHost(reinterpret_cast<void **>(&readback), 2 * bank_bytes));
+            const uint64_t lots0 = cache.stats().loader_miss_lots;
+            const uint64_t xfer0 = cache.stats().transfer_bytes;
+            // Keep old bank busy on compute so GPU split must wait for bank->released before overwriting slots.
+            check(cudaLaunchHostFunc(compute, [](void *) { std::this_thread::sleep_for(std::chrono::milliseconds(40)); }, nullptr));
+            read_bank_async(layout, readback);
+            const auto repl_slots = cache.prepare(l, second);
+            cache.wait_misses();
+            read_bank_async(layout, readback + bank_bytes);
+            check(cudaStreamSynchronize(compute));
+            const uint64_t xfer_repl = cache.stats().transfer_bytes - xfer0;
+            const uint64_t lots_repl = cache.stats().loader_miss_lots - lots0;
+            const std::vector<char> bytes(readback, readback + 2 * bank_bytes);
+            check(cudaFreeHost(readback));
+
+            if (!pipeline) {
+                ref_init[l] = init_slots;
+                ref_repl[l] = repl_slots;
+                ref_bytes[l] = bytes;
+                require(xfer_repl == uint64_t(slots) * packed_expert_bytes,
+                        "serial path unexpected transfer bytes");
+            } else {
+                require(init_slots == ref_init[l] && repl_slots == ref_repl[l],
+                        "gpu repack changed slot assignments");
+                require(bytes == ref_bytes[l],
+                        "gpu repack changed bank bytes or overwrote bank before release");
+                require(xfer_repl == uint64_t(slots) * raw_expert_bytes[l],
+                        "gpu repack did not transfer exact raw GGUF byte count");
+                require(lots_repl == uint64_t(slots),
+                        "gpu repack unexpected loader_miss_lots count");
+            }
+
+            // Mixed small-miss (n=2 -> early DMA) -> gpu repack (n=5) -> small-miss (n=1) -> gpu repack (n=7)
+            // including back-to-back prepares without intermediate wait_misses.
+            const uint64_t x1 = cache.stats().transfer_bytes;
+            cache.prepare(l, {0, 1});              // 2 misses (early DMA)
+            const uint64_t x2 = cache.stats().transfer_bytes;
+            cache.prepare(l, {2, 3, 4, 5, 6});     // 5 misses (gpu repack)
+            const uint64_t x3 = cache.stats().transfer_bytes;
+            cache.prepare(l, {7});                 // 1 miss (early DMA)
+            const uint64_t x4 = cache.stats().transfer_bytes;
+            const auto mix_slots = cache.prepare(l, {8, 9, 10, 11, 12, 13, 14});  // 7 misses (gpu repack)
+            const uint64_t x5 = cache.stats().transfer_bytes;
+            cache.wait_misses();
+
+            std::vector<char> mix_bytes(bank_bytes, 0);
+            read_bank_async(layout, mix_bytes.data());
+            check(cudaStreamSynchronize(compute));
+            if (!pipeline) {
+                ref_mix[l] = mix_slots;
+                ref_mix_bytes[l] = mix_bytes;
+            } else {
+                require(mix_slots == ref_mix[l], "mixed gpu-repack/early-dma changed slot assignments");
+                require(mix_bytes == ref_mix_bytes[l], "mixed gpu-repack/early-dma bank bytes differ");
+                require(x2 - x1 == 2 * packed_expert_bytes, "n=2 should stay on early-dma packed transfer");
+                require(x3 - x2 == 5 * raw_expert_bytes[l], "n=5 should use gpu-repack raw transfer");
+                require(x4 - x3 == 1 * packed_expert_bytes, "n=1 should stay on early-dma packed transfer");
+                require(x5 - x4 == 7 * raw_expert_bytes[l], "n=7 should use gpu-repack raw transfer");
+            }
+        }
+        cache.set_miss_stream(nullptr);
+        cache.set_miss_stream(misses);
+        cache.clear();
+        cache.prepare_for_compute(0, {0, 1, 2, 3, 4});
+    }
+    check(cudaStreamDestroy(misses));
+    check(cudaStreamDestroy(compute));
+
+    // Direct kernel unit tests: coalesced 128-block uint4 path, <128 tails, 2-byte and 1-byte unaligned fallbacks,
+    // guard bytes, 0-block plane and invalid argument rejection.
+    {
+        cudaStream_t st = nullptr;
+        check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        const std::array<std::array<int, 3>, 3> configs{{{1, 1, 1}, {1, 1, 2}, {2, 2, 2}}};
+        const std::vector<int> block_counts{1, 7, 127, 128, 129, 255, 257};
+        const std::vector<size_t> misaligns{0, 2, 1};
+        constexpr size_t kGuard = 64;
+        for (const auto & kinds : configs) {
+            for (int nb : block_counts) {
+                for (size_t shift : misaligns) {
+                    if (shift != 0 && nb != 7 && nb != 128 && nb != 129) continue;
+                    std::array<std::vector<char>, 3> h_raw, ref_data, ref_aux;
+                    std::array<std::unique_ptr<Device<char>>, 3> d_raw, d_data, d_aux;
+                    tqllm_cuda::UdqSplitJob job{};
+                    for (int p = 0; p < 3; ++p) {
+                        const bool iq1 = (kinds[p] == tqllm_cuda::kUdqGpuRepackIq1S);
+                        const uint32_t gtype = iq1 ? 19u : 16u;
+                        const size_t rb = iq1 ? 50u : 66u;
+                        const size_t db = iq1 ? 32u : 64u;
+                        const size_t ab = iq1 ? 20u : 4u;
+                        const int plane_nb = (p == 2 && nb == 129 && shift == 0) ? 0 : nb;
+                        if (plane_nb == 0) {
+                            job.plane[p] = {nullptr, nullptr, nullptr, 0, kinds[p]};
+                            continue;
+                        }
+                        h_raw[p].resize(size_t(plane_nb) * rb);
+                        for (size_t i = 0; i < h_raw[p].size(); ++i)
+                            h_raw[p][i] = char((i * 53 + size_t(p) * 19 + size_t(plane_nb) * 7 + shift) & 0xff);
+                        ref_data[p].assign(size_t(plane_nb) * db, 0x5a);
+                        ref_aux[p].assign(size_t(plane_nb) * ab, 0x5a);
+                        Mat out{};
+                        require(weight_format(gtype)->load_into(h_raw[p].data(), h_raw[p].size(), plane_nb, 256,
+                                                                ref_data[p].data(), ref_data[p].size(),
+                                                                ref_aux[p].data(), ref_aux[p].size(), out),
+                                "load_into failed in udq_gpu_split unit test");
+
+                        std::vector<char> padded_raw(kGuard + shift + h_raw[p].size() + kGuard, char(0xa5));
+                        std::memcpy(padded_raw.data() + kGuard + shift, h_raw[p].data(), h_raw[p].size());
+                        std::vector<char> padded_data(kGuard + shift + ref_data[p].size() + kGuard, char(0xa5));
+                        std::vector<char> padded_aux(kGuard + shift + ref_aux[p].size() + kGuard, char(0xa5));
+
+                        d_raw[p] = std::make_unique<Device<char>>(padded_raw.size());
+                        d_data[p] = std::make_unique<Device<char>>(padded_data.size());
+                        d_aux[p] = std::make_unique<Device<char>>(padded_aux.size());
+                        d_raw[p]->put(padded_raw);
+                        d_data[p]->put(padded_data);
+                        d_aux[p]->put(padded_aux);
+                        job.plane[p] = {
+                            d_raw[p]->p + kGuard + shift,
+                            d_data[p]->p + kGuard + shift,
+                            d_aux[p]->p + kGuard + shift,
+                            plane_nb,
+                            kinds[p],
+                        };
+                    }
+                    check(tqllm_cuda::udq_gpu_split(job, st));
+                    check(cudaStreamSynchronize(st));
+                    for (int p = 0; p < 3; ++p) {
+                        if (job.plane[p].blocks == 0) continue;
+                        const size_t db = ref_data[p].size(), ab = ref_aux[p].size();
+                        const auto got_data = d_data[p]->get(kGuard + shift + db + kGuard);
+                        const auto got_aux = d_aux[p]->get(kGuard + shift + ab + kGuard);
+                        require(std::memcmp(got_data.data() + kGuard + shift, ref_data[p].data(), db) == 0,
+                                "udq_gpu_split data plane mismatch");
+                        require(std::memcmp(got_aux.data() + kGuard + shift, ref_aux[p].data(), ab) == 0,
+                                "udq_gpu_split aux plane mismatch");
+                        for (size_t i = 0; i < kGuard + shift; ++i)
+                            require(got_data[i] == char(0xa5) && got_aux[i] == char(0xa5), "udq_gpu_split overwrote leading guard");
+                        for (size_t i = 0; i < kGuard; ++i)
+                            require(got_data[kGuard + shift + db + i] == char(0xa5) &&
+                                    got_aux[kGuard + shift + ab + i] == char(0xa5),
+                                    "udq_gpu_split overwrote trailing guard");
+                    }
+                }
+            }
+        }
+        tqllm_cuda::UdqSplitJob bad{};
+        bad.plane[0].blocks = -1;
+        require(tqllm_cuda::udq_gpu_split(bad, st) == cudaErrorInvalidValue, "negative blocks accepted");
+        bad.plane[0] = {nullptr, nullptr, nullptr, 4, tqllm_cuda::kUdqGpuRepackIq1S};
+        require(tqllm_cuda::udq_gpu_split(bad, st) == cudaErrorInvalidValue, "null pointer accepted");
+        char dummy = 0;
+        bad.plane[0] = {&dummy, &dummy, &dummy, 4, tqllm_cuda::kUdqGpuRepackNone};
+        require(tqllm_cuda::udq_gpu_split(bad, st) == cudaErrorInvalidValue, "invalid kind accepted");
+        tqllm_cuda::UdqSplitJob empty{};
+        require(tqllm_cuda::udq_gpu_split(empty, st) == cudaSuccess, "empty job rejected");
+        check(cudaStreamDestroy(st));
+    }
+    std::puts("gpu repack pipeline: IQ1_S/mixed/IQ2_XXS bitwise parity, growth, release wait, tails/alignment and early-dma transitions PASS");
 }
 static void run() {
     // the full-device cases fill a 1 GB device (device_cap.h): on the real one the desktop sharing the card frees memory
@@ -1044,4 +1265,4 @@ static void run() {
     }
     std::puts("mixed IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS + IQ4_NL/Q2_0 banks: cold/warm/grouped/duplicates/per-expert/eviction/budget/clear PASS");
 }
-int main() { try { run_loader_pipeline(); run_small_miss_early_dma(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }
+int main() { try { run_loader_pipeline(); run_small_miss_early_dma(); run_gpu_repack_pipeline(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }
