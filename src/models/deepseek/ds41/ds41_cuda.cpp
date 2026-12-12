@@ -45,8 +45,10 @@ void Ds41Cuda::set_penalties(float repeat, float frequency) {
 void Ds41Cuda::drain_idle() {
     if (unusable) return;
     const auto start = Clock::now();
-    while (drip_refill_quietly(peer_drip_bytes) > 0 &&
+    const size_t budget = current_peer_drip_budget();
+    while (budget > 0 && drip_refill_quietly(budget) > 0 &&
            elapsed_us(start, Clock::now()) < uint64_t(kDs41IdleDrainMs) * 1000) {}
+    fit_host_tier(0);
 }
 
 uint32_t Ds41Cuda::prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample, bool need_logits_on_rank0,
@@ -70,6 +72,7 @@ void Ds41Cuda::validate(const uint32_t *ids, uint32_t pos, size_t n) const {
 
 uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) {
     validate(&id, pos, 1);
+    if (host_tier && !host_tier_fitted_once) fit_host_tier(0);
     first_logits_ready = false;
     if (!prof.on) return forward(&id, int(pos), 1, sample, capture, false, true);
     prof.begin_chunk(cache_stats());
@@ -80,6 +83,11 @@ uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) 
 
 bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     validate(ids.data(), pos, ids.size());
+    {
+        const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
+        const size_t win = use_layer_major(ids.size()) ? std::min<size_t>(ids.size(), size_t(pf_window)) : size_t(chunk);
+        fit_host_tier(win * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
+    }
     first_logits_ready = false;
     prof.begin_request();
     if (use_layer_major(ids.size())) {
@@ -135,6 +143,7 @@ void Ds41Cuda::spec_abort(int) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
         pf_session = Ds41PrefillSession{};
     }
+    shrink_host_rows();
     if (route_trace.on) {
         route_trace.flush();
         route_trace.seed_pending = route_trace.on;
@@ -188,6 +197,10 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         pf_session.cand_stride = pf_session.layer_major ? request_cand_stride(ids.size()) : block_stride;
         pf_session.widx = 0;
         pf_session.start = Clock::now();
+        {
+            const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
+            fit_host_tier(size_t(pf_session.win_cap) * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
+        }
         if (pf_session.layer_major) {
             pf_session.borrow = acquire_prefill_work(pf_session.win_cap, pf_session.cand_stride);
             (void)ensure_prefill_work(pf_session.win_cap, pf_session.cand_stride);
@@ -243,7 +256,10 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     if (first_token_hook) {
         try { first_token_hook(); } catch (...) { hook_error = std::current_exception(); }
     }
-    if (done.layer_major) release_prefill_borrow(done.borrow, /*allow_refill=*/true);
+    if (done.layer_major) {
+        release_prefill_borrow(done.borrow, /*allow_refill=*/true);
+        shrink_host_rows();
+    }
     prefill_done = Clock::now();
     prefill_us = elapsed_us(done.start, prefill_done);
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);

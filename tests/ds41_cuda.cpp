@@ -1090,6 +1090,34 @@ void test_mqa_tc_512() {
     run_tc(20, 9, 19, 14, 24, true, {0, 7, 15, 16, 17});                // non-multiple-of-16 head tail
     run_tc(64, 17, 37, 29, 512, true, {-1, 0, 1, 15, 16, 17, 512, 513}); // clamps + 16-row tile boundaries
     run_tc(64, 13, 29, 4, 16, false, {0, 0, 0});                        // SWA-only growing window
+
+    // Outlier clamping (> 65504 in Q and SWA with zero entries): must produce finite non-NaN output.
+    {
+        constexpr int D = 512, nh = 16, T = 2, win = 4, ring_cap = 8;
+        std::vector<float> h_q(size_t(T) * nh * D, 0.0f), h_s(nh, 0.0f), h_r(size_t(ring_cap) * D, 0.0f);
+        h_q[0] = 80000.0f; h_q[1] = -90000.0f; h_r[0] = 75000.0f; h_r[D] = 0.0f;
+        std::vector<int> h_cnt(T, 0), h_ids(T, 0);
+        float *dq = nullptr, *ds = nullptr, *dr = nullptr, *dout = nullptr;
+        int *dids = nullptr, *dcnt = nullptr;
+        check(cudaMalloc(&dq, h_q.size() * sizeof(float))); check(cudaMalloc(&ds, h_s.size() * sizeof(float)));
+        check(cudaMalloc(&dr, h_r.size() * sizeof(float))); check(cudaMalloc(&dout, h_q.size() * sizeof(float)));
+        check(cudaMalloc(&dids, h_ids.size() * sizeof(int))); check(cudaMalloc(&dcnt, h_cnt.size() * sizeof(int)));
+        check(cudaMemcpy(dq, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(ds, h_s.data(), h_s.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(dr, h_r.data(), h_r.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(dids, h_ids.data(), h_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(dcnt, h_cnt.data(), h_cnt.size() * sizeof(int), cudaMemcpyHostToDevice));
+        const bool ok = tqllm_cuda::ds41_sparse_attn_mqa_tc(
+            dq, ds, dr, nullptr, dids, dcnt, dout, nh, D, win, ring_cap, 2, 0,
+            1.0f / std::sqrt(float(D)), false, T, nullptr, true);
+        check(cudaDeviceSynchronize());
+        std::vector<float> got(h_q.size());
+        check(cudaMemcpy(got.data(), dout, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaFree(dq)); check(cudaFree(ds)); check(cudaFree(dr)); check(cudaFree(dout));
+        check(cudaFree(dids)); check(cudaFree(dcnt));
+        if (!ok) throw std::runtime_error("mqa_tc outlier check did not dispatch");
+        for (float v : got) if (!std::isfinite(v)) throw std::runtime_error("mqa_tc outlier clamp produced NaN/Inf");
+    }
 }
 
 }  // namespace

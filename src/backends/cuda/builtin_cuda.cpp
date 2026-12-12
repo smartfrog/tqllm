@@ -9,6 +9,7 @@
 #include "cuda_engines.hpp"
 #include "ds41_cuda.hpp"
 #include "ds41_split.hpp"
+#include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "hf_folder.hpp"
 #include "fitq_file.hpp"
@@ -86,6 +87,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     Ds41Config ds_cfg;
     LayerRange ds_range{};
     size_t expert_bytes = 0;
+    size_t shared_host_avail = 0;
     {
         std::vector<uint64_t> cost; uint64_t fixed = 0;
         std::function<bool(uint32_t)> clean_cut;
@@ -94,13 +96,24 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             ds_cfg = ds41_parse_config(*ds);
             ds41_validate_schema(*ds, ds_cfg);
             check_ds41_split(*comm, *ds, ds_cfg, c, o, margin);
-            fixed = std::max(uint64_t(2) << 30, margin) + ds->tensors.at("output.weight").bytes;
-            const uint64_t my_budget = fr > fixed ? uint64_t(fr) - fixed : 0;
-            std::vector<uint64_t> all_budgets(static_cast<size_t>(comm->world()), 0);
-            comm->ctl_all_gather(&my_budget, all_budgets.data(), sizeof my_budget);
+            const uint64_t base_fixed = std::max(uint64_t(2) << 30, margin);
+            const uint64_t head_bytes = ds->tensors.at("output.weight").bytes;
+            fixed = base_fixed + head_bytes;
+            const uint64_t my_fixed = base_fixed + (comm->rank() == comm->world() - 1 ? head_bytes : 0);
+            const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0;
+            const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
+            struct SplitInit { uint64_t vram_budget, host_avail; };
+            const SplitInit mine{my_budget, my_host_avail};
+            std::vector<SplitInit> all_init(static_cast<size_t>(comm->world()));
+            comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
             uint64_t total_budget = 0;
-            for (uint64_t b : all_budgets) total_budget += b;
-            cost = ds41_split_costs(*ds, ds_cfg, c, total_budget);
+            uint64_t min_host_avail = my_host_avail;
+            for (const auto &r : all_init) {
+                total_budget += r.vram_budget;
+                if (r.host_avail && (!min_host_avail || r.host_avail < min_host_avail)) min_host_avail = r.host_avail;
+            }
+            shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
+            cost = ds41_split_costs(*ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
             clean_cut = [&](uint32_t cut) { return ds41_cut(ds_cfg, int(cut)).clean(); };
         } else {
             qwen35_split_costs(m, c, slots, o, cost, fixed);
@@ -111,11 +124,12 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     }
     auto load = [&](uint32_t ctx) {
         return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes,
-                                     ds41_prompt_reuse(o))
+                                     ds41_prompt_reuse(o), shared_host_avail)
                   : make_qwen35_split_engine(m, t, ctx, slots, o, comm);
     };
     auto sync_ds41_window = [&](Engine &e) {
         if (!ds) return;
+        ds41_fit_host_tier(e);
         const int32_t local_win = ds41_prefill_window(e);
         std::vector<int32_t> all(static_cast<size_t>(comm->world()), 0);
         comm->ctl_all_gather(&local_win, all.data(), sizeof local_win);
@@ -198,7 +212,11 @@ void register_builtin_engines() {
                          const uint32_t layers = cfg.n_layer;
                          const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
                          const bool reuse = ds41_prompt_reuse(o);
-                         if (!o.fit) return make_ds41_engine(g, cfg, c, {0, layers}, {}, 0, true, margin, nullptr, reuse);
+                         if (!o.fit) {
+                             auto e = make_ds41_engine(g, cfg, c, {0, layers}, {}, 0, true, margin, nullptr, reuse);
+                             ds41_fit_host_tier(*e);
+                             return e;
+                         }
                          SplitFit fit(c, o.fit_min_ctx, margin);
                          for (uint32_t ctx = c;;) {
                              size_t planned_exp = 0;
@@ -214,6 +232,7 @@ void register_builtin_engines() {
                                      e->note = "to fit DeepSeek-V4.1 context " + std::to_string(c) + ": context " + std::to_string(ctx);
                                      std::fprintf(stderr, "tqserve: fit: %s (choose yourself with a smaller --context)\n", e->note.c_str());
                                  }
+                                 ds41_fit_host_tier(*e);
                                  return e;
                              }
                              e.reset();

@@ -17,13 +17,18 @@ constexpr int kTcMaxIds = 512;
 
 #if !TQLLM_SM70_PATH
 
-// Split an FP32 pair into hi + residual FP16 halves (~22-bit mantissa precision).
-// The finiteness check prevents NaN residuals when an input overflows FP16 (> 65504); hi remains +/-Inf.
+// Clamp finite values to the FP16 representable range so outlier inputs never convert to +/-Inf
+// and trigger Inf * 0 -> NaN in Tensor Core MMA. Preserves non-finite sentinels if already present.
+__device__ __forceinline__ float clamp_h16(float x) {
+    return isfinite(x) ? fminf(fmaxf(x, -65504.0f), 65504.0f) : x;
+}
+
+// Split an FP32 pair into hi + residual FP16 halves (~22-bit mantissa precision, finite up to +/-131008).
 __device__ __forceinline__ void split_f32_to_h2(float a, float b, uint32_t & hi, uint32_t & lo) {
-    const __half2 h = __floats2half2_rn(a, b);
+    const __half2 h = __floats2half2_rn(clamp_h16(a), clamp_h16(b));
     const float2 hf = __half22float2(h);
-    const float ra = isfinite(hf.x) ? (a - hf.x) : 0.0f;
-    const float rb = isfinite(hf.y) ? (b - hf.y) : 0.0f;
+    const float ra = isfinite(a) && isfinite(hf.x) ? clamp_h16(a - hf.x) : 0.0f;
+    const float rb = isfinite(b) && isfinite(hf.y) ? clamp_h16(b - hf.y) : 0.0f;
     const __half2 l = __floats2half2_rn(ra, rb);
     hi = *reinterpret_cast<const uint32_t *>(&h);
     lo = *reinterpret_cast<const uint32_t *>(&l);
@@ -121,7 +126,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
     // Duplicate 16-entry E2M1 FP16 bit LUT in both half-warps (lane & 15) so width-16 shuffles
     // remain converged on partial tiles and SWA/CKV seams where one half-warp takes another branch.
     uint32_t e2m1_lut = 0u;
-    if constexpr (CKV_FP4) {
+    {
         const uint32_t m = lane & 7u;
         const uint32_t mag = m <= 1u ? (m ? 0x3800u : 0u) : (0x3800u + (m << 9));
         e2m1_lut = ((lane & 8u) << 12) | mag;
@@ -151,8 +156,8 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float4 f = src[i];
-                    dst[2 * i] = __floats2half2_rn(f.x, f.y);
-                    dst[2 * i + 1] = __floats2half2_rn(f.z, f.w);
+                    dst[2 * i] = __floats2half2_rn(clamp_h16(f.x), clamp_h16(f.y));
+                    dst[2 * i + 1] = __floats2half2_rn(clamp_h16(f.z), clamp_h16(f.w));
                 }
             } else {
                 const int cid = ids_s[k_idx - n_swa];
@@ -309,10 +314,9 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
 #endif
 }
 
-// Dual-FP16 residual-split Tensor Core Split-K FlashDecoding kernel for T == 1, D == 512.
+// Dual-FP16 residual-split Tensor Core Split-K FlashDecoding kernel for T == 1, D == 512, compact FP4 CKV.
 // Writes un-normalized partial accumulators and (m, den) for k_sparse_attn_mqa_reduce.
-template <bool CKV_FP4>
-__global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split(
+__global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
         const float * __restrict__ q, const float * __restrict__ sinks,
         const float * __restrict__ swa_ring, const void * __restrict__ ckv_cache,
         const int * __restrict__ topk_ids, const int * __restrict__ topk_counts,
@@ -394,7 +398,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split(
     }
 
     uint32_t e2m1_lut = 0u;
-    if constexpr (CKV_FP4) {
+    {
         const uint32_t m = lane & 7u;
         const uint32_t mag = m <= 1u ? (m ? 0x3800u : 0u) : (0x3800u + (m << 9));
         e2m1_lut = ((lane & 8u) << 12) | mag;
@@ -422,42 +426,30 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split(
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float4 f = src[i];
-                    dst[2 * i] = __floats2half2_rn(f.x, f.y);
-                    dst[2 * i + 1] = __floats2half2_rn(f.z, f.w);
+                    dst[2 * i] = __floats2half2_rn(clamp_h16(f.x), clamp_h16(f.y));
+                    dst[2 * i + 1] = __floats2half2_rn(clamp_h16(f.z), clamp_h16(f.w));
                 }
             } else {
                 const int cid = __ldg(topk_ids + (k_idx - n_swa));
-                if constexpr (CKV_FP4) {
-                    const unsigned half_mask = 0xffffu << (lane & 16);
-                    const uint8_t * row_ptr = static_cast<const uint8_t *>(ckv_cache) + size_t(cid) * kCkvFp4RowBytes;
-                    const uint4 nib4 = reinterpret_cast<const uint4 *>(row_ptr)[c_blk];
-                    const uint16_t sc2 = reinterpret_cast<const uint16_t *>(row_ptr + 256u)[c_blk];
-                    const __half2 sc0 = __half2half2(decode_e4m3_pos_h(sc2));
-                    const __half2 sc1 = __half2half2(decode_e4m3_pos_h(sc2 >> 8));
-                    const uint32_t words[4] = {nib4.x, nib4.y, nib4.z, nib4.w};
-                    __half2 * dst = reinterpret_cast<__half2 *>(&kv_s[r_load][col0]);
+                const unsigned half_mask = 0xffffu << (lane & 16);
+                const uint8_t * row_ptr = static_cast<const uint8_t *>(ckv_cache) + size_t(cid) * kCkvFp4RowBytes;
+                const uint4 nib4 = reinterpret_cast<const uint4 *>(row_ptr)[c_blk];
+                const uint16_t sc2 = reinterpret_cast<const uint16_t *>(row_ptr + 256u)[c_blk];
+                const __half2 sc0 = __half2half2(decode_e4m3_pos_h(sc2));
+                const __half2 sc1 = __half2half2(decode_e4m3_pos_h(sc2 >> 8));
+                const uint32_t words[4] = {nib4.x, nib4.y, nib4.z, nib4.w};
+                __half2 * dst = reinterpret_cast<__half2 *>(&kv_s[r_load][col0]);
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const __half2 sc = (w < 2) ? sc0 : sc1;
+                    const uint32_t v = words[w];
                     #pragma unroll
-                    for (int w = 0; w < 4; ++w) {
-                        const __half2 sc = (w < 2) ? sc0 : sc1;
-                        const uint32_t v = words[w];
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const uint32_t byte = (v >> (j * 8)) & 0xffu;
-                            const uint32_t h0_b = __shfl_sync(half_mask, e2m1_lut, int(byte & 0xfu), 16);
-                            const uint32_t h1_b = __shfl_sync(half_mask, e2m1_lut, int((byte >> 4) & 0xfu), 16);
-                            const uint32_t packed = h0_b | (h1_b << 16);
-                            dst[w * 4 + j] = __hmul2(*reinterpret_cast<const __half2 *>(&packed), sc);
-                        }
-                    }
-                } else {
-                    const float4 * src = reinterpret_cast<const float4 *>(
-                        static_cast<const float *>(ckv_cache) + size_t(cid) * kTcDim + col0);
-                    __half2 * dst = reinterpret_cast<__half2 *>(&kv_s[r_load][col0]);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const float4 f = src[i];
-                        dst[2 * i] = __floats2half2_rn(f.x, f.y);
-                        dst[2 * i + 1] = __floats2half2_rn(f.z, f.w);
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t byte = (v >> (j * 8)) & 0xffu;
+                        const uint32_t h0_b = __shfl_sync(half_mask, e2m1_lut, int(byte & 0xfu), 16);
+                        const uint32_t h1_b = __shfl_sync(half_mask, e2m1_lut, int((byte >> 4) & 0xfu), 16);
+                        const uint32_t packed = h0_b | (h1_b << 16);
+                        dst[w * 4 + j] = __hmul2(*reinterpret_cast<const __half2 *>(&packed), sc);
                     }
                 }
             }
@@ -592,20 +584,14 @@ bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const f
                                    float scale, bool has_ckv, int split_k, cudaStream_t s, bool ckv_fp4) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
-    if (D != kTcDim || nh < kTcHeads || split_k < 2 || split_k > 32 || pos0 < 0 ||
+    if (!ckv_fp4 || D != kTcDim || nh < kTcHeads || split_k < 2 || split_k > 32 || pos0 < 0 ||
         win <= 0 || ring_cap < win || ring_cap > INT_MAX / 2 || max_topk < 0 ||
         !aligned16 || !tqllm::has_mma_m16n8())
         return false;
     const dim3 grid(unsigned((nh + kTcHeads - 1) / kTcHeads), unsigned(split_k));
-    if (ckv_fp4) {
-        k_mqa_tc_512_split<true><<<grid, 256, 0, s>>>(
-            q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
-            nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap, split_k);
-    } else {
-        k_mqa_tc_512_split<false><<<grid, 256, 0, s>>>(
-            q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
-            nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap, split_k);
-    }
+    k_mqa_tc_512_split_fp4<<<grid, 256, 0, s>>>(
+        q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,
+        nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap, split_k);
     return true;
 }
 

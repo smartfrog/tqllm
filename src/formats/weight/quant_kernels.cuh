@@ -36,6 +36,8 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
 // row tiles per CTA of the dedup launches for one u4h format (same bits for every value): paired gate / up 1 or 2,
 // single 1, 2 or 4; 0 keeps the default (paired 1, single 2)
 void set_dedup_mt(int fmt, int paired_mt, int single_mt);
+// row tiles per CTA of k_expert_matvec / k_expert_matvec2 for one format (1 or 2; 0 keeps default 1). Opt-in per engine.
+void set_expert_mt(int fmt, int mt);
 // Layer-major prefill experts (src/experts/mmq_experts.cu): llama.cpp's MMQ on our expert banks. gate / act on the up
 // projection fuse the SwiGLU into its epilogue (act = half silu(gate) * up, nothing stored in y). Activations quantised to q8_1 tiles once per
 // input row (mmq_quantize_act: rows 0..rows-1; _rows: a pass's groups only); the GEMM reads slot z's columns

@@ -218,7 +218,11 @@ struct MixedExpertCache::State {
     // every cache call opens an epoch; one event at a time tracks how far the copy stream got
     void tier_epoch() {
         if (!tier) return;
-        if (tier_ev_pending) {
+        if (drip_flying && drip_done) {
+            const cudaError_t dq = cudaEventQuery(drip_done);
+            if (dq != cudaErrorNotReady) { checked(dq); drip_flying = false; drip_unmark(); }
+        }
+        if (tier_ev_pending && !drip_flying) {
             const cudaError_t q = cudaEventQuery(tier_ev);
             if (q != cudaErrorNotReady) { checked(q); tier->complete(tier_ev_mark + 1); tier_ev_pending = false; }
         }
@@ -942,7 +946,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     std::vector<uint8_t> protected_slots; bool use_prob_lru = false; ExpertHeatPolicy::LayerSnapshot policy_snap;
     if (use_adaptive && !temporary_slots) {
         if (prefill_lot) { if (protect_scan) s.policy.mark_top_slots(layer, bank->ids, bank->ages, std::max(0, bank->cap - ExpertHeatPolicy::scan_slots_for(bank->cap)), protected_slots); }
-        else { policy_snap = s.policy.save_layer(layer); s.policy.prepare_decode(layer, bank->cap, bank->ids, bank->ages, missing, protected_slots, use_prob_lru); }
+        else { policy_snap = s.policy.save_layer(layer); s.policy.prepare_decode(layer, bank->cap, bank->ids, bank->ages, missing, protected_slots, use_prob_lru, int(needed.size())); }
     }
     try {
     for (size_t in_idx = 0; in_idx < incoming.size(); ++in_idx) {
@@ -1427,14 +1431,15 @@ bool MixedExpertCache::refill_queued() const { return !state_->refill_queue.empt
 int MixedExpertCache::drip_refill(size_t budget) {
     auto & s = *state_;
     if (s.refill_queue.empty()) return 0;
-    if ((!s.prepacked || s.tier) && s.loader_drip) return drip_from_loader(budget);
-    if (!s.prepacked || !s.registered || s.tier) { s.refill_queue.clear(); return 0; }  // pageable pack or tiered source: misses only
+    if (!s.prepacked && !s.tier && s.loader_drip) return drip_from_loader(budget);
+    if (!s.prepacked || !s.registered || (s.tier && !s.loader_drip)) { s.refill_queue.clear(); return 0; }
     if (s.drip_flying) {
         const cudaError_t q = cudaEventQuery(s.drip_done);
         if (q == cudaErrorNotReady) return 0;
         checked(q); s.drip_flying = false;
     }
     s.drip_unmark();
+    if (s.tier) s.tier_epoch();
     if (!s.drip) {
         int least = 0, greatest = 0; checked(cudaDeviceGetStreamPriorityRange(&least, &greatest));
         checked(cudaStreamCreateWithPriority(&s.drip, cudaStreamNonBlocking, least));
@@ -1454,67 +1459,58 @@ int MixedExpertCache::drip_refill(size_t budget) {
         State & s; int & issued; bool & recorded;
         ~DripFinish() { if (issued && !recorded) { (void) cudaEventRecord(s.drip_done, s.drip); s.drip_flying = true; } }
     } drip_finish{s, issued, recorded};
-    std::vector<void *> batch_dst;
-    std::vector<const void *> batch_src;
-    std::vector<size_t> batch_bytes;
+    std::vector<void *> batch_dst; std::vector<const void *> batch_src; std::vector<size_t> batch_bytes;
     struct Planned { int slot, id; const char * src; };
     std::vector<Planned> planned;
     for (auto it = s.refill_queue.begin(); it != s.refill_queue.end() && used < budget;) {
         const int layer = it->first; auto & q = it->second;
         const auto b = s.banks.find(layer);
         State::Bank * bank = b == s.banks.end() ? nullptr : b->second.get();
-        planned.clear();
-        size_t qi = 0;
-        bool exhausted = false;
+        planned.clear(); size_t qi = 0; bool exhausted = false;
         if (bank) {
-            size_t plan_used = used;
-            const size_t exp_bytes = State::expert_bytes(*bank);
-            int next_slot = 0;
+            size_t plan_used = used; const size_t exp_bytes = State::expert_bytes(*bank); int next_slot = 0;
             while (planned.size() < quota && plan_used < budget) {
                 int slot = -1;
                 while (next_slot < bank->cap) {
                     if (bank->ids[size_t(next_slot)] < 0) { slot = next_slot++; break; }
                     ++next_slot;
                 }
-                while (qi < q.size() &&
-                       (std::find(bank->ids.begin(), bank->ids.end(), q[qi]) != bank->ids.end() ||
-                        std::any_of(planned.begin(), planned.end(), [&](const Planned & p) { return p.id == q[qi]; })))
+                if (slot < 0) { exhausted = true; break; }
+                const char * src = nullptr;
+                while (qi < q.size()) {
+                    if (std::find(bank->ids.begin(), bank->ids.end(), q[qi]) == bank->ids.end() &&
+                        std::none_of(planned.begin(), planned.end(), [&](const Planned & p) { return p.id == q[qi]; })) {
+                        src = s.prepacked(layer, q[qi]);
+                        if (src || !s.tier) break;
+                    }
                     ++qi;
-                const char * src = slot >= 0 && qi < q.size() ? s.prepacked(layer, q[qi]) : nullptr;
+                }
                 if (!src) { exhausted = true; break; }  // no empty slot or nothing left
                 s.validate_prepacked(*bank, src);
-                planned.push_back({slot, q[qi], src});
-                plan_used += exp_bytes;
-                ++qi;
+                planned.push_back({slot, q[qi], src}); plan_used += exp_bytes; ++qi;
             }
         }
-        if (exhausted) q.clear();
-        else if (qi > 0) q.erase(q.begin(), q.begin() + ptrdiff_t(qi));
-        int here = 0;
-        batch_dst.clear(); batch_src.clear(); batch_bytes.clear();
+        if (exhausted) q.clear(); else if (qi > 0) q.erase(q.begin(), q.begin() + ptrdiff_t(qi));
+        int here = 0; batch_dst.clear(); batch_src.clear(); batch_bytes.clear();
         for (const auto & item : planned) {
-            const int slot = item.slot, id = item.id;
-            const char * src = item.src;
+            const int slot = item.slot, id = item.id; const char * src = item.src;
             if (!here && bank->used && bank->released) checked(cudaStreamWaitEvent(s.drip, bank->released, 0));
             if (!here && bank->pending && bank->ready) checked(cudaStreamWaitEvent(s.drip, bank->ready, 0));
             size_t off = 0;
             for (int p = 0; p < 3; ++p) {
                 const auto & d = bank->matrices[p];
                 batch_dst.push_back(static_cast<char *>(const_cast<void *>(d.p)) + size_t(slot) * bank->stride[p]);
-                batch_src.push_back(src + off);
-                batch_bytes.push_back(bank->stride[p]);
-                off += bank->stride[p];
+                batch_src.push_back(src + off); batch_bytes.push_back(bank->stride[p]); off += bank->stride[p];
                 if (bank->aux_stride[p]) {
                     batch_dst.push_back(static_cast<char *>(const_cast<void *>(d.aux)) + size_t(slot) * bank->aux_stride[p]);
-                    batch_src.push_back(src + off);
-                    batch_bytes.push_back(bank->aux_stride[p]);
-                    off += bank->aux_stride[p];
+                    batch_src.push_back(src + off); batch_bytes.push_back(bank->aux_stride[p]); off += bank->aux_stride[p];
                 }
             }
             // age 0: a queued expert the answer does not route to is the first victim, never one it uses
             bank->ids[size_t(slot)] = id; bank->ages[size_t(slot)] = 0;
             if (s.drip_slots) { bank->dripping[size_t(slot)] = 1; s.drip_marked.push_back({layer, slot}); }
             else bank->inflight[size_t(slot)] = 1;
+            if (s.tier) s.tier->release(layer, id);
             s.counters.transfer_bytes += off; s.counters.pf_copy_bytes += off; ++s.prefetch_count;
             used += off; ++issued; ++here;
         }
@@ -1684,7 +1680,7 @@ uint64_t MixedExpertCache::prefetched() const { return state_->prefetch_count; }
 uint64_t MixedExpertCache::prefetch_used() const { return state_->prefetch_used; }
 void MixedExpertCache::set_prepacked(Prepacked p, bool registered) { state_->prepacked = std::move(p); state_->registered = registered; }
 void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool copy_back) {
-    auto & s = *state_;
+    auto & s = *state_; s.drip_quiesce(); s.tier_ev_pending = false;
     if (tier) { s.prepacked = [tier](int layer, int id) -> const char * { return tier->find(layer, id); }; s.registered = true; }
     else { s.prepacked = nullptr; s.registered = false; }
     s.tier = tier; s.tier_prefetch = prefetch; s.tier_copy_back = copy_back;

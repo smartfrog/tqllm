@@ -30,12 +30,12 @@ struct ExpertHeatPolicy {
     static constexpr int kScanSlots = 16;
     static constexpr int kProbationSlots = 6;
 
-    // Scale scan and probation windows proportionally on smaller banks (12-16 GB GPUs) while keeping
-    // kScanSlots (16) and kProbationSlots (6) on 24 GB+ banks (cap >= 128 / >= 96).
+    // Scale scan and probation windows proportionally to bank capacity (no upper cap on scan_slots
+    // so 48/80 GB wide banks do not fragment into tiny 8-expert lots; 128-slot banks keep 16 / 6).
     static constexpr int scan_slots_for(int cap) noexcept {
         if (cap <= 8) return 0;
         const int s = cap / 8;
-        return s < 4 ? 4 : (s > kScanSlots ? kScanSlots : s);
+        return s < 4 ? 4 : s;
     }
     static constexpr int probation_slots_for(int cap) noexcept {
         if (cap <= 8) return 0;
@@ -154,7 +154,7 @@ struct ExpertHeatPolicy {
             for (size_t i = 0; i < k_long; ++i) in_long[size_t(long_top[i])] = 1;
             int ov_cnt = 0;
             for (size_t i = 0; i < k_tail; ++i) ov_cnt += in_long[size_t(tail_top[i])];
-            const float ov = float(ov_cnt) / float(cap);
+            const float ov = float(ov_cnt) / float(std::max<size_t>(1, k_tail));
             if (ov >= kPfOverlapThresh) {
                 w_long[size_t(layer)] = std::min(0.92f, w_long[size_t(layer)] + 0.35f);
                 decay_layer(layer, kShortDecay, kPfLongDecay);
@@ -210,7 +210,7 @@ struct ExpertHeatPolicy {
 
     void prepare_decode(int layer, int cap, const std::vector<int> & slot_ids,
                         const std::vector<uint64_t> & slot_ages, const std::vector<int> & missing,
-                        std::vector<uint8_t> & protected_slots, bool & use_prob_lru) {
+                        std::vector<uint8_t> & protected_slots, bool & use_prob_lru, int top_k = 6) {
         protected_slots.assign(slot_ids.size(), 0);
         use_prob_lru = false;
         const size_t base = size_t(layer) * size_t(experts);
@@ -226,7 +226,8 @@ struct ExpertHeatPolicy {
                 else
                     w_long[size_t(layer)] = std::max(0.0f, w_long[size_t(layer)] - 0.04f);
             }
-            decay_layer(layer, kShortDecay, missing.size() >= 3 ? kLongBurstDecay : kLongDecay);
+            const size_t burst = size_t(std::max(2, top_k / 2));
+            decay_layer(layer, kShortDecay, missing.size() >= burst ? kLongBurstDecay : kLongDecay);
             const int eff_prob = probation_slots_for(cap);
             if (eff_prob > 0) {
                 mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);

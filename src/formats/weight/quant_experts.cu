@@ -18,6 +18,15 @@ __global__ void tile_rows_k(const char * src, char * dst, int rows, int nb, int 
 } // namespace
 
 namespace tqllm_cuda {
+// Opt-in row tiles per CTA for k_expert_matvec / k_expert_matvec2 (default 1: non-DS41 engines unchanged).
+static int g_expert_mt[32] = {};
+static int expert_mt(int fmt) { return (fmt >= 0 && fmt < 32 && g_expert_mt[fmt] == 2) ? 2 : 1; }
+void set_expert_mt(int fmt, int mt) {
+    if (fmt < 0 || fmt >= 32) return;
+    if (mt != 0 && mt != 1 && mt != 2) throw std::invalid_argument("set_expert_mt: mt must be 0, 1, or 2");
+    g_expert_mt[fmt] = mt;
+}
+
 void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
                      __nv_bfloat16 * y, int rows, int cols, const int * ids, int n, int topk,
                      bool per_expert_input, cudaStream_t stream) {
@@ -37,7 +46,7 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
         w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input)
 #define TQ_KEXP(F) (cols <= 256 ? TQ_KEXP_NW(F, 2) : cols <= 512 ? TQ_KEXP_NW(F, 4) : TQ_KEXP_NW(F, 8))
 #define TQ_KEXP_MT2(F) do { \
-    if (cols > 512 && (rows % 32) == 0) { \
+    if (expert_mt(F) == 2 && cols > 512 && (rows % 32) == 0) { \
         const dim3 grid2(unsigned(rows / 32), unsigned(n * topk)); \
         u4h_matvec_k<1, __nv_bfloat16, 2, F, 0, true, 1, false, 8><<<grid2, 256, 0, stream>>>( \
             w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input); \
@@ -185,7 +194,7 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
     const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
 #define TQ_PAIR(F) u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 1, nullptr, 0, ids, topk, false, wb, sb, yb)
 #define TQ_PAIR_MT2(F) do { \
-    if ((rows % 32) == 0) { \
+    if (expert_mt(F) == 2 && (rows % 32) == 0) { \
         const dim3 grid2(unsigned(rows / 32), unsigned(n * topk), 2u); \
         u4h_matvec_k<1, __nv_bfloat16, 2, F, 0, true><<<grid2, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 1, nullptr, 0, ids, topk, false, wb, sb, yb); \
     } else { TQ_PAIR(F); } \

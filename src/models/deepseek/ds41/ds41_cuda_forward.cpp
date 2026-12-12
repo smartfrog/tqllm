@@ -429,7 +429,7 @@ void Ds41Cuda::attention_at(const Ds41Layer &w, int layer, int pos, int n,
     const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
     ds41_sparse_attn(q, w.sinks, ring, comp, tk_ids, tk_counts, attended, heads, D, cfg.sliding_window,
                      ring_rows, pos, cfg.indexer_top_k, 1.f / std::sqrt(float(D)), source >= 0, n, s(),
-                     n == 1 ? attn_split_buf : nullptr, n == 1 ? kDs41AttnSplits : 0, compact_ckv);
+                     n == 1 ? attn_split_buf : nullptr, n == 1 ? attn_splits : 0, compact_ckv);
     attention_output_at(w, freq, pos, n, attended, o_mid, group_input, group_output, y);
 }
 
@@ -562,7 +562,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
                                       cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
             auto project_assignments = [&](int offset, int count) {
                 const int *slot_ids = expert_ids + offset;
-                if (g.fmt && g.fmt == u.fmt && g.fmt->has_expert_matvec2()) {
+                if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
                     g.fmt->expert_matvec2(g, u, expert_input, gate_b, up_b, F, slot_ids, 1, count, s());
                 } else {
                     g.fmt->expert_matvec(g, expert_input, gate_b, F, slot_ids, 1, count, false, s());
@@ -584,7 +584,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
                                       cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
             if (n_miss > 0) bank->wait_misses();
             lap(Ds41Prof::load);
-            if (g.fmt && g.fmt == u.fmt && g.fmt->has_expert_matvec2()) {
+            if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
                 g.fmt->expert_matvec2(g, u, expert_input, gate_b, up_b, F, expert_ids, 1, K, s());
             } else {
                 g.fmt->expert_matvec(g, expert_input, gate_b, F, expert_ids, 1, K, false, s());
@@ -782,8 +782,13 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
         } else {
             gate.follow();
             // Hide background refill of borrowed banks behind the upstream rank's forward pass during decode.
-            if (decode) drip_refill_quietly(peer_drip_bytes);
+            const auto t_wait0 = std::chrono::steady_clock::now();
+            if (decode) drip_refill_quietly(current_peer_drip_budget());
             relay(incoming, false, pos, n);
+            if (decode) {
+                const double dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_wait0).count();
+                if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+            }
             lap(Ds41Prof::relay_wait);
         }
         std::vector<int64_t> hashes;
@@ -831,11 +836,13 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             }
         }
         gate.commit();
+        auto t_post_relay = std::chrono::steady_clock::time_point{};
         if (hi < cfg.n_layer) {
             relay(outgoing, true, pos, n);
             lap(Ds41Prof::relay_send);
+            t_post_relay = std::chrono::steady_clock::now();
             // Downstream rank is now running its layers; refill empty slots of borrowed banks in parallel.
-            if (decode) drip_refill_quietly(peer_drip_bytes);
+            if (decode) drip_refill_quietly(current_peer_drip_budget());
         }
         uint32_t next = 0;
         if (hi == cfg.n_layer && (sample || capture)) {
@@ -846,7 +853,13 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                            "capturing normalized head input");
             if (sample) project(head.mat, x, scores, 1);
         }
-        if (sample) next = pick_next_token(uint32_t(pos + n), need_logits_on_rank0, client);
+        if (sample) {
+            next = pick_next_token(uint32_t(pos + n), need_logits_on_rank0, client);
+            if (decode && hi < cfg.n_layer) {
+                const double dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_post_relay).count();
+                if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+            }
+        }
         synchronize();
         lap(Ds41Prof::head);
         if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
@@ -922,7 +935,8 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     w->weights = w->alloc(size_t(win_cap) * K);
     w->topk_ids = w->alloc<int>(size_t(win_cap) * cfg.indexer_top_k);
     w->topk_counts = w->alloc<int>(size_t(win_cap));
-    w->cand_bytes = cand_stride ? size_t(win_cap) * size_t(cand_stride) : 0;
+    const int alloc_cand = ds41_alloc_candidate_stride(block_stride, cand_stride);
+    w->cand_bytes = alloc_cand ? size_t(win_cap) * size_t(alloc_cand) : 0;
     w->cand = w->cand_bytes ? w->alloc<uint8_t>(w->cand_bytes) : nullptr;
     w->batch_xh = w->alloc<__half>(size_t(w->batch_cap) * H);
     const size_t bg_b = (size_t(w->batch_cap) * F * sizeof(__nv_bfloat16) + 255u) & ~size_t(255u);
@@ -969,7 +983,8 @@ Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride) {
     for (int l = 0; l < int(local.size()); ++l) bank->queue_refill(l, {});  // a new prompt supersedes the last refill
 
     if (pf_work && !prefill_work_fits(win_cap, cand_stride)) pf_work.reset();
-    const size_t need_work = prefill_work_fits(win_cap, cand_stride) ? 0 : work_bytes_for(win_cap, cand_stride);
+    const int alloc_cand = ds41_alloc_candidate_stride(block_stride, cand_stride);
+    const size_t need_work = prefill_work_fits(win_cap, cand_stride) ? 0 : work_bytes_for(win_cap, alloc_cand);
     std::vector<size_t> planned_bytes(local.size(), 0);
     std::vector<uint8_t> built(local.size(), 0);
     size_t unbuilt_bytes = 0, max_temp_bank = 0;
@@ -1074,9 +1089,20 @@ void Ds41Cuda::fail_prefill_setup(Ds41PrefillBorrow &borrow) {
 // Refill of lent banks while this rank waits: a failure (out of memory, an unreadable shard) drops the rest of the queue
 // and leaves those experts to their misses; it never fails the token or the split.
 int Ds41Cuda::drip_refill_quietly(size_t budget) {
-    if (!bank || !bank->refill_queued()) return 0;
+    if (!bank || !bank->refill_queued() || !budget) return 0;
     try {
-        return bank->drip_refill(budget);
+        const uint64_t bytes_before = bank->stats().pf_copy_bytes;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int n = bank->drip_refill(budget);
+        if (!host_tier_enabled_in_bank && n > 0) {
+            const double dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            const uint64_t moved = bank->stats().pf_copy_bytes - bytes_before;
+            if (moved > 0 && dt_us > 10.0) {
+                const double rate = double(moved) / dt_us;
+                drip_bw_bpus = drip_bw_bpus > 0.0 ? (0.75 * drip_bw_bpus + 0.25 * rate) : rate;
+            }
+        }
+        return n;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "deepseek41: bank refill stopped: %s\n", e.what());
         for (int l = 0; l < int(local.size()); ++l) bank->queue_refill(l, {});
@@ -1095,8 +1121,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                               Ds41PrefillBorrow &borrow) {
     const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used, E = cfg.n_experts;
     const int D = cfg.head_dim, heads = cfg.n_heads;
-    const int req_win = std::min(int(full_total - cached), pf_window);
-    const int attn_chunk = std::min(pf.attn_chunk, ds41_prefill_attn_chunk(work_shape(), std::max(n, req_win)));
+    const int attn_chunk = std::min(n, pf.attn_chunk);
     auto &buckets = pf.buckets;
     uint32_t next_out = 0;
     Ds41CancelGate gate{tp.get(), true};
@@ -1454,10 +1479,17 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     std::vector<int> tail_cnt, total_cnt;
                     ds41_bucket_counts(buckets, tail_start, tail_cnt, total_cnt);
                     const auto proj = bank->begin_prefill_window(local_layer, tail_cnt, total_cnt, planned_slots, layer_borrowed);
+                    int max_miss_lot = 0;
+                    if (host_tier_enabled_in_bank && size_t(local_layer) < layer_tier_per_chunk.size() &&
+                        layer_tier_per_chunk[size_t(local_layer)] > 0) {
+                        const size_t cls_blocks =
+                            size_t(host_tier->attached_chunks()) * size_t(layer_tier_per_chunk[size_t(local_layer)]);
+                        max_miss_lot = int(std::max<size_t>(size_t(K), cls_blocks / (host_tier_plan.copy_back ? 2u : 1u)));
+                    }
                     const auto planned = ds41_plan_prefill_lots(
                         buckets, tail_start, res_mask, planned_slots, pf.batch_cap, layer_borrowed, temp_slots,
                         proj.empty() ? nullptr : &proj, ExpertHeatPolicy::scan_slots_for(planned_slots),
-                        ExpertHeatPolicy::probation_slots_for(planned_slots));
+                        ExpertHeatPolicy::probation_slots_for(planned_slots), &tail_cnt, max_miss_lot);
                     if (layer_borrowed) {
                         auto &tail = borrow.hot->tail[local_layer];
                         tail = ds41_update_tail_hot(tail, planned.tail_hot, n, planned_slots);
@@ -1612,11 +1644,10 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             if (do_sample && bank && (borrow.release_work_after || bank->refill_queued())) {
                 // Final window sent to the next rank: once send completes, release pf_work and seed
                 // this rank's borrowed banks while downstream ranks compute the remaining layers.
-                // Cap the extra synchronous loader drip to peer_drip_bytes so rank 0 never stalls
-                // pick_next_token behind a multi-GB refill on cold pages.
+                // Cap the extra refill to current_peer_drip_budget() so rank 0 never stalls pick_next_token.
                 synchronize();
                 release_prefill_borrow(borrow, /*allow_refill=*/true);
-                if (n >= 256 && peer_drip_bytes > 0) drip_refill_quietly(peer_drip_bytes);
+                if (const size_t drip_b = current_peer_drip_budget(); drip_b > 0) drip_refill_quietly(drip_b);
             }
         }
 
@@ -1675,8 +1706,10 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
             if (is_last && sample) final_next = tok;
         }
         release_prefill_borrow(borrow, /*allow_refill=*/true);
+        shrink_host_rows();
     } catch (...) {
         release_prefill_borrow(borrow, /*allow_refill=*/false);
+        shrink_host_rows();
         throw;
     }
     return final_next;

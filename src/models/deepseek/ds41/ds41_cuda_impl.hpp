@@ -182,7 +182,8 @@ struct Ds41PrefillSession {
 
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
-             size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse);
+             size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
+             size_t shared_host_avail = 0);
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
@@ -224,8 +225,11 @@ struct Ds41Cuda final : Engine {
     const Ds41Cut incoming, outgoing;
     const int index_group;
     int pf_window = 0;
+    int attn_splits = kDs41AttnSplits;
     size_t decode_keep_free = kDs41MinDecodeReserve;  // free bytes the decode keeps (the fit target, at least the floor)
-    size_t peer_drip_bytes = 0;  // bank refill per decode step while the other rank runs (kDs41PeerDripExperts experts)
+    size_t max_layer_slot_bytes = 0;
+    double last_relay_wait_us = 0.0;  // EMA of peer relay wait window during decode (us)
+    double drip_bw_bpus = 0.0;        // EMA of refill bandwidth (bytes/us)
     bool force_borrow = false;  // tests (ds41_force_prefill_borrow)
     std::function<void()> first_token_hook;  // set_first_token_hook: streams the first token before the bank refill
     std::exception_ptr deferred_hook_error;  // generate_spec: raised once every rank has run the whole generation
@@ -269,7 +273,12 @@ struct Ds41Cuda final : Engine {
     std::vector<Ds41Layer> local;
     std::vector<std::unique_ptr<MappedGguf>> maps;
     size_t initial_host_avail = 0;
-    Ds41HostAllocation host_tier_mem;
+    Ds41HostTierPlan host_tier_plan{};
+    size_t host_tier_min_blocks = 0;
+    size_t host_tier_total_experts_b = 0;
+    std::vector<int> layer_tier_per_chunk;
+    bool host_tier_fitted_once = false;
+    bool host_tier_enabled_in_bank = false;
     std::unique_ptr<HostExpertTier> host_tier;
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
@@ -307,6 +316,9 @@ struct Ds41Cuda final : Engine {
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
+    void fit_host_tier(size_t extra_host_need = 0);
+    size_t current_peer_drip_budget() const;
+    void shrink_host_rows();
     Ds41WorkShape work_shape() const;
     int request_cand_stride(size_t absolute_end) const {
         return ds41_prefill_candidate_stride(block_stride, cfg.candidate_block_size, absolute_end);

@@ -30,9 +30,10 @@ inline constexpr int kDs41PlanBatchAssign = 4096;
 inline constexpr int kDs41PlanTailTokens = 256;
 inline constexpr int kDs41TempBankSlots = 48;
 inline constexpr int kDs41RefillSeedSlots = 16;
-inline constexpr int kDs41PeerDripExperts = 12;      // GGUF repack refill without pinned host tier
-inline constexpr int kDs41PeerDripExpertsTier = 18;  // direct PCIe DMA refill with pinned host tier
-inline constexpr int kDs41IdleDrainMs = 250;  // drain_idle's refill budget between requests
+inline constexpr int kDs41PeerDripExperts = 12;      // max GGUF-repack experts per peer step (fallback cap)
+inline constexpr int kDs41PeerDripExpertsTier = 24;  // max host-tier experts per peer step (time-budgeted cap)
+inline constexpr int kDs41IdleDrainMs = 250;         // drain_idle's refill budget between requests
+inline constexpr size_t kDs41HostTierChunk = size_t(512) << 20;  // elastic pinned host tier chunk (matches Flash-Next)
 inline constexpr size_t kDs41MinDecodeReserve = size_t(384) << 20;
 inline constexpr size_t kDs41PrefillMargin = size_t(384) << 20;
 inline constexpr size_t kDs41BorrowSpare = size_t(256) << 20;
@@ -64,15 +65,36 @@ inline int ds41_prefill_candidate_stride(int maximum, int block_size, size_t abs
     return int(std::min<size_t>(size_t(maximum), need));
 }
 
-// Attention super-chunk size that fits 2 * q/attended inside down_b (zero extra workspace on intermediate windows).
+// Geometric capacity rounding for prefill candidate buffer allocation so growing multi-turn sessions
+// do not reallocate pf_work on every turn while keeping exact per-request relay/kernel strides.
+inline int ds41_alloc_candidate_stride(int maximum, int need) {
+    if (maximum <= 0 || need <= 0) return 0;
+    size_t cap = 64;
+    while (cap < size_t(need) && cap < size_t(maximum)) cap <<= 1;
+    return int(std::min<size_t>(size_t(maximum), std::max<size_t>(size_t(need), cap)));
+}
+
+// Attention super-chunk size that fits 2 * q/attended inside down_b on large windows while keeping
+// a 256-token floor so 512-2K prompts do not fragment into tiny qb/oa/ob GEMMs.
 inline int ds41_prefill_attn_chunk(const Ds41WorkShape &s, int w) {
     if (w <= 0) return 0;
     const int base = std::max(1, s.chunk);
+    const int floor_chunk = std::max(base, 256);
     const size_t q_row = size_t(std::max(1, s.n_heads)) * size_t(std::max(1, s.head_dim)) * sizeof(float);
     const size_t down_b = size_t(w) * size_t(std::max(1, s.top_k)) * size_t(std::max(1, s.hidden)) * 2u;
     const size_t fit = q_row > 0 ? down_b / (2u * q_row) : size_t(kDs41PlanAttnChunk);
     const int aligned = int((fit / size_t(base)) * size_t(base));
-    return std::min(w, std::min(kDs41PlanAttnChunk, std::max(base, aligned)));
+    return std::min(w, std::min(kDs41PlanAttnChunk, std::max(floor_chunk, aligned)));
+}
+
+// Derive Split-K decode attention splits from GPU SM count and head blocks so small GPUs do not
+// over-split and large 82-170 SM GPUs saturate SMs on TC (16 heads/CTA) and FP32 (8 heads/CTA) paths.
+inline int ds41_attn_splits(int n_heads, int sm_count, bool tc_path) {
+    const int h_per_cta = tc_path ? 16 : 8;
+    const int head_blocks = std::max(1, (std::max(1, n_heads) + h_per_cta - 1) / h_per_cta);
+    const int target_ctas = sm_count > 0 ? std::max(64, sm_count * 2) : 128;
+    const int splits = (target_ctas + head_blocks - 1) / head_blocks;
+    return std::clamp(splits, 4, 32);
 }
 
 // Device bytes needed by Ds41PrefillWork for a layer-major window of `w` tokens.
@@ -152,17 +174,36 @@ inline int ds41_choose_prefill_window(size_t avail_bytes, int max_win, int chunk
     return 0;
 }
 
-// Cap the borrowed layer-major prefill window on smaller GPUs or without a pinned host tier:
-// allow >4096 tokens when free VRAM covers it without borrowing, or when banks are wide (>=96 slots)
-// and a pinned host tier makes post-prefill bank refill fast.
+// Cap the borrowed layer-major prefill window on smaller GPUs or low-coverage host tiers:
+// allow >4096 tokens when free VRAM covers it without borrowing, or when every layer holds >=25 %
+// of experts (min_slots * 4 >= n_experts) and the pinned host tier covers at least the borrowed bytes.
 inline int ds41_prefill_window_limit(size_t capacity, size_t free_headroom, int chunk,
                                      const std::function<size_t(int)> &work_bytes,
-                                     bool has_host_tier, int max_slots) {
+                                     int n_experts, int min_slots, size_t host_tier_bytes,
+                                     size_t borrow_at_max_bytes) {
     const int cap_max = int(std::min<size_t>(capacity, size_t(kDs41PlanPrefillMax)));
-    if (has_host_tier && max_slots >= 96) return cap_max;
+    const bool wide_banks = n_experts > 0 && min_slots > 0 && int64_t(min_slots) * 4 >= int64_t(n_experts);
+    const bool fast_refill = host_tier_bytes > 0 && host_tier_bytes >= borrow_at_max_bytes;
+    if (wide_banks && fast_refill) return cap_max;
     const int base_max = int(std::min<size_t>(capacity, size_t(kDs41PlanPrefillBaseMax)));
     const int no_borrow = ds41_choose_prefill_window(free_headroom, cap_max, chunk, work_bytes);
     return std::max(base_max, no_borrow);
+}
+
+// Time-budgeted peer refill byte cap: scales automatically with PCIe generation, host-tier vs
+// CPU-repack speed, and actual upstream/downstream relay wait instead of a fixed expert count.
+inline size_t ds41_peer_drip_budget(double relay_wait_us, double bytes_per_us,
+                                    size_t max_slot_bytes, bool has_host_tier) {
+    if (!max_slot_bytes) return 0;
+    const int max_exp = has_host_tier ? kDs41PeerDripExpertsTier : kDs41PeerDripExperts;
+    const size_t ceiling = size_t(max_exp) * max_slot_bytes;
+    if (relay_wait_us <= 0.0 || bytes_per_us <= 0.0) {
+        const int init_exp = has_host_tier ? 6 : 3;
+        return std::min(ceiling, size_t(init_exp) * max_slot_bytes);
+    }
+    const double target = relay_wait_us * 0.70 * bytes_per_us;
+    if (target < double(max_slot_bytes)) return max_slot_bytes;
+    return std::min(ceiling, size_t(target));
 }
 
 // Estimate average resident expert slots per layer for multi-GPU layer-split cost balancing from real
@@ -185,25 +226,63 @@ inline bool ds41_host_tier_needs_copy_back(size_t tier_bytes, size_t rank_expert
     return tier_bytes < rank_experts_bytes - (rank_experts_bytes * 15) / 100;
 }
 
+struct Ds41HostTierEnv {
+    enum Mode { Auto, Off, CapGiB };
+    Mode mode = Auto;
+    size_t cap_bytes = 0;  // total host-wide cap when mode == CapGiB
+};
+
+inline Ds41HostTierEnv ds41_parse_host_tier_env(const char *val) {
+    Ds41HostTierEnv out{};
+    if (!val || !*val) return out;
+    std::string s(val);
+    for (char &c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (s == "auto") return out;
+    if (s == "off" || s == "0" || s == "false" || s == "no") {
+        out.mode = Ds41HostTierEnv::Off;
+        return out;
+    }
+    char *end = nullptr;
+    const double gib = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() && std::isfinite(gib) && gib > 0.0) {
+        out.mode = Ds41HostTierEnv::CapGiB;
+        const double clamped = std::min(gib, 4096.0);
+        out.cap_bytes = size_t(clamped * double(size_t(1) << 30));
+        return out;
+    }
+    return out;
+}
+
 struct Ds41HostTierPlan {
-    size_t want_bytes = 0;
-    size_t reserve_bytes = 0;
+    size_t chunk_bytes = kDs41HostTierChunk;
+    int elastic_chunks = 0;   // 512 MiB chunks attached/detached dynamically via fit_tier_chunks
+    size_t want_bytes = 0;    // elastic_chunks * chunk_bytes
+    size_t reserve_bytes = 0; // host RAM kept available beside pinned chunks
+    size_t vram_overhead = 0; // approximate CUDA host-mapping page-table VRAM (~4 MiB per GiB)
     bool copy_back = false;
 };
 
-// Size one rank's lazy pinned host expert tier from available/total host RAM and actual GGUF expert bytes:
-// - Reserves clamp(host_total / 4, 8 GiB, 16 GiB) for OS, page cache, and prompt buffers.
-// - On single-node multi-GPU (local_ranks == world_ranks), splits usable RAM proportionally to each rank's
-//   actual expert bytes (handles asymmetric GPUs and mixed-quant layers without hardcoded ratios).
+// Size one rank's elastic pinned host expert tier (matching Flash-Next's 512 MiB elastic chunks):
+// - Disabled when TQLLM_HOST_TIER=off or in auto mode under WSL2.
+// - Reserves clamp(host_total / 4, 8 GiB, 20 GiB) (20 GiB matches Flash-Next's kSplitHostReserve).
+// - In auto mode caps total host-wide pinned RAM at <= 60 % of host_total (Flash-Next rule).
+// - Splits usable RAM proportionally to each rank's actual expert bytes on single-node multi-GPU.
 inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total,
                                             size_t rank_experts_bytes, size_t model_experts_bytes,
-                                            int local_ranks, int world_ranks, size_t min_bytes) {
+                                            int local_ranks, int world_ranks, size_t min_bytes,
+                                            Ds41HostTierEnv env = {}, bool wsl = false) {
     Ds41HostTierPlan plan{};
+    if (env.mode == Ds41HostTierEnv::Off || (env.mode == Ds41HostTierEnv::Auto && wsl)) return plan;
     constexpr size_t kMinReserve = size_t(8) << 30;
-    constexpr size_t kMaxReserve = size_t(16) << 30;
-    plan.reserve_bytes = host_total ? std::clamp(host_total / 4, kMinReserve, kMaxReserve) : kMaxReserve;
+    constexpr size_t kMaxReserve = size_t(20) << 30;
+    plan.reserve_bytes = host_total ? std::clamp(host_total / 4, kMinReserve, kMaxReserve) : (size_t(16) << 30);
     if (!rank_experts_bytes || host_avail <= plan.reserve_bytes) return plan;
-    const size_t usable = host_avail - plan.reserve_bytes;
+    size_t usable = host_avail - plan.reserve_bytes;
+    if (env.mode == Ds41HostTierEnv::Auto && host_total > 0)
+        usable = std::min(usable, (host_total * 60) / 100);
+    else if (env.mode == Ds41HostTierEnv::CapGiB)
+        usable = std::min(usable, env.cap_bytes);
     const int loc = std::max(1, local_ranks);
     const int wrd = std::max(loc, world_ranks);
     size_t per_rank = usable / size_t(loc);
@@ -211,10 +290,13 @@ inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total
         const double share = double(rank_experts_bytes) / double(model_experts_bytes);
         per_rank = std::min(usable, size_t(double(usable) * share));
     }
-    const size_t want = std::min(per_rank, rank_experts_bytes);
-    if (want < min_bytes) return plan;
-    plan.want_bytes = want;
-    plan.copy_back = ds41_host_tier_needs_copy_back(want, rank_experts_bytes);
+    const size_t raw_want = std::min(per_rank, rank_experts_bytes);
+    const size_t aligned = (raw_want / kDs41HostTierChunk) * kDs41HostTierChunk;
+    if (aligned < min_bytes || aligned < kDs41HostTierChunk) return plan;
+    plan.elastic_chunks = int(aligned / kDs41HostTierChunk);
+    plan.want_bytes = size_t(plan.elastic_chunks) * kDs41HostTierChunk;
+    plan.vram_overhead = ((plan.want_bytes + (size_t(1) << 30) - 1) >> 30) * (size_t(4) << 20);
+    plan.copy_back = ds41_host_tier_needs_copy_back(plan.want_bytes, rank_experts_bytes);
     return plan;
 }
 
@@ -272,20 +354,28 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
                                               int temp_slots = kDs41TempBankSlots,
                                               const std::vector<float> *projected_scores = nullptr,
                                               int scan_slots = 0,
-                                              int prob_slots = 0) {
+                                              int prob_slots = 0,
+                                              const std::vector<int> *precomputed_tail_cnt = nullptr,
+                                              int max_miss_lot = 0) {
     Ds41PrefillLots out;
     const int E = int(buckets.size());
     std::vector<int> active;
     active.reserve(size_t(E));
-    std::vector<int> tail_cnt(size_t(E), 0);
+    std::vector<int> local_tail_cnt;
+    const std::vector<int> *tail_ptr =
+        (precomputed_tail_cnt && int(precomputed_tail_cnt->size()) == E) ? precomputed_tail_cnt : nullptr;
+    if (!tail_ptr) local_tail_cnt.assign(size_t(E), 0);
     for (int e = 0; e < E; ++e) {
         if (buckets[size_t(e)].empty()) continue;
         active.push_back(e);
-        int tc = 0;
-        for (int a : buckets[size_t(e)])
-            if (a >= tail_start_asg) ++tc;
-        tail_cnt[size_t(e)] = tc;
+        if (!tail_ptr) {
+            int tc = 0;
+            for (int a : buckets[size_t(e)])
+                if (a >= tail_start_asg) ++tc;
+            local_tail_cnt[size_t(e)] = tc;
+        }
     }
+    const auto &tail_cnt = tail_ptr ? *tail_ptr : local_tail_cnt;
     if (active.empty()) return out;
 
     const bool use_proj = projected_scores && int(projected_scores->size()) == E;
@@ -333,6 +423,7 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
         out.is_cold_lot.insert(out.is_cold_lot.end(), out.lots.size() - before, cold_flag);
     };
 
+    const int miss_cap = max_miss_lot > 0 ? std::min(slots_bank, max_miss_lot) : slots_bank;
     if (borrowed) {
         // Run colder active experts first and hottest last; ping-pong half the temporary bank so
         // DMA/GPU-repack for lot li+1 overlaps cleanly with MMQ compute for lot li.
@@ -340,7 +431,7 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
         std::sort(active_ranked.begin(), active_ranked.end(), hotter);
         std::vector<int> order(active_ranked.rbegin(), active_ranked.rend());
         const int eff_temp = std::min(slots_bank, std::max(1, temp_slots));
-        const int borrow_lot = eff_temp >= 16 ? (eff_temp / 2) : eff_temp;
+        const int borrow_lot = std::min(miss_cap, eff_temp >= 16 ? (eff_temp / 2) : eff_temp);
         pack(order, borrow_lot);
         return out;
     }
@@ -382,43 +473,49 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     const int avail_scan = (use_proj && scan_slots > 0)
                                ? std::max(1, std::min(slots_bank, std::max(scan_slots, slots_bank - target_res)))
                                : std::max(1, std::min(slots_bank, std::max(slots_bank - protected_res, slots_bank / 4)));
-    const int cold_lot_cap = (use_proj && scan_slots > 0 && avail_scan >= 8) ? (avail_scan / 2) : avail_scan;
+    const int cold_lot_cap = std::min(miss_cap, (use_proj && scan_slots > 0 && avail_scan >= 8) ? (avail_scan / 2) : avail_scan);
 
     if (use_proj && scan_slots > 0 && avail_scan >= 8 && res_ids.size() > size_t(std::max(avail_scan, 16)) && !cold_misses.empty()) {
-        // Interleave small resident sub-lots between cold scan lots so resident MMQ compute hides
-        // behind cold-lot PCIe DMA instead of exposing a single giant Lot-0 MMQ bubble.
-        // Sort residents colder-first so all unprotected bottom scan-slot residents run in Res_0 BEFORE Cold_0.
-        std::sort(res_ids.begin(), res_ids.end(), colder);
-        const int res_step = std::clamp(slots_bank / 6, 8, 20);
-        const size_t head_n = std::min(res_ids.size(), size_t(std::max(avail_scan, res_step)));
-        std::vector<int> res_head(res_ids.begin(), res_ids.begin() + long(head_n));
-        std::vector<int> res_tail(res_ids.begin() + long(head_n), res_ids.end());
-        std::vector<std::vector<int>> res_lots, cold_lots;
-        pack_into(res_head, int(head_n), res_lots);
-        pack_into(res_tail, res_step, res_lots);
+        std::vector<std::vector<int>> cold_lots;
         pack_into(cold_misses, cold_lot_cap, cold_lots);
-        out.cold_lot_begin = 1;
-        size_t ri = 0, ci = 0;
-        while (ri < res_lots.size() || ci < cold_lots.size()) {
-            if (ri < res_lots.size()) {
-                out.lots.push_back(std::move(res_lots[ri++]));
-                out.is_cold_lot.push_back(0);
+        if (cold_lots.size() >= 2) {
+            // Interleave resident sub-lots with cold scan lots (at most cold_lots.size() tail sub-lots
+            // so wide 48/80 GB banks and short prompts never fragment into many tiny resident lots).
+            // Sort residents colder-first so unprotected bottom scan-slot residents run in Res_0 BEFORE Cold_0.
+            std::sort(res_ids.begin(), res_ids.end(), colder);
+            const size_t head_n = std::min(res_ids.size(), size_t(std::max(avail_scan, 16)));
+            std::vector<int> res_head(res_ids.begin(), res_ids.begin() + long(head_n));
+            std::vector<int> res_tail(res_ids.begin() + long(head_n), res_ids.end());
+            std::vector<std::vector<int>> res_lots;
+            pack_into(res_head, int(head_n), res_lots);
+            if (!res_tail.empty()) {
+                const size_t n_cold = cold_lots.size();
+                const int res_step = int((res_tail.size() + n_cold - 1) / n_cold);
+                pack_into(res_tail, std::max(1, res_step), res_lots);
             }
-            if (ci < cold_lots.size()) {
-                out.lots.push_back(std::move(cold_lots[ci++]));
-                out.is_cold_lot.push_back(1);
+            out.cold_lot_begin = 1;
+            size_t ri = 0, ci = 0;
+            while (ri < res_lots.size() || ci < cold_lots.size()) {
+                if (ri < res_lots.size()) {
+                    out.lots.push_back(std::move(res_lots[ri++]));
+                    out.is_cold_lot.push_back(0);
+                }
+                if (ci < cold_lots.size()) {
+                    out.lots.push_back(std::move(cold_lots[ci++]));
+                    out.is_cold_lot.push_back(1);
+                }
             }
+            out.cold_lot_end = out.lots.size();
+            pack(hot_misses, miss_cap, 0);
+            return out;
         }
-        out.cold_lot_end = out.lots.size();
-        pack(hot_misses, slots_bank, 0);
-        return out;
     }
 
     pack(res_ids, slots_bank, 0);
     out.cold_lot_begin = out.lots.size();
     pack(cold_misses, cold_lot_cap, 1);
     out.cold_lot_end = out.lots.size();
-    pack(hot_misses, slots_bank, 0);
+    pack(hot_misses, miss_cap, 0);
     return out;
 }
 

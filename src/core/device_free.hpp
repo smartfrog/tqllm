@@ -91,6 +91,16 @@ inline size_t host_available_ram_bytes() {
     const size_t os_avail = tqllm::os::available_ram_bytes();
     return limit ? std::min(os_avail, limit) : os_avail;
 }
+// True under WSL / WSL2 (Linux kernel banner contains "Microsoft" / "microsoft").
+inline bool is_wsl() {
+    static const bool wsl = [] {
+        std::ifstream v("/proc/version");
+        std::string l;
+        std::getline(v, l);
+        return l.find("icrosoft") != std::string::npos;
+    }();
+    return wsl;
+}
 inline size_t usable_free_bytes(size_t cuda_free, size_t total, bool integrated, const std::string & meminfo) {
     return integrated ? std::min(total, std::max(cuda_free, meminfo_available(meminfo))) : cuda_free;
 }
