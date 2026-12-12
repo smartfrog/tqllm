@@ -4,6 +4,7 @@
 #include "debug.hpp"
 #include "dequant.hpp"
 #include "device_caps.hpp"
+#include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
 #include "quant_kernels.cuh"
@@ -14,9 +15,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <numeric>
+#include <thread>
 
 namespace tqllm {
 namespace {
@@ -104,6 +107,11 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
       index_group(std::min(chunk, kDs41IndexGroup)) {
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
+    {
+        std::ifstream mi("/proc/meminfo");
+        const std::string text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
+        initial_host_avail = std::min(host_available_bytes(text), host_ram_bytes());
+    }
     auto make_stream = [](auto &owner, const char *what) {
         cudaStream_t st = nullptr;
         ds41_check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), what);
@@ -281,9 +289,74 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     if (!slot_total) return;
     // Warm MMQ runtime state before measuring free VRAM so its module allocations do not eat into keep_free.
     tqllm_cuda::mmq_warm();
-    const size_t free = device_free_bytes();
     // Both first builds and rebuilds charge packed bytes only; leave their physical tails outside the slot plan.
     const size_t padding = std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }) * kExpertBankMaxPadding;
+
+    // Optional lazy pinned host tier on discrete PCIe GPUs with ample host RAM: pin host RAM BEFORE measuring
+    // free VRAM so CUDA's host-mapping page tables (~80 MB for 35 GiB) are accounted for in the bank budget and
+    // never push -fit below its free-memory margin.
+    struct TierProj {
+        const MappedGguf *map = nullptr;
+        std::string name;
+        const WeightFormat *wf = nullptr;
+        int rows = 0, cols = 0;
+        size_t stride = 0, aux_stride = 0;
+    };
+    std::vector<std::array<TierProj, 3>> tier_projs(local.size());
+    bool tier_ok = slot_total >= (size_t(1) << 20);
+    size_t max_slot_b = 0, total_all_experts_b = 0;
+    for (int l = lo; l < hi; ++l) {
+        const int ll = l - lo;
+        const size_t sb = slot_bytes[size_t(ll)];
+        if (!sb) continue;
+        max_slot_b = std::max(max_slot_b, sb);
+        total_all_experts_b += sb * size_t(cfg.n_experts);
+        if (!tier_ok) continue;
+        const std::string prefix = "blk." + std::to_string(l) + ".";
+        for (int p = 0; p < 3; ++p) {
+            const std::string tname = prefix + kGlmExpertProjection[p];
+            const auto &t = g.tensors.at(tname);
+            const auto *wf = expert_weight_format(t.type);
+            if (!wf || !wf->has_load_into() || !layer_shards[size_t(ll)][p]) { tier_ok = false; break; }
+            const int cols = int(t.ne[0]), rows = int(t.ne[1]);
+            const size_t st = wf->row_bytes(cols) * size_t(rows);
+            const size_t ax = wf->aux_row_bytes(cols) * size_t(rows);
+            if (!st) { tier_ok = false; break; }
+            tier_projs[size_t(ll)][size_t(p)] = {layer_shards[size_t(ll)][p], tname, wf, rows, cols, st, ax};
+        }
+    }
+    int coherent = 0;
+    {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess)
+            coherent = 0;
+    }
+    const size_t free_pre = device_free_bytes();
+    const bool likely_partial = free_pre < total_all_experts_b + keep_free + padding;
+    size_t tier_bytes = 0;
+    const size_t ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
+    if (!coherent && tier_ok && likely_partial && max_slot_b > 0) {
+        const size_t avail = initial_host_avail;
+        constexpr size_t kHostTierReserve = size_t(20) << 30;
+        const size_t min_blocks = size_t(std::max(cfg.n_experts_used * int(local.size()), 256));
+        const size_t min_bytes = min_blocks * max_slot_b;
+        const size_t per_rank_avail = avail > kHostTierReserve ? (avail - kHostTierReserve) / ranks : 0;
+        size_t want_bytes = std::min(per_rank_avail, total_all_experts_b);
+        void *mem = nullptr;
+        while (want_bytes >= min_bytes) {
+            if (cudaMallocHost(&mem, want_bytes) == cudaSuccess) break;
+            (void) cudaGetLastError();
+            mem = nullptr;
+            want_bytes = (want_bytes / 8) * 7;
+        }
+        if (mem) {
+            host_tier_mem.reset(mem);
+            tier_bytes = want_bytes;
+        }
+    }
+
+    const size_t free = device_free_bytes();
     const size_t min_bank = slot_total * size_t(cfg.n_experts_used);
     const auto decision = ds41_choose_expert_budget(free, keep_free, padding, min_bank, budget);
     if (!decision.fits)
@@ -309,6 +382,9 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     layer_planned_slots = plan.slots;
     res_slot_cache.resize(local.size());
     const int max_slots = *std::max_element(plan.slots.begin(), plan.slots.end());
+    bool any_partial = false;
+    for (size_t ll = 0; ll < local.size(); ++ll)
+        if (layer_slot_bytes[ll] && plan.slots[ll] < cfg.n_experts) any_partial = true;
     const MixedExpertCache::Source source = [this, layer_shards = std::move(layer_shards)](int l, int expert) {
         const std::string prefix = "blk." + std::to_string(l + lo) + ".";
         return stacked_expert_payload(prefix, [&](const std::string &name) -> const MappedGguf & {
@@ -327,6 +403,31 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     // lent banks come back with their hottest experts; the rest drip in while the ranks wait on each other or idle
     bank->set_loader_drip(true);
     bank->set_adaptive_heat(true);
+    if (host_tier_mem && any_partial) {
+        const int readers = std::max(1, std::min(4, int(std::max(1u, std::thread::hardware_concurrency()) / (2 * ranks))));
+        auto load_fn = [projs = std::move(tier_projs)](int l, int expert, char *dst) {
+            size_t off = 0;
+            for (int p = 0; p < 3; ++p) {
+                const auto &pr = projs[size_t(l)][size_t(p)];
+                const auto raw = pr.map->expert(pr.name, uint64_t(expert));
+                char *dst_p = dst + off;
+                char *dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;
+                Mat m{};
+                if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, dst_p, pr.stride, dst_aux, pr.aux_stride, m))
+                    throw std::logic_error("deepseek41: host tier load_into refused " + pr.name);
+                (void) pr.map->discard_pages(raw);
+                off += pr.stride + pr.aux_stride;
+            }
+        };
+        host_tier = std::make_unique<HostExpertTier>(
+            int(local.size()), cfg.n_experts, layer_slot_bytes,
+            static_cast<char *>(host_tier_mem.get()), tier_bytes, std::move(load_fn), readers);
+        bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/false);
+        std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier %d blocks (%.2f GiB, %d classes, lazy)\n",
+                     lo, hi - 1, host_tier->blocks(), double(tier_bytes) / (size_t(1) << 30), host_tier->classes());
+    } else if (host_tier_mem) {
+        host_tier_mem.reset();
+    }
     std::fprintf(stderr, "deepseek41: layers %d..%d, expert banks up to %d/%d slots (%.2f GiB planned)\n",
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
 }

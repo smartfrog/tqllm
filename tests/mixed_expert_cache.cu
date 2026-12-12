@@ -1308,6 +1308,53 @@ static void run() {
         cudaStreamDestroy(ms);
         std::puts("adaptive ARC-Heat scan-resistant prefill, ping-pong disjoint overlap & ranking PASS");
     }
+    {   // Demand-only HostExpertTier + prepare_prefill_lot disjoint ping-pong + set_loader_drip refill.
+        const int cap = 20, exps = 40;
+        MixedExpertCache::Source src_t = [&](int, int e) -> std::array<ExpertPayload, 3> {
+            const auto & r = raw[size_t(e % experts)];
+            return {{{types[0][0], {r[0].data(), r[0].size()}},
+                     {types[0][1], {r[1].data(), r[1].size()}},
+                     {types[0][2], {r[2].data(), r[2].size()}}}};
+        };
+        const size_t blk_bytes = packed[0].size();
+        const size_t tier_bytes = size_t(exps) * blk_bytes;
+        char * tier_mem = nullptr;
+        check(cudaMallocHost(reinterpret_cast<void **>(&tier_mem), tier_bytes));
+        HostExpertTier tier(1, exps, {blk_bytes}, tier_mem, tier_bytes,
+                            [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e % experts)].data(), blk_bytes); }, 2);
+        cudaStream_t ms = nullptr;
+        check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        {
+            MixedExpertCache tc(1, exps, hidden, ff, cap, size_t(1) << 30, src_t, nullptr);
+            tc.set_miss_stream(ms);
+            tc.set_adaptive_heat(true);
+            tc.set_loader_drip(true);
+            tc.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/false);
+            // Warm bank with 20 experts, then ping-pong two 8-expert scan lots: slots must stay disjoint.
+            std::vector<int> init_ids(static_cast<size_t>(cap));
+            for (int e = 0; e < cap; ++e) init_ids[size_t(e)] = e;
+            tc.prepare_for_compute(0, init_ids);
+            const auto s_a = tc.prepare_prefill_lot(0, {20, 21, 22, 23, 24, 25, 26, 27}, 0, true);
+            tc.wait_misses();
+            const auto s_b = tc.prepare_prefill_lot(0, {28, 29, 30, 31, 32, 33, 34, 35}, 0, true);
+            tc.wait_misses();
+            for (int a : s_a) for (int b : s_b)
+                require(a != b, "host-tier ping-pong prefill lot overlapped in-use slots of previous lot");
+            // Release bank, seed 4 experts, queue 6 more, and verify drip_refill fills via host tier with zero D2H demotes.
+            tc.release_bank(0);
+            tc.prepare_for_compute(0, {0, 1, 2, 3});
+            tc.queue_refill(0, {4, 5, 6, 7, 8, 9});
+            const int dripped = tc.drip_refill(size_t(1) << 30);
+            require(dripped == 6, "host-tier loader drip did not refill queued experts");
+            require(tier.stats().demotes == 0, "inclusive host tier must perform zero D2H demotes");
+            for (int e = 0; e < 10; ++e) require(tc.resident(0, e), "host-tier dripped expert not resident");
+            tc.prepare_for_compute(0, {4, 5});
+            tc.set_miss_stream(nullptr);
+        }
+        check(cudaStreamDestroy(ms));
+        check(cudaFreeHost(tier_mem));
+        std::puts("host-tier disjoint ping-pong prefill & loader drip refill PASS");
+    }
     std::puts("mixed IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS + IQ4_NL/Q2_0 banks: cold/warm/grouped/duplicates/per-expert/eviction/budget/clear PASS");
 }
 int main() { try { run_loader_pipeline(); run_small_miss_early_dma(); run_gpu_repack_pipeline(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }

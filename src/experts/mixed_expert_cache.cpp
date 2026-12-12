@@ -213,7 +213,7 @@ struct MixedExpertCache::State {
     // experts read from the GGUF on demand: the host RAM tier is the prepacked source (host_expert_tier.hpp). Its blocks
     // are reused once the miss stream has passed the epoch that last read them (tier_ev), or after a device sync (fence).
     HostExpertTier * tier = nullptr; cudaEvent_t tier_ev = nullptr; uint64_t tier_ev_mark = 0; bool tier_ev_pending = false;
-    bool tier_prefetch = true;
+    bool tier_prefetch = true, tier_copy_back = true;
     std::function<void()> tier_fence = [] { checked(cudaDeviceSynchronize()); };
     // every cache call opens an epoch; one event at a time tracks how far the copy stream got
     void tier_epoch() {
@@ -349,7 +349,7 @@ struct MixedExpertCache::State {
             miss_pending = false;
         }
     }
-    bool tier_copies_back() const { return tier && (!tier_prefetch || !host_coherent()); }
+    bool tier_copies_back() const { return tier && tier_copy_back && (!tier_prefetch || !host_coherent()); }
     void demote_bank(int layer, const Bank & bank) {
         if (!tier_copies_back()) return;
         // The bank is about to be freed. Drain compute and prior copies before reading it, and finish the
@@ -813,7 +813,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     // Split mode: misses upload on the miss stream once the compute stream has released this bank.
     // On GPU repack, H2D lands in private raw_dev[0..1], so only raw_split_stream waits on bank release.
     cudaStream_t up = split ? s.miss_stream : s.stream;
-    const bool disjoint_overlap = prefill_lot && split && !incoming.empty() && bank->used && !s.tier && !s.prepacked;
+    const bool disjoint_overlap = prefill_lot && split && !incoming.empty() && bank->used && (!s.prepacked || s.tier);
     bool waited_cur_release = !disjoint_overlap;
     if (gpu_repack) {
         if (disjoint_overlap) { if (bank->prev_used) checked(s.raw_repack.wait_event(bank->prev_released)); }
@@ -1057,7 +1057,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                     }
                 }
                 ++s.counters.pickups; ++s.prefetch_used;
-                if (s.tier) s.tier->release(layer, id);
+                if (s.tier && tier_copy_back) s.tier->release(layer, id);
                 s.trace.note(TQTrace::Pickup, key, space, picked[picked.size() - 1].dst, from, off);
                 batch_commit.push_back({id, target});
             } else {
@@ -1076,7 +1076,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             }
             s.counters.transfer_bytes += off; s.counters.miss_copy_bytes += off; dma_issued = true;
             batch_commit.push_back({id, target});
-            if (s.tier) s.tier->release(layer, id);  // exclusive: the bank holds it now (the block frees after this copy)
+            if (s.tier && tier_copy_back) s.tier->release(layer, id);  // exclusive: the bank holds it now (the block frees after this copy)
             }
         } else if (packed_src && s.registered) {
             // Kernel reads straight from pinned host memory: demand misses skip the H2D DMA queue behind prefetches.
@@ -1414,7 +1414,7 @@ void MixedExpertCache::queue_refill(int layer, const std::vector<int> & ids) {
     if (layer < 0 || layer >= s.layers) return;
     std::vector<int> v;
     for (int id : ids) if (id >= 0 && id < s.experts) v.push_back(id);
-    if (!s.drip_slots && !(s.loader_drip && !s.prepacked)) {  // a loader drip keeps the caller's order (DS41: prompt tail first)
+    if (!s.drip_slots && !(s.loader_drip && (!s.prepacked || s.tier))) {  // a loader/tier drip keeps the caller's order (DS41: prompt tail first)
         const uint64_t * f = s.frequency.data() + size_t(layer) * s.experts;
         std::stable_sort(v.begin(), v.end(), [f](int a, int b) { return f[a] > f[b]; });
     }
@@ -1424,7 +1424,7 @@ bool MixedExpertCache::refill_queued() const { return !state_->refill_queue.empt
 int MixedExpertCache::drip_refill(size_t budget) {
     auto & s = *state_;
     if (s.refill_queue.empty()) return 0;
-    if (!s.prepacked && !s.tier && s.loader_drip) return drip_from_loader(budget);
+    if ((!s.prepacked || s.tier) && s.loader_drip) return drip_from_loader(budget);
     if (!s.prepacked || !s.registered || s.tier) { s.refill_queue.clear(); return 0; }  // pageable pack or tiered source: misses only
     if (s.drip_flying) {
         const cudaError_t q = cudaEventQuery(s.drip_done);
@@ -1680,12 +1680,11 @@ void MixedExpertCache::wait_misses() { state_->wait_misses_impl(); }
 uint64_t MixedExpertCache::prefetched() const { return state_->prefetch_count; }
 uint64_t MixedExpertCache::prefetch_used() const { return state_->prefetch_used; }
 void MixedExpertCache::set_prepacked(Prepacked p, bool registered) { state_->prepacked = std::move(p); state_->registered = registered; }
-void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch) {
+void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool copy_back) {
     auto & s = *state_;
     if (tier) { s.prepacked = [tier](int layer, int id) -> const char * { return tier->find(layer, id); }; s.registered = true; }
     else { s.prepacked = nullptr; s.registered = false; }
-    s.tier = tier;
-    s.tier_prefetch = prefetch;
+    s.tier = tier; s.tier_prefetch = prefetch; s.tier_copy_back = copy_back;
 }
 HostExpertTier * MixedExpertCache::host_tier() const { return state_->tier; }
 void MixedExpertCache::tier_before(cudaStream_t other) {

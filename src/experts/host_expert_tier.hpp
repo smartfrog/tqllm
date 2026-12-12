@@ -55,6 +55,8 @@ public:
     }
     int peek(int layer, int expert) const { return where_[key(layer, expert)]; }
     void touch(int b) { auto & x = blocks_.at(size_t(b)); x.used = epoch_; unlink(b); push_mru(b); }
+    // A released block whose GPU copy was evicted returns to MRU without bumping its copy epoch.
+    void restore_mru(int b) { auto & x = blocks_.at(size_t(b)); if (x.key < 0) return; unlink(b); push_mru(b); }
     void pin(int b) { if (!blocks_.at(size_t(b)).pins++) pinned_.push_back(b); }
     void unpin_all() { for (int b : pinned_) blocks_[size_t(b)].pins = 0; pinned_.clear(); }
     // a block for (layer, expert), which must not be held: a free block whose release has completed, else the least
@@ -262,7 +264,7 @@ public:
     // block is free of pins
     char * demote(int layer, int expert, const std::function<void()> & fence) {
         auto & c = cls(layer);
-        if (c.index.peek(layer, expert) >= 0) return nullptr;
+        if (const int b = c.index.peek(layer, expert); b >= 0) { c.index.restore_mru(b); return nullptr; }
         const int b = c.index.take(layer, expert, fence);
         if (b < 0) return nullptr;
         { std::lock_guard<std::mutex> hold(stat_lock_); ++stats_.demotes; } return block(c, b);

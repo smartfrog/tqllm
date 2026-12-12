@@ -110,7 +110,7 @@ public:
     void set_prepacked(Prepacked, bool registered = false);
     // experts read from the GGUF on demand: misses come out of (and evicted experts go back to) a pinned host RAM tier
     // Demand-only users disable speculative staging and use DMA. prepare() requires a bound miss stream in this mode.
-    void set_host_tier(HostExpertTier * tier, bool prefetch = true);
+    void set_host_tier(HostExpertTier * tier, bool prefetch = true, bool copy_back = true);
     HostExpertTier * host_tier() const;
     // copies on another stream read tier blocks up to `done`: the tier reuses a block only after it (prefill staging)
     void tier_after(cudaEvent_t done);

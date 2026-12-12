@@ -101,6 +101,14 @@ static void released_stays() {
     require(tier.demote(0, 3, no_fence) == nullptr && tier.stats().demotes == 0, "T4b: an evicted bank expert the tier still holds is not copied back");
     tier.ensure(0, {3}, no_fence); tier.unpin_all();
     require(reads == 1 && tier.find(0, 3)[63] == 3, "T4b: the released expert is found again without a read");
+    // A demoted-in-place expert is no longer in VRAM: it must move back to MRU so a still-released expert is evicted first.
+    tier.ensure(0, {0, 1, 2}, no_fence); tier.unpin_all();
+    tier.release(0, 3);
+    tier.release(0, 0);
+    require(tier.demote(0, 3, no_fence) == nullptr, "T4b: demote of held expert returns null");
+    tier.complete(tier.mark() + 1);
+    tier.ensure(0, {4}, no_fence); tier.unpin_all();
+    require(tier.peek(0, 3) >= 0 && tier.peek(0, 0) < 0, "T4b: demoted expert restored to MRU; still-released expert evicted first");
 }
 
 static void ensure_reads_once() {

@@ -8,6 +8,7 @@
 #include "ds41_split.hpp"
 #include "engine.hpp"
 #include "expert_bank_plan.hpp"
+#include "host_expert_tier.hpp"
 #include "kv_store.hpp"
 #include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
@@ -260,6 +261,9 @@ struct Ds41Cuda final : Engine {
     std::vector<float *> pending_values, pending_gates;
     std::vector<Ds41Layer> local;
     std::vector<std::unique_ptr<MappedGguf>> maps;
+    size_t initial_host_avail = 0;
+    Ds41HostAllocation host_tier_mem;
+    std::unique_ptr<HostExpertTier> host_tier;
     std::unique_ptr<MixedExpertCache> bank;
     std::unique_ptr<Ds41PrefillWork> pf_work;
     Ds41RowReader embedding, engram;
