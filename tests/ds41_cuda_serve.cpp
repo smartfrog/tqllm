@@ -1109,7 +1109,16 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
             };
             const uint32_t anchor = 7u % V;
             feed(0, 0, n_ctx);
-            const auto d_cold = sp.draft(anchor, n_ctx, 4, lm_head);
+            std::vector<float> c_eager, c_cap, c_replay, c_early, c_keep;
+            const auto d_cold = sp.draft(anchor, n_ctx, 4, lm_head, &c_eager);      // call 1: eager warm-up
+            const auto d_cap = sp.draft(anchor, n_ctx, 4, lm_head, &c_cap);         // call 2: CUDA graph capture
+            const auto d_replay = sp.draft(anchor, n_ctx, 4, lm_head, &c_replay);   // call 3: CUDA graph replay
+            const auto d_early = sp.draft(anchor, n_ctx, 4, lm_head, &c_early, [](float) { return false; });
+            const auto d_keep = sp.draft(anchor, n_ctx, 4, lm_head, &c_keep, [](float) { return true; });
+            check(d_cold.size() == 4 && d_cap == d_cold && d_replay == d_cold && d_keep == d_cold &&
+                  c_cap == c_eager && c_replay == c_eager && c_keep == c_eager &&
+                  d_early.empty() && c_early.size() == 1 && c_early[0] == c_eager[0],
+                  "Ds41Dspark CUDA graph capture/replay and slot-0 early-exit match eager bit-for-bit");
             // Simulate a rejected verify writing 5 speculative rows at [n_ctx..n_ctx+4], then rewinding to n_ctx.
             feed(n_ctx, n_ctx, n_extra);
             sp.rewind(n_ctx);

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -1262,16 +1263,21 @@ void test_dspark_kernels() {
             for (float &v : h_ring) v = dist(rng);
             for (float &v : h_blk) v = dist(rng);
 
-            DevBuf dq, ds, dr, db, dout;
+            DevBuf dq, ds, dr, db, dout, dout_dev, dpos;
             auto *p_q = dq.upload(h_q);
             auto *p_s = ds.upload(h_sinks);
             auto *p_r = dr.upload(h_ring);
             auto *p_b = db.upload(h_blk);
             auto *p_o = dout.alloc<float>(h_q.size());
+            auto *p_od = dout_dev.alloc<float>(h_q.size());
+            auto *p_pos = dpos.upload(std::vector<int>{anchor_pos});
             tqllm_cuda::ds41_dspark_swa_attn(p_q, p_s, p_r, p_b, p_o, nh, D, win, ring_cap, anchor_pos, B, scale, nullptr);
+            tqllm_cuda::ds41_dspark_swa_attn(p_q, p_s, p_r, p_b, p_od, nh, D, win, ring_cap, 9999, B, scale, nullptr, p_pos);
             check(cudaDeviceSynchronize());
-            std::vector<float> got(h_q.size(), 0.0f);
+            std::vector<float> got(h_q.size(), 0.0f), got_dev(h_q.size(), 0.0f);
             dout.download(got);
+            dout_dev.download(got_dev);
+            if (got != got_dev) throw std::runtime_error("ds41_dspark_swa_attn anchor_pos_dev mismatch");
 
             for (int t = 0; t < B; ++t) {
                 const int pos = anchor_pos + t;
@@ -1413,6 +1419,36 @@ void test_dspark_kernels() {
         const float ref_p = float(1.0 / (1.0 + std::exp(-dot)));
         if (!std::isfinite(gp[0]) || std::fabs(gp[0] - ref_p) > 1e-5f)
             throw std::runtime_error("ds41_dspark_conf_dot mismatch");
+
+        // 3b) ds41_dspark_add_argmax: large vocab, cross-CTA tie-breaking to lowest index, and NaN skipping.
+        for (int nv : {131077, 513}) {
+            std::vector<float> h_l(static_cast<size_t>(nv)), h_add(static_cast<size_t>(nv));
+            for (int i = 0; i < nv; ++i) {
+                h_l[size_t(i)] = dist(rng);
+                h_add[size_t(i)] = dist(rng);
+            }
+            const int tie_lo = 17, tie_hi = nv - 19;
+            h_l[size_t(tie_lo)] = 4.0f; h_add[size_t(tie_lo)] = 3.5f;
+            h_l[size_t(tie_hi)] = 5.0f; h_add[size_t(tie_hi)] = 2.5f;  // exact 7.5 tie at higher index
+            h_l[0] = std::numeric_limits<float>::quiet_NaN();
+            h_add[size_t(nv / 2)] = std::numeric_limits<float>::quiet_NaN();
+
+            DevBuf dl, dad, dtv, dti, dt;
+            auto *p_l = dl.upload(h_l);
+            auto *p_ad = dad.upload(h_add);
+            auto *p_tv = dtv.alloc<float>(tqllm_cuda::kDsparkArgmaxBlocks);
+            auto *p_ti = dti.alloc<int>(tqllm_cuda::kDsparkArgmaxBlocks);
+            auto *p_t = dt.alloc<int>(1);
+            tqllm_cuda::ds41_dspark_add_argmax(p_l, p_ad, nv, p_tv, p_ti, p_t, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<int> gtok(1, -1);
+            std::vector<float> gl(static_cast<size_t>(nv));
+            dt.download(gtok);
+            dl.download(gl);
+            if (gtok[0] != tie_lo) throw std::runtime_error("ds41_dspark_add_argmax tie-break/NaN mismatch");
+            if (std::fabs(gl[size_t(tie_lo)] - 7.5f) > 1e-6f || std::fabs(gl[size_t(tie_hi)] - 7.5f) > 1e-6f)
+                throw std::runtime_error("ds41_dspark_add_argmax in-place sum mismatch");
+        }
     }
 
     // 4) ds41_dspark_f32_to_half_rowscale + ds41_dspark_scale_rows: normal rows (scale == 1) and BOS outlier (> 65504).
@@ -1666,6 +1702,90 @@ void test_dspark_kernels() {
             check(cudaMemcpy(r8b.data(), p_r8b, r8b.size() * 2, cudaMemcpyDeviceToHost));
             if (y8a != r8a || y8b != r8b)
                 throw std::runtime_error("MXFP4 8-col dedup2 differs from expert_matvec");
+            cleanup();
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+    }
+
+    // 6) I8H (GGML_Q8_0, u4h_id=15) grouped_matvec_f32_dedup parity vs per-group matvec_f32 (DSpark Q8_0 OA path).
+    if (tqllm::has_mma_m16n8()) {
+        const auto * fmt = tqllm::weight_format(tqllm::GGML_Q8_0);
+        if (!fmt) throw std::runtime_error("Q8_0 weight_format missing");
+        constexpr int groups = 8, rows_pg = 64, cols = 256, B = 5;
+        const int total_rows = groups * rows_pg;
+        const size_t n_blocks = size_t(total_rows) * size_t(cols / 32);
+        std::vector<char> raw(n_blocks * 34u);
+        std::uniform_int_distribution<int> qd(-120, 120);
+        for (size_t b = 0; b < n_blocks; ++b) {
+            const __half sc = __float2half(0.01f * float(1 + (b % 7)));
+            std::memcpy(raw.data() + b * 34u, &sc, 2);
+            for (int j = 0; j < 32; ++j) raw[b * 34u + 2u + size_t(j)] = char(int8_t(qd(rng)));
+        }
+        std::vector<void *> dev_owned;
+        auto cleanup = [&]() { for (void * p : dev_owned) cudaFree(p); dev_owned.clear(); };
+        auto upload_fn = [&](const void * src, size_t bytes) -> const void * {
+            void * p = nullptr;
+            check(cudaMalloc(&p, bytes));
+            dev_owned.push_back(p);
+            check(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice));
+            return p;
+        };
+        try {
+            const tqllm::Mat mw = fmt->load(raw, total_rows, cols, upload_fn, nullptr);
+            std::vector<__half> hx(size_t(B) * groups * cols);
+            for (auto & v : hx) v = __float2half(dist(rng));
+            std::vector<int> h_dmap(size_t(groups) * tqllm_cuda::kDedupStride, -1);
+            for (int gr = 0; gr < groups; ++gr) {
+                const size_t base = size_t(gr) * tqllm_cuda::kDedupStride;
+                h_dmap[base + 0] = gr;
+                h_dmap[base + 1] = B;
+                for (int t = 0; t < B; ++t) {
+                    h_dmap[base + 2 + size_t(t)] = t * groups + gr;
+                    h_dmap[base + 2 + size_t(tqllm_cuda::kDedupCols) + size_t(t)] = t * groups + gr;
+                }
+            }
+            DevBuf dx, ddmap, dy_grp, dy_ref, dx_sl;
+            auto * p_x = dx.upload(hx);
+            auto * p_dmap = ddmap.upload(h_dmap);
+            auto * p_yg = dy_grp.alloc<float>(size_t(B) * total_rows);
+            auto * p_yr = dy_ref.alloc<float>(size_t(B) * rows_pg);
+            auto * p_xsl = dx_sl.alloc<__half>(size_t(B) * cols);
+
+            if (!mw.fmt || !mw.fmt->grouped_matvec_f32_supported(mw, groups, rows_pg, p_x, p_yg, p_dmap) ||
+                !mw.fmt->grouped_matvec_f32_dedup(mw, p_x, p_yg, groups, rows_pg, p_dmap, nullptr))
+                throw std::runtime_error("I8H grouped_matvec_f32_dedup failed to dispatch");
+            check(cudaDeviceSynchronize());
+            std::vector<float> yg(size_t(B) * total_rows);
+            dy_grp.download(yg);
+
+            const size_t row_b = mw.fmt->row_bytes(cols);
+            const size_t aux_b = mw.fmt->aux_row_bytes(cols);
+            for (int gr = 0; gr < groups; ++gr) {
+                tqllm::Mat part = mw;
+                part.rows = rows_pg;
+                part.p = static_cast<const char *>(mw.p) + size_t(gr) * size_t(rows_pg) * row_b;
+                part.aux = static_cast<const char *>(mw.aux) + size_t(gr) * size_t(rows_pg) * aux_b;
+                std::vector<__half> xsl(size_t(B) * cols);
+                for (int t = 0; t < B; ++t) {
+                    std::memcpy(xsl.data() + size_t(t) * cols, hx.data() + size_t(t * groups + gr) * cols,
+                                size_t(cols) * sizeof(__half));
+                }
+                check(cudaMemcpy(p_xsl, xsl.data(), xsl.size() * sizeof(__half), cudaMemcpyHostToDevice));
+                mw.fmt->matvec_f32(part, p_xsl, p_yr, B, nullptr);
+                check(cudaDeviceSynchronize());
+                std::vector<float> yr(size_t(B) * rows_pg);
+                dy_ref.download(yr);
+                for (int t = 0; t < B; ++t) {
+                    for (int r = 0; r < rows_pg; ++r) {
+                        const float gval = yg[size_t(t) * total_rows + size_t(gr) * rows_pg + r];
+                        const float rval = yr[size_t(t) * rows_pg + r];
+                        if (!std::isfinite(gval) || std::fabs(gval - rval) > 1e-4f)
+                            throw std::runtime_error("I8H grouped_matvec_f32_dedup mismatch vs matvec_f32");
+                    }
+                }
+            }
             cleanup();
         } catch (...) {
             cleanup();

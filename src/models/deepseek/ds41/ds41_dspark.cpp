@@ -2,11 +2,13 @@
 #include "ds41_kernels.cuh"
 
 #include "common_kernels.cuh"
+#include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -52,7 +54,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     const auto put = [this](const void * data, size_t bytes) { return upload(data, bytes); };
     auto load_vec = [&](const std::string & name) { return ds41_load_vec_f32(g, name, put); };
     auto load_mat = [&](const std::string & name, int groups = 1) {
-        return ds41_load_matrix(g, name, groups, /*allow_tile_dense=*/false, put, stream_, "deepseek41 dspark");
+        return ds41_load_matrix(g, name, groups, /*allow_tile_dense=*/true, put, stream_, "deepseek41 dspark");
     };
     auto load_exp_stack = [&](const std::string & name) {
         const auto & t = g.tensors.at(name);
@@ -88,7 +90,8 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     const auto freqs = ds41_rope_freqs(rope_cfg, false);
     rope_freqs_ = static_cast<const float *>(upload(freqs.data(), freqs.size() * sizeof(float)));
 
-    host_emb_.resize(size_t(cfg_.hidden));
+    const auto * gmode = debug_value("graphs");
+    disable_graphs_ = (gmode && *gmode == "eager");
 
     layers_.resize(size_t(cfg_.n_layer));
     for (int l = 0; l < cfg_.n_layer; ++l) {
@@ -137,33 +140,47 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     const int B = cfg_.block_size;
     const int H = cfg_.hidden, F = cfg_.ff_exp, D = cfg_.head_dim, nh = cfg_.n_heads;
     const int K = cfg_.n_experts_used, E = cfg_.n_experts, hc = cfg_.hc_mult;
+    const int og = cfg_.o_groups, orank = cfg_.o_lora_rank;
     const int n_taps = int(cfg_.target_layers.size());
+    ingest_tile_ = std::max(B, 64);
 
     auto fbuf = [&](size_t n) { return static_cast<float *>(alloc(n * sizeof(float))); };
     auto ibuf = [&](size_t n) { return static_cast<int *>(alloc(n * sizeof(int))); };
+    auto alloc_pinned = [&](size_t bytes) -> void * {
+        void * p = nullptr;
+        ds41_check(cudaMallocHost(&p, std::max<size_t>(1, bytes)), "allocating pinned DSpark host buffer");
+        host_memory_.emplace_back(p);
+        return p;
+    };
 
     taps_ = fbuf(size_t(ring_cap_) * size_t(n_taps) * size_t(H));
-    tap_scales_ = fbuf(size_t(ring_cap_));
-    fused_ = fbuf(size_t(ring_cap_) * size_t(H));
-    kv_tmp_ = fbuf(size_t(ring_cap_) * size_t(D));
-    const size_t proj_half_elems = std::max<size_t>({
-        size_t(ring_cap_) * size_t(n_taps) * size_t(H),
+    tap_scales_ = fbuf(size_t(ingest_tile_));
+    fused_ = fbuf(size_t(ingest_tile_) * size_t(H));
+    kv_tmp_ = fbuf(size_t(ingest_tile_) * size_t(D));
+    proj_half_elems_ = std::max<size_t>({
+        size_t(ingest_tile_) * size_t(n_taps) * size_t(H),
         size_t(B) * size_t(nh) * size_t(D),
         size_t(B) * size_t(hc) * size_t(H),
         size_t(B) * size_t(cfg_.q_lora_rank),
-        size_t(B) * size_t(cfg_.o_groups) * size_t(cfg_.o_lora_rank),
+        size_t(B) * size_t(og) * size_t(orank),
         size_t(B) * size_t(F) * size_t(std::max(1, cfg_.n_expert_shared)),
     });
     x_in_half_ = static_cast<__half *>(alloc(size_t(B) * size_t(H) * sizeof(__half)));
-    proj_half_ = static_cast<__half *>(alloc(proj_half_elems * sizeof(__half)));
+    proj_half_ = static_cast<__half *>(alloc(proj_half_elems_ * sizeof(__half)));
+
+    pinned_emb_ = static_cast<float *>(alloc_pinned(size_t(H) * sizeof(float)));
+    pinned_pos_ = static_cast<int *>(alloc_pinned(sizeof(int)));
+    pinned_anchor_ = static_cast<int *>(alloc_pinned(sizeof(int)));
+    pinned_toks_ = static_cast<int *>(alloc_pinned(size_t(B + 1) * sizeof(int)));
+    pinned_confs_ = static_cast<float *>(alloc_pinned(size_t(B) * sizeof(float)));
 
     blk_emb_ = fbuf(size_t(B) * size_t(H));
     // Rows 1..B-1 of blk_emb_ are immutable noise/mask embeddings: populate once at construction.
     {
         const int64_t noise_row = int64_t(cfg_.noise_token_id);
-        embed_reader_.gather_f32(&noise_row, 1, host_emb_.data(), reference_quant_);
+        embed_reader_.gather_f32(&noise_row, 1, pinned_emb_, reference_quant_);
         for (int t = 1; t < B; ++t) {
-            ds41_check(cudaMemcpyAsync(blk_emb_ + size_t(t) * size_t(H), host_emb_.data(), size_t(H) * sizeof(float),
+            ds41_check(cudaMemcpyAsync(blk_emb_ + size_t(t) * size_t(H), pinned_emb_, size_t(H) * sizeof(float),
                                        cudaMemcpyHostToDevice, stream_), "uploading DSpark noise embed");
         }
     }
@@ -178,9 +195,22 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     q_ = fbuf(size_t(B) * size_t(nh) * size_t(D));
     kv_blk_ = fbuf(size_t(B) * size_t(D));
     att_ = fbuf(size_t(B) * size_t(nh) * size_t(D));
-    o_mid_ = fbuf(size_t(B) * size_t(cfg_.o_groups) * size_t(cfg_.o_lora_rank));
-    gin_ = fbuf(size_t(B) * size_t((nh * D) / cfg_.o_groups));
-    gout_ = fbuf(size_t(B) * size_t(cfg_.o_lora_rank));
+    o_mid_ = fbuf(size_t(B) * size_t(og) * size_t(orank));
+    gin_ = fbuf(size_t(B) * size_t((nh * D) / og));
+    gout_ = fbuf(size_t(B) * size_t(orank));
+    if (B <= kDs41VerifyDedupCols) {
+        const auto host_oa_dmap = ds41_build_oa_group_dmap(og, B);
+        if (!host_oa_dmap.empty()) {
+            oa_dmap_ = ibuf(host_oa_dmap.size());
+            ds41_check(cudaMemcpyAsync(oa_dmap_, host_oa_dmap.data(), host_oa_dmap.size() * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream_), "uploading DSpark OA dedup map");
+        }
+    }
+    for (auto & w : layers_) {
+        w.oa_use_grouped = oa_dmap_ != nullptr && w.oa.groups.size() == size_t(og) && w.oa.mat.fmt != nullptr &&
+                           size_t(B) * size_t(nh) * size_t(D) <= proj_half_elems_ &&
+                           w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, og, orank, proj_half_, o_mid_, oa_dmap_);
+    }
 
     route_scores_ = fbuf(size_t(B) * size_t(E));
     exp_ids_ = ibuf(size_t(B) * size_t(K));
@@ -214,8 +244,11 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     markov_lat_ = fbuf(size_t(cfg_.markov_rank));
     markov_lat_h_ = static_cast<__half *>(alloc(size_t(cfg_.markov_rank) * sizeof(__half)));
     markov_bias_ = fbuf(size_t(cfg_.vocab));
+    argmax_vals_ = fbuf(size_t(kDsparkArgmaxBlocks));
+    argmax_idx_ = ibuf(size_t(kDsparkArgmaxBlocks));
     dev_toks_ = ibuf(size_t(B + 1));
     dev_confs_ = fbuf(size_t(B));
+    d_pos_ = ibuf(1);
 
     ds41_check(cudaStreamSynchronize(stream_), "finishing DSpark initialization");
     std::fprintf(stderr, "deepseek41: DSpark drafter loaded (%d layers, B=%d, %d experts K=%d, %.2f GiB VRAM, exp=%s)\n",
@@ -248,13 +281,27 @@ void Ds41Dspark::project(const Mat & w, const float * x_f32, const __half * x_h,
         common::mv_f32(static_cast<const float *>(w.p), x_f32, y_f32, w.rows, w.cols, n, stream_);
         return;
     }
-    const int step = std::max(1, w.fmt->max_matvec_cols());
+    // Use widest exact matvec width (e.g. 64 for I8H/DenseTiled, 16 for X3) bounded by proj_half_ capacity.
+    const int fmt_step = std::max(1, std::max(w.fmt->max_matvec_cols(), w.fmt->max_exact_cols()));
+    const int cap_step = x_h ? n : std::max(1, int(proj_half_elems_ / size_t(std::max(1, w.cols))));
+    const int step = std::min(fmt_step, cap_step);
     for (int d = 0; d < n; d += step) {
         const int nd = std::min(step, n - d);
         const __half * xin_h = x_h ? (x_h + size_t(d) * size_t(w.cols)) : proj_half_;
         if (!x_h) common::f32_to_half(x_f32 + size_t(d) * size_t(w.cols), proj_half_, nd * w.cols, stream_);
         w.fmt->matvec_f32(w, xin_h, y_f32 + size_t(d) * size_t(w.rows), nd, stream_);
     }
+}
+
+void Ds41Dspark::project_pair(const Mat & a, const Mat & b, const float * x_f32, const __half * x_h,
+                              float * ya, float * yb, int n) {
+    if (n <= 0) return;
+    if (x_h && a.fmt && a.fmt == b.fmt && a.cols == b.cols && n <= a.fmt->max_matvec_cols() &&
+        a.fmt->pair_matvec_f32(a, b, x_h, ya, yb, n, stream_)) {
+        return;
+    }
+    project(a, x_f32, x_h, ya, n);
+    project(b, x_f32, x_h, yb, n);
 }
 
 void Ds41Dspark::mhc_prepare(const Ds41Mhc & w) {
@@ -287,88 +334,124 @@ void Ds41Dspark::capture_tap(int layer, const float * h_hc, const float * pre, i
 void Ds41Dspark::ingest_context(int pos, int n) {
     if (n <= 0) return;
     const int H = cfg_.hidden, D = cfg_.head_dim, rd = cfg_.rope_dim;
+    const int tap_w = int(cfg_.target_layers.size()) * H;
     if (n > ring_cap_)
         throw std::invalid_argument("deepseek41 dspark: ingest_context batch exceeds buffer");
 
-    if (fc_.mat.fmt) {
-        const int tap_w = int(cfg_.target_layers.size()) * H;
-        ds41_dspark_f32_to_half_rowscale(taps_, proj_half_, tap_scales_, n, tap_w, stream_);
-        project(fc_.mat, taps_, proj_half_, fused_, n);
-        ds41_dspark_scale_rows(fused_, tap_scales_, n, H, stream_);
-    } else {
-        project(fc_.mat, taps_, nullptr, fused_, n);
-    }
-    common::rmsnorm(fused_, enc_norm_, fused_, nullptr, H, cfg_.rms_eps, stream_, n);
+    // Process in ingest_tile_-row chunks (64 rows) so fused_/kv_tmp_/proj_half_ stay tiny (~3.3 MiB vs 58.5 MiB),
+    // fc_ runs at full max_exact_cols (64), and enc_norm produces proj_half_ once for all 3 w.kv projections.
+    for (int off = 0; off < n; off += ingest_tile_) {
+        const int nt = std::min(ingest_tile_, n - off);
+        const float * taps_tile = taps_ + size_t(off) * size_t(tap_w);
+        if (fc_.mat.fmt) {
+            ds41_dspark_f32_to_half_rowscale(taps_tile, proj_half_, tap_scales_, nt, tap_w, stream_);
+            project(fc_.mat, taps_tile, proj_half_, fused_, nt);
+            ds41_dspark_scale_rows(fused_, tap_scales_, nt, H, stream_);
+        } else {
+            project(fc_.mat, taps_tile, nullptr, fused_, nt);
+        }
+        common::rmsnorm(fused_, enc_norm_, fused_, proj_half_, H, cfg_.rms_eps, stream_, nt);
 
-    for (int l = 0; l < cfg_.n_layer; ++l) {
-        const auto & w = layers_[size_t(l)];
-        project(w.kv.mat, fused_, nullptr, kv_tmp_, n);
-        common::rmsnorm(kv_tmp_, w.kv_norm, kv_tmp_, nullptr, D, cfg_.rms_eps, stream_, n);
-        ds41_rope_tail(kv_tmp_, 1, D, rd, rope_freqs_, pos, 1, false, n, stream_);
-        ds41_swa_write_ring(kv_tmp_, ctx_kv_.row(l, true, 0), D, ring_cap_, pos, n, stream_);
+        for (int l = 0; l < cfg_.n_layer; ++l) {
+            const auto & w = layers_[size_t(l)];
+            project(w.kv.mat, fused_, proj_half_, kv_tmp_, nt);
+            common::rmsnorm(kv_tmp_, w.kv_norm, kv_tmp_, nullptr, D, cfg_.rms_eps, stream_, nt);
+            ds41_rope_tail(kv_tmp_, 1, D, rd, rope_freqs_, pos + off, 1, false, nt, stream_);
+            ds41_swa_write_ring(kv_tmp_, ctx_kv_.row(l, true, 0), D, ring_cap_, pos + off, nt, stream_);
+        }
     }
     if (pos == 0 || pos > ctx_pos_) ctx_valid_from_ = pos;
     ctx_pos_ = pos + n;
     if (ctx_pos_ > ring_cap_) ctx_valid_from_ = std::max(ctx_valid_from_, ctx_pos_ - ring_cap_);
 }
 
-std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max_draft, const Mat & lm_head,
-                                        std::vector<float> * confs_out) {
-    const int B = cfg_.block_size;
-    const int max_slots = max_draft_slots();
-    const int mk = std::min(max_draft, max_slots);
-    const int need_from = std::max(0, anchor_pos - cfg_.sliding_window + 1);
-    if (mk <= 0 || ctx_pos_ < anchor_pos || need_from < ctx_valid_from_) return {};
+template <class Fn>
+void Ds41Dspark::run_or_capture(GraphSlot & slot, Fn && fn) {
+    if (disable_graphs_ || slot.failed) {
+        fn();
+        return;
+    }
+    if (slot.exec) {
+        ds41_check(cudaGraphLaunch(slot.exec.get(), stream_), "launching DSpark CUDA graph");
+        return;
+    }
+    if (!slot.warmed) {
+        fn();
+        slot.warmed = true;
+        return;
+    }
+    try {
+        // Ensure prior stream work (including first eager warm-up) finishes before graph capture.
+        ds41_check(cudaStreamSynchronize(stream_), "draining stream before DSpark graph capture");
+        cudaGraph_t g = capture_graph(stream_, fn);
+        slot.exec.reset(instantiate_graph(g));
+        ds41_check(cudaGraphLaunch(slot.exec.get(), stream_), "launching captured DSpark CUDA graph");
+    } catch (const std::exception & e) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "deepseek41 dspark: CUDA graph disabled after capture fallback: %s\n", e.what());
+        slot.exec.reset();
+        slot.failed = true;
+        fn();
+    }
+}
 
+void Ds41Dspark::run_trunk_ops(int anchor_pos, const int * pos_dev, bool need_conf) {
+    const int B = cfg_.block_size;
     const int H = cfg_.hidden, F = cfg_.ff_exp, D = cfg_.head_dim, nh = cfg_.n_heads;
     const int rd = cfg_.rope_dim, K = cfg_.n_experts_used, E = cfg_.n_experts, hc = cfg_.hc_mult;
     const int og = cfg_.o_groups, orank = cfg_.o_lora_rank, gwidth = (nh * D) / og;
+    const int V = cfg_.vocab, R = cfg_.markov_rank;
+    const int slot0 = cfg_.sample_from_anchor ? 0 : 1;
 
-    // 1. Update anchor row 0 of blk_emb_ (rows 1..B-1 hold immutable noise embeddings) and broadcast to hc streams.
-    const int64_t anchor_row = int64_t(anchor);
-    embed_reader_.gather_f32(&anchor_row, 1, host_emb_.data(), reference_quant_);
-    ds41_check(cudaMemcpyAsync(blk_emb_, host_emb_.data(), size_t(H) * sizeof(float),
-                               cudaMemcpyHostToDevice, stream_), "uploading DSpark anchor embed");
     ds41_broadcast_embed(blk_emb_, h_, hc, H, B, stream_);
     if (!cfg_.hc_single_pass) ds41_init_pre(pre_, hc, B, stream_);
 
-    // 2. Run 3 DSpark layers over the B-token block.
     const float attn_scale = 1.0f / std::sqrt(float(D));
     for (int l = 0; l < cfg_.n_layer; ++l) {
         const auto & w = layers_[size_t(l)];
 
-        // Attention sublayer (mHC -> qa/qb/kv -> bidirectional SWA+block MQA -> inv RoPE -> oa/ob -> mHC post)
+        // Attention sublayer (mHC -> paired qa/kv -> qb -> bidirectional SWA+block MQA -> inv RoPE -> grouped oa -> ob -> mHC post)
         mhc_prepare(w.attn);
-        project(w.qa.mat, x_, x_in_half_, qr_, B);
-        common::rmsnorm(qr_, w.qa_norm, qr_, nullptr, cfg_.q_lora_rank, cfg_.rms_eps, stream_, B);
-        project(w.qb.mat, qr_, nullptr, q_, B);
-        ds41_rope_tail(q_, nh, D, rd, rope_freqs_, anchor_pos, 1, false, B, stream_);
+        project_pair(w.qa.mat, w.kv.mat, x_, x_in_half_, qr_, kv_blk_, B);
+        common::rmsnorm(qr_, w.qa_norm, qr_, proj_half_, cfg_.q_lora_rank, cfg_.rms_eps, stream_, B);
+        project(w.qb.mat, qr_, proj_half_, q_, B);
+        ds41_rope_tail(q_, nh, D, rd, rope_freqs_, anchor_pos, 1, false, B, stream_, pos_dev);
 
-        project(w.kv.mat, x_, x_in_half_, kv_blk_, B);
         common::rmsnorm(kv_blk_, w.kv_norm, kv_blk_, nullptr, D, cfg_.rms_eps, stream_, B);
-        ds41_rope_tail(kv_blk_, 1, D, rd, rope_freqs_, anchor_pos, 1, false, B, stream_);
+        ds41_rope_tail(kv_blk_, 1, D, rd, rope_freqs_, anchor_pos, 1, false, B, stream_, pos_dev);
 
         ds41_dspark_swa_attn(q_, w.sinks, ctx_kv_.row(l, true, 0), kv_blk_, att_,
-                             nh, D, cfg_.sliding_window, ring_cap_, anchor_pos, B, attn_scale, stream_);
-        ds41_rope_tail(att_, nh, D, rd, rope_freqs_, anchor_pos, 1, true, B, stream_);
+                             nh, D, cfg_.sliding_window, ring_cap_, anchor_pos, B, attn_scale, stream_, pos_dev);
+        ds41_rope_tail(att_, nh, D, rd, rope_freqs_, anchor_pos, 1, true, B, stream_, pos_dev);
 
-        for (int gr = 0; gr < og; ++gr) {
-            common::gather_cols(att_, nh * D, gr * gwidth, gwidth, B, gin_, stream_);
-            project(w.oa.groups[size_t(gr)], gin_, nullptr, gout_, B);
-            ds41_scatter_cols(gout_, orank, og * orank, gr * orank, B, o_mid_, stream_);
+        if (w.oa_use_grouped) {
+            common::f32_to_half(att_, proj_half_, B * nh * D, stream_);
+            if (!w.oa.mat.fmt->grouped_matvec_f32_dedup(w.oa.mat, proj_half_, o_mid_, og, orank, oa_dmap_, stream_))
+                throw std::runtime_error("deepseek41 dspark: grouped OA dispatch failed unexpectedly");
+        } else {
+            for (int gr = 0; gr < og; ++gr) {
+                common::gather_cols(att_, nh * D, gr * gwidth, gwidth, B, gin_, stream_);
+                project(w.oa.groups[size_t(gr)], gin_, nullptr, gout_, B);
+                ds41_scatter_cols(gout_, orank, og * orank, gr * orank, B, o_mid_, stream_);
+            }
         }
         project(w.ob.mat, o_mid_, nullptr, y_, B);
         ds41_hc_post(y_, h_, post_, comb_, h_, hc, H, B, stream_);
 
-        // FFN sublayer (mHC -> shared expert + router + 128 resident experts K=3 -> moe_sum -> mHC post)
+        // FFN sublayer (mHC -> paired shared expert + router + 128 resident experts K=3 -> moe_sum -> mHC post)
         mhc_prepare(w.ffn);
         const float * shared_ptr = nullptr;
         if (cfg_.n_expert_shared) {
             const int sh_w = F * cfg_.n_expert_shared;
-            project(w.shared_gate.mat, x_, x_in_half_, sh_gate_, B);
-            project(w.shared_up.mat, x_, x_in_half_, sh_up_, B);
-            swiglu_clamp_f32_rows(sh_gate_, sh_up_, sh_act_, B, sh_w, cfg_.swiglu_clamp_shexp[size_t(l)], stream_);
-            project(w.shared_down.mat, sh_act_, nullptr, sh_out_, B);
+            project_pair(w.shared_gate.mat, w.shared_up.mat, x_, x_in_half_, sh_gate_, sh_up_, B);
+            if (w.shared_down.mat.fmt && size_t(B) * size_t(sh_w) <= proj_half_elems_) {
+                ds41_swiglu_clamp_f32_to_half(sh_gate_, sh_up_, proj_half_, B * sh_w,
+                                              cfg_.swiglu_clamp_shexp[size_t(l)], stream_);
+                project(w.shared_down.mat, nullptr, proj_half_, sh_out_, B);
+            } else {
+                swiglu_clamp_f32_rows(sh_gate_, sh_up_, sh_act_, B, sh_w, cfg_.swiglu_clamp_shexp[size_t(l)], stream_);
+                project(w.shared_down.mat, sh_act_, nullptr, sh_out_, B);
+            }
             shared_ptr = sh_out_;
         }
         project(w.router.mat, x_, x_in_half_, route_scores_, B);
@@ -398,51 +481,115 @@ std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max
         ds41_hc_post(y_, h_, post_, comb_, h_, hc, H, B, stream_);
     }
 
-    // 3. Final collapse + output_norm + target LM head on the active slots.
-    const int slot0 = cfg_.sample_from_anchor ? 0 : 1;
+    // Final collapse + output_norm + slot-0 Markov latent & confidence (ready before target LM head).
     ds41_hc_collapse_into(h_, nullptr, h_final_, 0, H, hc, H, B, stream_);
     common::rmsnorm(h_final_, output_norm_, h_final_, x_in_half_, H, cfg_.rms_eps, stream_, B);
+    ds41_dspark_gather_row(markov_w1_, markov_w1_bf16_, dev_toks_, markov_lat_, markov_lat_h_, V, R, stream_);
+    if (need_conf) {
+        ds41_dspark_conf_dot(conf_proj_, h_final_ + size_t(slot0) * size_t(H), markov_lat_,
+                             H, R, dev_confs_, stream_);
+    }
+}
+
+void Ds41Dspark::run_head_ops(const Mat & lm_head, int mk, bool need_conf) {
+    const int H = cfg_.hidden, V = cfg_.vocab, R = cfg_.markov_rank;
+    const int slot0 = cfg_.sample_from_anchor ? 0 : 1;
     project(lm_head, h_final_ + size_t(slot0) * size_t(H), x_in_half_ + size_t(slot0) * size_t(H),
             logits_, mk);
-
-    // 4. Sequential Markov chain (+ optional confidence head when thresholded or observed).
-    const int a_int = int(anchor);
-    const int V = cfg_.vocab, R = cfg_.markov_rank;
-    const bool need_conf = conf_proj_ && (conf_thresh_ > 0.0f || confs_out != nullptr);
-    ds41_check(cudaMemcpyAsync(dev_toks_, &a_int, sizeof(int), cudaMemcpyHostToDevice, stream_),
-               "uploading DSpark anchor token");
     for (int k = 0; k < mk; ++k) {
-        ds41_dspark_gather_row(markov_w1_, markov_w1_bf16_, dev_toks_ + k, markov_lat_, markov_lat_h_, V, R, stream_);
+        if (k > 0) {
+            ds41_dspark_gather_row(markov_w1_, markov_w1_bf16_, dev_toks_ + k, markov_lat_, markov_lat_h_, V, R, stream_);
+            if (need_conf) {
+                ds41_dspark_conf_dot(conf_proj_, h_final_ + size_t(slot0 + k) * size_t(H), markov_lat_,
+                                     H, R, dev_confs_ + k, stream_);
+            }
+        }
         project(markov_w2_.mat, markov_lat_, markov_lat_h_, markov_bias_, 1);
-        ds41_dspark_add_inplace(logits_ + size_t(k) * size_t(V), markov_bias_, V, stream_);
-        common::argmax(logits_ + size_t(k) * size_t(V), V, dev_toks_ + k + 1, stream_);
-        if (need_conf) {
-            ds41_dspark_conf_dot(conf_proj_, h_final_ + size_t(slot0 + k) * size_t(H), markov_lat_,
-                                 H, R, dev_confs_ + k, stream_);
+        ds41_dspark_add_argmax(logits_ + size_t(k) * size_t(V), markov_bias_, V,
+                               argmax_vals_, argmax_idx_, dev_toks_ + k + 1, stream_);
+    }
+}
+
+std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max_draft, const Mat & lm_head,
+                                        std::vector<float> * confs_out,
+                                        const std::function<bool(float)> & admit_slot0) {
+    const int max_slots = max_draft_slots();
+    const int mk = std::min(max_draft, max_slots);
+    const int need_from = std::max(0, anchor_pos - cfg_.sliding_window + 1);
+    if (mk <= 0 || ctx_pos_ < anchor_pos || need_from < ctx_valid_from_) return {};
+
+    const int H = cfg_.hidden;
+    const bool need_conf = conf_proj_ && (conf_thresh_ > 0.0f || confs_out != nullptr || bool(admit_slot0));
+    const bool check_early_exit = conf_proj_ && (bool(admit_slot0) || conf_thresh_ > 0.0f);
+
+    // 1. Pinned H2D upload of anchor embedding, dynamic anchor_pos scalar, and anchor token ID.
+    const int64_t anchor_row = int64_t(anchor);
+    embed_reader_.gather_f32(&anchor_row, 1, pinned_emb_, reference_quant_);
+    *pinned_pos_ = anchor_pos;
+    *pinned_anchor_ = int(anchor);
+    ds41_check(cudaMemcpyAsync(blk_emb_, pinned_emb_, size_t(H) * sizeof(float),
+                               cudaMemcpyHostToDevice, stream_), "uploading DSpark anchor embed");
+    ds41_check(cudaMemcpyAsync(d_pos_, pinned_pos_, sizeof(int), cudaMemcpyHostToDevice, stream_),
+               "uploading DSpark anchor pos");
+    ds41_check(cudaMemcpyAsync(dev_toks_, pinned_anchor_, sizeof(int), cudaMemcpyHostToDevice, stream_),
+               "uploading DSpark anchor token");
+
+    // 2. Stage A (CUDA-graphed): 3 DSpark layers + collapse + rmsnorm + slot-0 Markov latent & conf[0].
+    run_or_capture(graph_trunk_[need_conf ? 1 : 0], [&] {
+        run_trunk_ops(anchor_pos, d_pos_, need_conf);
+    });
+
+    // 3. Pre-LM-head slot-0 early-exit: skips ~834 MiB (target lm_head + 5x markov_w2) on rejected steps.
+    if (check_early_exit) {
+        ds41_check(cudaMemcpyAsync(pinned_confs_, dev_confs_, sizeof(float), cudaMemcpyDeviceToHost, stream_),
+                   "reading DSpark slot-0 confidence");
+        ds41_check(cudaStreamSynchronize(stream_), "syncing DSpark slot-0 confidence");
+        const float c0 = pinned_confs_[0];
+        const bool keep0 = admit_slot0 ? admit_slot0(c0) : (std::isfinite(c0) && c0 >= conf_thresh_);
+        if (!keep0) {
+            if (confs_out) *confs_out = {c0};
+            return {};
         }
     }
 
-    std::vector<int> h_toks(size_t(mk + 1), 0);
-    std::vector<float> h_confs;
-    ds41_check(cudaMemcpyAsync(h_toks.data(), dev_toks_, h_toks.size() * sizeof(int),
+    // 4. Stage B (CUDA-graphed): target LM head + sequential Markov chain with 128-CTA fused add+argmax.
+    GraphSlot * head_slot = nullptr;
+    for (auto & hg : graph_heads_) {
+        if (hg.head_ptr == lm_head.p && hg.mk == mk && hg.need_conf == need_conf) {
+            head_slot = &hg.slot;
+            break;
+        }
+    }
+    if (!head_slot && graph_heads_.size() < 16) {
+        graph_heads_.push_back({lm_head.p, mk, need_conf, {}});
+        head_slot = &graph_heads_.back().slot;
+    }
+    if (head_slot) {
+        run_or_capture(*head_slot, [&] { run_head_ops(lm_head, mk, need_conf); });
+    } else {
+        run_head_ops(lm_head, mk, need_conf);
+    }
+
+    ds41_check(cudaMemcpyAsync(pinned_toks_, dev_toks_, size_t(mk + 1) * sizeof(int),
                                cudaMemcpyDeviceToHost, stream_), "reading DSpark draft tokens");
     if (need_conf) {
-        h_confs.assign(size_t(mk), 1.0f);
-        ds41_check(cudaMemcpyAsync(h_confs.data(), dev_confs_, h_confs.size() * sizeof(float),
+        ds41_check(cudaMemcpyAsync(pinned_confs_, dev_confs_, size_t(mk) * sizeof(float),
                                    cudaMemcpyDeviceToHost, stream_), "reading DSpark confidences");
-    } else if (confs_out) {
-        h_confs.assign(size_t(mk), 1.0f);
     }
     ds41_check(cudaStreamSynchronize(stream_), "syncing DSpark draft output");
 
     std::vector<uint32_t> out;
     out.reserve(size_t(mk));
     for (int k = 0; k < mk; ++k) {
-        if (need_conf && conf_thresh_ > 0.0f && (!std::isfinite(h_confs[size_t(k)]) || h_confs[size_t(k)] < conf_thresh_))
+        if (need_conf && conf_thresh_ > 0.0f &&
+            (!std::isfinite(pinned_confs_[k]) || pinned_confs_[k] < conf_thresh_))
             break;
-        out.push_back(uint32_t(h_toks[size_t(k + 1)]));
+        out.push_back(uint32_t(pinned_toks_[k + 1]));
     }
-    if (confs_out) *confs_out = std::move(h_confs);
+    if (confs_out) {
+        if (need_conf) confs_out->assign(pinned_confs_, pinned_confs_ + mk);
+        else confs_out->assign(size_t(mk), 1.0f);
+    }
     return out;
 }
 

@@ -625,6 +625,55 @@ void MixedExpertCache::release_bank(int layer) {
     it->second->synced = true;
     s.banks.erase(it);
 }
+void MixedExpertCache::commit_verify_heat(int layer, const std::vector<int> & committed_ids, int n_committed) {
+    auto & s = *state_;
+    if (layer < 0 || layer >= s.layers || committed_ids.empty() || n_committed <= 0) return;
+    const auto it = s.banks.find(layer);
+    if (it == s.banks.end()) return;
+    auto & bank = *it->second;
+    const bool use_adaptive = s.adaptive_heat && !host_coherent();
+    if (++s.gen == 0) { std::fill(s.mark.begin(), s.mark.end(), 0u); s.gen = 1; }
+    std::vector<int> uniq;
+    uniq.reserve(committed_ids.size());
+    for (int id : committed_ids) {
+        if (id < 0 || id >= s.experts) continue;
+        ++s.frequency[size_t(layer) * size_t(s.experts) + size_t(id)];
+        if (s.mark[size_t(id)] != s.gen) {
+            s.mark[size_t(id)] = s.gen;
+            uniq.push_back(id);
+        }
+    }
+    for (int j = 0; j < bank.cap; ++j) {
+        const int e = bank.ids[size_t(j)];
+        if (e >= 0 && s.mark[size_t(e)] == s.gen) bank.ages[size_t(j)] = ++s.clock;
+    }
+    for (int id : uniq) {
+        const size_t k = size_t(layer) * size_t(s.experts) + size_t(id);
+        s.heat[k] = s.heat_of(layer, id) + 1.f;
+        s.heat_at[k] = s.layer_uses[size_t(layer)];
+    }
+    if (use_adaptive) {
+        const size_t per_tok = committed_ids.size() / size_t(n_committed);
+        if (per_tok > 0) {
+            std::vector<int> tok_uniq;
+            tok_uniq.reserve(per_tok);
+            for (int t = 0; t < n_committed; ++t) {
+                s.policy.decay_layer(layer, ExpertHeatPolicy::kShortDecay, ExpertHeatPolicy::kLongDecay);
+                tok_uniq.clear();
+                for (size_t i = 0; i < per_tok; ++i) {
+                    const int id = committed_ids[size_t(t) * per_tok + i];
+                    if (id >= 0 && id < s.experts && std::find(tok_uniq.begin(), tok_uniq.end(), id) == tok_uniq.end())
+                        tok_uniq.push_back(id);
+                }
+                s.policy.credit_decode(layer, tok_uniq, 1.0f);
+            }
+        } else {
+            s.policy.decay_layer(layer, ExpertHeatPolicy::kShortDecay, ExpertHeatPolicy::kLongDecay);
+            s.policy.credit_decode(layer, uniq, 1.0f);
+        }
+    }
+}
+
 void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); if (s.policy.layers) s.policy.reset(); }
 void MixedExpertCache::add_device_counters(uint64_t hits, uint64_t misses, uint64_t prefetched, uint64_t bytes) {
     auto & s = *state_; s.counters.hits += hits; s.counters.misses += misses; s.counters.transfer_bytes += bytes; s.prefetch_count += prefetched;

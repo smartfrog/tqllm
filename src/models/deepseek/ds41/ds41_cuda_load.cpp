@@ -296,12 +296,20 @@ Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int grou
 
 void Ds41Cuda::apply_dspark_conf(bool any_partial, bool log_threshold) {
     if (!dspark) return;
-    const float thresh = ds41_resolve_dspark_conf(dspark_conf_env, any_partial);
-    dspark->set_conf_thresh(thresh);
+    dspark_policy.configure(any_partial, dspark_conf_env);
+    // In explicit mode, pass the fixed threshold directly to Ds41Dspark; in auto mode, DsparkSpecPolicy
+    // gates slot 0 early-exit and cumulative-survival depth online, so keep Ds41Dspark's static cutoff at 0.
+    const float static_thresh = dspark_conf_env >= 0.0f ? dspark_conf_env : 0.0f;
+    dspark->set_conf_thresh(static_thresh);
     if (log_threshold) {
-        std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (%s)\n",
-                     double(thresh),
-                     dspark_conf_env < 0.0f ? (any_partial ? "auto/partial-VRAM" : "auto/full-VRAM") : "explicit");
+        if (dspark_conf_env < 0.0f) {
+            std::fprintf(stderr, "deepseek41 dspark: cumulative survival threshold = %.2f (%s)\n",
+                         double(dspark_policy.active_threshold()),
+                         any_partial ? "auto/partial-VRAM" : "auto/full-VRAM");
+        } else {
+            std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (explicit)\n",
+                         double(static_thresh));
+        }
     }
 }
 

@@ -966,7 +966,6 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                            "capturing hidden state");
             }
         }
-        if (dspark_keep > 0) dspark->ingest_context(pos + dspark_off, dspark_keep);
         gate.commit();
         auto t_post_relay = std::chrono::steady_clock::time_point{};
         if (hi < cfg.n_layer) {
@@ -997,6 +996,8 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                 if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
             }
         }
+        // Run DSpark context ingestion AFTER pick_next_token / broadcast so peer ranks are never stalled.
+        if (dspark_keep > 0) dspark->ingest_context(pos + dspark_off, dspark_keep);
         synchronize();
         lap(Ds41Prof::head);
         if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
@@ -1834,7 +1835,6 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             }
         }
 
-        if (dspark_keep_n > 0) dspark->ingest_context(dspark_keep_start, dspark_keep_n);
         gate.commit();
         if (hi < cfg.n_layer) {
             relay_buffers(outgoing, true, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand, pf.cand_stride);
@@ -1859,6 +1859,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         }
         // only spec_prefill_step samples here (prefill_state never asks for a token): the client's sampling
         if (do_sample) next_out = pick_next_token(uint32_t(wpos + n), /*need_logits_on_rank0=*/true, /*client=*/true);
+        // Ingest retained prefill taps after pick_next_token so TTFT / Rank-0 broadcast is never delayed.
+        if (dspark_keep_n > 0) dspark->ingest_context(dspark_keep_start, dspark_keep_n);
         // On single-GPU or after rank 0 received the final sampled logits from the last rank,
         // every rank has completed up to wpos + n; on intermediate split windows keep layer-level progress.
         if (!tp || (tp->rank() == 0 && do_sample))

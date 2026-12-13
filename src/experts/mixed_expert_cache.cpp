@@ -12,10 +12,10 @@ void dump_expert_links(const char * why) {
 MixedExpertCache::MixedExpertCache(int l, int e, int h, int f, int c, size_t b, Source s, cudaStream_t st)
     : state_(std::make_unique<State>(l, e, h, f, c, b, std::move(s), st)) {}
 MixedExpertCache::~MixedExpertCache() = default;
-std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids, int temporary_slots) { return prepare_impl(layer, ids, temporary_slots, false, false, true, 1); }
-std::vector<int> MixedExpertCache::prepare_verify(int layer, const std::vector<int> & ids, int n_tokens) { return prepare_impl(layer, ids, 0, false, false, true, std::max(1, n_tokens)); }
-std::vector<int> MixedExpertCache::prepare_prefill_lot(int layer, const std::vector<int> & ids, int temporary_slots, bool protect_scan) { return prepare_impl(layer, ids, temporary_slots, true, protect_scan, true, 1); }
-std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int> & ids, int temporary_slots, bool prefill_lot, bool protect_scan, bool demand_accounting, int verify_tokens) {
+std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids, int temporary_slots) { return prepare_impl(layer, ids, temporary_slots, false, false, true, 1, false); }
+std::vector<int> MixedExpertCache::prepare_verify(int layer, const std::vector<int> & ids, int n_tokens, bool defer_heat) { return prepare_impl(layer, ids, 0, false, false, true, std::max(1, n_tokens), defer_heat); }
+std::vector<int> MixedExpertCache::prepare_prefill_lot(int layer, const std::vector<int> & ids, int temporary_slots, bool protect_scan) { return prepare_impl(layer, ids, temporary_slots, true, protect_scan, true, 1, false); }
+std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int> & ids, int temporary_slots, bool prefill_lot, bool protect_scan, bool demand_accounting, int verify_tokens, bool defer_heat) {
     auto & s = *state_;
     if (s.tier && !s.tier_prefetch && !s.miss_stream)
         throw std::logic_error("mixed cache: demand-only host tier requires a bound miss stream");
@@ -367,12 +367,36 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         repacked.resize(pipeline ? kLoaderLot : early_dma ? 1 : incoming.size());
         if (!pipeline && !early_dma) repack(0, incoming.size());
     }
+    const bool defer_verify_heat = defer_heat && verify_tokens > 1 && !prefill_lot && !temporary_slots;
     const bool use_adaptive = demand_accounting && s.adaptive_heat && !host_coherent();
     const bool restore_policy_on_err = use_adaptive && !temporary_slots && !prefill_lot && !incoming.empty();
     std::vector<uint8_t> protected_slots; bool use_prob_lru = false; ExpertHeatPolicy::LayerSnapshot policy_snap;
     if (use_adaptive && !temporary_slots && !incoming.empty()) {
-        if (prefill_lot) { if (protect_scan) s.policy.mark_top_slots(layer, bank->ids, bank->ages, std::max(0, bank->cap - ExpertHeatPolicy::scan_slots_for(bank->cap)), protected_slots); }
-        else { policy_snap = s.policy.save_layer(layer); s.policy.prepare_decode(layer, bank->cap, bank->ids, bank->ages, missing, protected_slots, use_prob_lru, int(needed.size()), verify_tokens); }
+        if (prefill_lot) {
+            if (protect_scan) s.policy.mark_top_slots(layer, bank->ids, bank->ages, std::max(0, bank->cap - ExpertHeatPolicy::scan_slots_for(bank->cap)), protected_slots);
+        } else if (defer_verify_heat) {
+            // Speculative verify: adapt w_long only from token-0 (guaranteed anchor) misses, and protect hot residents
+            // in probation mode so unaccepted draft misses never evict warm working-set experts.
+            policy_snap = s.policy.save_layer(layer);
+            const size_t anchor_k = ids.size() / size_t(verify_tokens);
+            std::vector<int> anchor_missing;
+            anchor_missing.reserve(anchor_k);
+            for (size_t a = 0; a < anchor_k; ++a) {
+                const int e = ids[a];
+                if (s.where[e] < 0 && std::find(anchor_missing.begin(), anchor_missing.end(), e) == anchor_missing.end())
+                    anchor_missing.push_back(e);
+            }
+            s.policy.prepare_decode(layer, bank->cap, bank->ids, bank->ages, anchor_missing, protected_slots, use_prob_lru,
+                                    int(std::max<size_t>(1, anchor_k)), 1);
+            const int eff_prob = ExpertHeatPolicy::probation_slots_for(bank->cap);
+            if (eff_prob > 0) {
+                s.policy.mark_top_slots(layer, bank->ids, bank->ages, bank->cap - eff_prob, protected_slots);
+                use_prob_lru = true;
+            }
+        } else {
+            policy_snap = s.policy.save_layer(layer);
+            s.policy.prepare_decode(layer, bank->cap, bank->ids, bank->ages, missing, protected_slots, use_prob_lru, int(needed.size()), verify_tokens);
+        }
     }
     try {
     for (size_t in_idx = 0; in_idx < incoming.size(); ++in_idx) {
@@ -680,16 +704,25 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     for (size_t a = 0; a < ids.size(); ++a) s.missed[a] = s.mark[ids[a]] == s.gen + 0x80000000u ? 1 : 0;
     for (const auto & in : incoming) s.mark[in.id] = s.gen;
     s.counters.hits += needed.size() - incoming.size();
-    for (int id : ids) { ++s.frequency[size_t(layer) * s.experts + id]; bank->ages[s.where[id]] = ++s.clock; }
-    for (int id : needed) {
-        const size_t k = size_t(layer) * s.experts + id;
-        s.heat[k] = s.heat_of(layer, id) + 1.f; s.heat_at[k] = s.layer_uses[size_t(layer)];
-    }
-    if (use_adaptive && !temporary_slots) {
-        if (prefill_lot) s.policy.credit_prefill_lot(layer, needed);
-        else {
-            if (incoming.empty()) s.policy.decay_layer(layer, ExpertHeatPolicy::kShortDecay, ExpertHeatPolicy::kLongDecay);
-            s.policy.credit_decode(layer, needed, verify_tokens > 1 ? (1.0f / float(verify_tokens)) : 1.0f);
+    if (defer_verify_heat) {
+        // Place newly loaded verify misses at age 0 (lowest LRU priority in probation); commit_verify_heat()
+        // promotes only the experts used by actually committed tokens 0..k-1.
+        for (const auto & in : incoming) {
+            const int sl = s.where[in.id];
+            if (sl >= 0 && sl < int(bank->ages.size())) bank->ages[size_t(sl)] = 0;
+        }
+    } else {
+        for (int id : ids) { ++s.frequency[size_t(layer) * s.experts + id]; bank->ages[s.where[id]] = ++s.clock; }
+        for (int id : needed) {
+            const size_t k = size_t(layer) * s.experts + id;
+            s.heat[k] = s.heat_of(layer, id) + 1.f; s.heat_at[k] = s.layer_uses[size_t(layer)];
+        }
+        if (use_adaptive && !temporary_slots) {
+            if (prefill_lot) s.policy.credit_prefill_lot(layer, needed);
+            else {
+                if (incoming.empty()) s.policy.decay_layer(layer, ExpertHeatPolicy::kShortDecay, ExpertHeatPolicy::kLongDecay);
+                s.policy.credit_decode(layer, needed, verify_tokens > 1 ? (1.0f / float(verify_tokens)) : 1.0f);
+            }
         }
     }
     if (!same_layer_hit) std::fill(bank->in_use.begin(), bank->in_use.end(), 0);

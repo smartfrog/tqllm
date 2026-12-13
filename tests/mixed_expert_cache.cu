@@ -1533,6 +1533,26 @@ static void run() {
             }
             for (int e = 0; e < 6; ++e)
                 require(tc.resident(0, e), "prepare_verify must preserve hot decode residents");
+
+            // Deferred verify heat + commit_verify_heat: rejected speculative misses get zero heat/age promotion
+            // and are evicted before warm residents, while committed anchor experts keep top rank.
+            for (int e = 0; e < cap; ++e) init_ids[size_t(e)] = e;
+            tc.prepare_for_compute(0, init_ids);
+            for (int step = 0; step < 12; ++step) tc.prepare_for_compute(0, {0, 1, 2, 3, 4, 5});
+            tc.prepare_verify(0, {0, 1, 64, 65, 66, 67, 68, 69}, 4, /*defer_heat=*/true);
+            tc.wait_misses();
+            tc.commit_verify_heat(0, {0, 1}, 1);  // only anchor token 0 committed; 64..69 were rejected drafts
+            const auto ranked = tc.hot_resident_experts(0);
+            require(ranked.size() == size_t(cap), "deferred verify hot_resident_experts size mismatch");
+            for (int i = 0; i < 6; ++i)
+                require(ranked[size_t(i)] < 6, "committed hot residents must remain top-6 after deferred verify");
+            // Next 6 misses must evict the rejected speculative experts (64..69) before warm decode residents (0..5).
+            tc.prepare_for_compute(0, {70, 71, 72, 73, 74, 75});
+            for (int e = 0; e < 6; ++e)
+                require(tc.resident(0, e), "warm residents survived eviction after rejected speculative verify");
+            int rej_left = 0;
+            for (int e = 64; e <= 69; ++e) if (tc.resident(0, e)) ++rej_left;
+            require(rej_left == 0, "rejected speculative misses (age=0) must be evicted first");
             tc.set_miss_stream(nullptr);
         }
         check(cudaStreamDestroy(ms));

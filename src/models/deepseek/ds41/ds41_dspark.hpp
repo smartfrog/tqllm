@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,7 @@ struct Ds41DsparkLayer {
     const float * router_bias = nullptr;
     Mat exp_gate, exp_up, exp_down;
     bool exp_use_dedup = false;
+    bool oa_use_grouped = false;
 };
 
 class Ds41Dspark {
@@ -50,23 +52,52 @@ public:
 
     // Draft up to `max_draft` tokens (<= block_size) starting from `anchor` at `anchor_pos`.
     // Context rings must contain all positions < anchor_pos within the sliding window.
+    // When `admit_slot0` is set (or `conf_thresh_ > 0` without full-probe observation), slot 0's confidence
+    // is evaluated BEFORE the target LM head and Markov projections to skip ~834 MiB of reads on rejects.
     std::vector<uint32_t> draft(uint32_t anchor, int anchor_pos, int max_draft, const Mat & lm_head,
-                                std::vector<float> * confs_out = nullptr);
+                                std::vector<float> * confs_out = nullptr,
+                                const std::function<bool(float)> & admit_slot0 = {});
 
 private:
     int tap_index(int layer) const;
     void * alloc(size_t bytes);
     const void * upload(const void * src, size_t bytes);
     void project(const Mat & w, const float * x_f32, const __half * x_h, float * y_f32, int n);
+    void project_pair(const Mat & a, const Mat & b, const float * x_f32, const __half * x_h,
+                      float * ya, float * yb, int n);
     void mhc_prepare(const Ds41Mhc & w);
+    void run_trunk_ops(int anchor_pos, const int * pos_dev, bool need_conf);
+    void run_head_ops(const Mat & lm_head, int mk, bool need_conf);
+
+    struct GraphExecFree {
+        void operator()(cudaGraphExec_t e) const {
+            if (e) cudaGraphExecDestroy(e);
+        }
+    };
+    using GraphExec = std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, GraphExecFree>;
+    struct GraphSlot {
+        GraphExec exec;
+        bool warmed = false;
+        bool failed = false;
+    };
+    struct HeadGraphSlot {
+        const void * head_ptr = nullptr;
+        int mk = 0;
+        bool need_conf = false;
+        GraphSlot slot;
+    };
+    template <class Fn>
+    void run_or_capture(GraphSlot & slot, Fn && fn);
 
     Ds41DsparkConfig cfg_;
     Ds41RowReader & embed_reader_;
     bool reference_quant_ = true;
     cudaStream_t stream_ = nullptr;
     float conf_thresh_ = 0.0f;
+    bool disable_graphs_ = false;
 
     std::vector<Ds41Allocation> memory_;
+    std::vector<Ds41HostAllocation> host_memory_;
     size_t total_device_bytes_ = 0;
 
     Ds41Matrix fc_;
@@ -81,17 +112,19 @@ private:
 
     // Context KV rings managed through src/kv (AGENTS.md rule 4): [n_layer][ring_cap * D] FP32.
     int ring_cap_ = 0;
+    int ingest_tile_ = 64;
     int ctx_pos_ = 0;
     int ctx_valid_from_ = 0;
     Ds41Kv ctx_kv_;
 
-    // Reusable scratch (allocated once at construction)
+    // Reusable scratch (allocated once at construction; ingest buffers tiled to ingest_tile_ to save ~55 MiB)
     float * taps_ = nullptr;       // [ring_cap_, n_taps * H]
-    float * tap_scales_ = nullptr; // [ring_cap_] per-row FP16 overflow guard for fc(taps_)
-    float * fused_ = nullptr;      // [ring_cap_, H]
-    float * kv_tmp_ = nullptr;     // [ring_cap_, D]
+    float * tap_scales_ = nullptr; // [ingest_tile_] per-row FP16 overflow guard for fc(taps_)
+    float * fused_ = nullptr;      // [ingest_tile_, H]
+    float * kv_tmp_ = nullptr;     // [ingest_tile_, D]
     __half * x_in_half_ = nullptr; // [B, H] dedicated normalized sublayer input (never aliased by project())
     __half * proj_half_ = nullptr; // scratch half input for project() when x_h == nullptr
+    size_t proj_half_elems_ = 0;
 
     float * blk_emb_ = nullptr;    // [B, H]
     float * h_ = nullptr;          // [B, hc, H]
@@ -108,6 +141,7 @@ private:
     float * o_mid_ = nullptr;      // [B, o_groups * o_lora_rank]
     float * gin_ = nullptr;        // [B, nh * D / o_groups]
     float * gout_ = nullptr;       // [B, o_lora_rank]
+    int * oa_dmap_ = nullptr;      // [o_groups * kDs41VerifyDedupStride] static B-token OA dedup map
 
     float * route_scores_ = nullptr;  // [B, E]
     int * exp_ids_ = nullptr;         // [B * K]
@@ -130,9 +164,22 @@ private:
     float * markov_lat_ = nullptr;    // [markov_rank]
     __half * markov_lat_h_ = nullptr; // [markov_rank]
     float * markov_bias_ = nullptr;   // [vocab]
+    float * argmax_vals_ = nullptr;   // [kDsparkArgmaxBlocks]
+    int * argmax_idx_ = nullptr;      // [kDsparkArgmaxBlocks]
     int * dev_toks_ = nullptr;        // [B + 1]
     float * dev_confs_ = nullptr;     // [B]
-    std::vector<float> host_emb_;     // [H]
+    int * d_pos_ = nullptr;           // [1] device anchor_pos scalar for CUDA Graph capture
+
+    // Pinned host staging for zero-stall H2D/D2H transfers in draft().
+    float * pinned_emb_ = nullptr;    // [H]
+    int * pinned_pos_ = nullptr;      // [1]
+    int * pinned_anchor_ = nullptr;   // [1]
+    int * pinned_toks_ = nullptr;     // [B + 1]
+    float * pinned_confs_ = nullptr;  // [B]
+
+    // Declared last so graph execs are destroyed before device memory_.
+    GraphSlot graph_trunk_[2];        // indexed by need_conf (0 / 1)
+    std::vector<HeadGraphSlot> graph_heads_;
 };
 
 }  // namespace tqllm

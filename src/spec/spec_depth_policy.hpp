@@ -20,6 +20,7 @@
 // than plain, and the request ran mostly plain steps to its end (110 vs 171 tok/s on a 3090 Ti).
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace tqllm {
 
@@ -136,6 +137,70 @@ private:
     int fixed_ = 0, plain_left_ = 2, spec_steps_ = 0, since_ = 0, run_ = kPlainRun;
     bool probing_ = false;
     double ema_acc_ = 3.0, gain_ = 3.0, t_spec_ = 0, t_plain_ = 0;
+};
+
+// Deterministic cumulative-survival depth policy for DSpark neural drafting:
+// - In auto mode (`explicit_conf < 0`), gates each draft slot k by its cumulative prefix survival
+//   product S(k) = prod_{j <= k} conf[j] >= threshold, preventing low-survival deep tails (e.g.
+//   0.68^4 = 0.21) from triggering costly partial-VRAM PCIe verify misses while keeping greedy
+//   outputs 100% deterministic across repeated requests (no wall-clock or cross-request drift).
+//   - Partial-VRAM (`partial_vram == true`): cumulative survival >= 0.60 (saves ~35-41% rejected misses).
+//   - Full-VRAM (`partial_vram == false`): cumulative survival >= 0.15 (lets resident banks verify deeply).
+// - Supports pre-LM-head early-exit on slot 0 (`admit_slot0`) to skip target LM head + Markov projections.
+// - Explicit threshold override (`explicit_conf >= 0`) preserves per-slot marginal cutoff (`conf[k] >= explicit_conf`).
+class DsparkSpecPolicy {
+public:
+    static constexpr float kAutoCumPartial = 0.60f;
+    static constexpr float kAutoCumFull = 0.15f;
+
+    explicit DsparkSpecPolicy(bool partial_vram = true, float explicit_conf = -1.0f)
+        : partial_(partial_vram), explicit_conf_(explicit_conf) {}
+
+    void configure(bool partial_vram, float explicit_conf) {
+        partial_ = partial_vram;
+        explicit_conf_ = explicit_conf;
+    }
+
+    bool is_auto() const { return explicit_conf_ < 0.0f; }
+    float explicit_conf() const { return explicit_conf_; }
+    float active_threshold() const {
+        if (explicit_conf_ >= 0.0f) return explicit_conf_;
+        return partial_ ? kAutoCumPartial : kAutoCumFull;
+    }
+
+    // Pre-LM-head early-exit check on slot 0 confidence (`conf0`).
+    bool admit_slot0(float conf0, int max_draft) const {
+        if (max_draft <= 0) return false;
+        const float th = active_threshold();
+        if (th <= 0.0f) return true;
+        return std::isfinite(conf0) && conf0 >= th;
+    }
+
+    // Choose verify depth L in [0..n] given per-slot confidences conf[0..n).
+    int choose_depth(const float * conf, int n) const {
+        if (n <= 0) return 0;
+        if (!conf) return n;
+        const float th = active_threshold();
+        if (th <= 0.0f) return n;
+        if (explicit_conf_ > 0.0f) {
+            int k = 0;
+            while (k < n && std::isfinite(conf[k]) && conf[k] >= explicit_conf_) ++k;
+            return k;
+        }
+        double surv = 1.0;
+        int k = 0;
+        while (k < n && std::isfinite(conf[k])) {
+            const double p = std::clamp(double(conf[k]), 0.0, 1.0);
+            surv *= p;
+            if (surv < double(th)) break;
+            ++k;
+        }
+        return k;
+    }
+
+private:
+    bool partial_ = true;
+    float explicit_conf_ = -1.0f;
 };
 
 }  // namespace tqllm

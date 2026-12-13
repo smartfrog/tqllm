@@ -23,16 +23,17 @@ template <int ELEMS_PER_LANE>
 __global__ void k_dspark_swa_attn(const float * __restrict__ q, const float * __restrict__ sinks,
                                   const float * __restrict__ ctx_ring, const float * __restrict__ blk_kv,
                                   float * __restrict__ out, int nh, int D, int win, int ring_cap,
-                                  int anchor_pos, int B, float scale) {
+                                  int anchor_pos, const int * __restrict__ anchor_pos_dev, int B, float scale) {
     extern __shared__ float4 kv_s4[];
     float * kv_s = reinterpret_cast<float *>(kv_s4);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int h = blockIdx.x * kDsparkWarps + warp;
     const int t = blockIdx.y;
-    const int pos = anchor_pos + t;
+    const int ap = anchor_pos_dev ? *anchor_pos_dev : anchor_pos;
+    const int pos = ap + t;
     const int ctx_lo = max(0, pos - win + 1);
-    const int n_ctx = max(0, anchor_pos - ctx_lo);
+    const int n_ctx = max(0, ap - ctx_lo);
     const int n_total = n_ctx + B;
     const int n_elems = D >> 5;
     const int d4 = D >> 2;
@@ -114,7 +115,7 @@ __global__ void k_dspark_swa_attn(const float * __restrict__ q, const float * __
 
 void ds41_dspark_swa_attn(const float * q, const float * sinks, const float * ctx_ring, const float * blk_kv,
                           float * out, int nh, int D, int win, int ring_cap, int anchor_pos, int B,
-                          float scale, cudaStream_t s) {
+                          float scale, cudaStream_t s, const int * anchor_pos_dev) {
     if (B <= 0 || nh <= 0) return;
     if (ring_cap <= 0 || win <= 0)
         throw std::invalid_argument("ds41_dspark_swa_attn: invalid ring_cap or win");
@@ -124,10 +125,10 @@ void ds41_dspark_swa_attn(const float * q, const float * sinks, const float * ct
     const dim3 grid(unsigned((nh + kDsparkWarps - 1) / kDsparkWarps), unsigned(B));
     if (D == 512) {
         k_dspark_swa_attn<16><<<grid, kDsparkBlock, smem, s>>>(
-            q, sinks, ctx_ring, blk_kv, out, nh, D, win, ring_cap, anchor_pos, B, scale);
+            q, sinks, ctx_ring, blk_kv, out, nh, D, win, ring_cap, anchor_pos, anchor_pos_dev, B, scale);
     } else {
         k_dspark_swa_attn<8><<<grid, kDsparkBlock, smem, s>>>(
-            q, sinks, ctx_ring, blk_kv, out, nh, D, win, ring_cap, anchor_pos, B, scale);
+            q, sinks, ctx_ring, blk_kv, out, nh, D, win, ring_cap, anchor_pos, anchor_pos_dev, B, scale);
     }
 }
 

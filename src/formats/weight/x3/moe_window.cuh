@@ -277,13 +277,21 @@ void xw_moe_gemv_launch(const XwMoeList* L, int items, size_t smem, cudaStream_t
         tqllm_dev::set_dyn_smem(xw_moe_gemv<Codec, NB>, int(smem), "xw_moe_gemv<Codec, NB>");
         attr_for = smem;
     }
-    static size_t last_smem = 0;
-    static int resident = 0;
-    if (smem != last_smem) {   // the resident grid for this launch's shared memory, as the prompt lists do
+    constexpr int kCacheCap = 8;
+    static size_t cache_smem[kCacheCap] = {};
+    static int cache_res[kCacheCap] = {};
+    static int cache_len = 0;
+    int resident = 0;
+    for (int i = 0; i < cache_len; ++i) {
+        if (cache_smem[i] == smem) { resident = cache_res[i]; break; }
+    }
+    if (!resident) {
         int b = 1;
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, xw_moe_gemv<Codec, NB>, XwGeom::THREADS, smem);
         resident = max(1, b) * sms;
-        last_smem = smem;
+        const int slot = cache_len < kCacheCap ? cache_len++ : (kCacheCap - 1);
+        cache_smem[slot] = smem;
+        cache_res[slot] = resident;
     }
     xw_moe_gemv<Codec, NB><<<min(items, resident), XwGeom::THREADS, smem, s>>>(L);
 }

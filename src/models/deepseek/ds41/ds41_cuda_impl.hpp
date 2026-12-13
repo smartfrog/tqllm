@@ -10,6 +10,7 @@
 #include "expert_bank_plan.hpp"
 #include "host_expert_tier.hpp"
 #include "kv_store.hpp"
+#include "spec_depth_policy.hpp"
 #include "suffix_copy.hpp"
 #include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
@@ -245,6 +246,7 @@ struct Ds41Cuda final : Engine {
     size_t decode_keep_free = kDs41MinDecodeReserve;  // free bytes the decode keeps (the fit target, at least the floor)
     size_t max_layer_slot_bytes = 0;
     double last_relay_wait_us = 0.0;  // EMA of peer relay wait window during decode (us)
+    double last_dspark_draft_us = 0.0;  // EMA of last-rank DSpark draft duration observed by peer ranks (us)
     double drip_bw_bpus = 0.0;        // EMA of refill bandwidth (bytes/us)
     uint64_t drip_pending_bytes = 0;
     bool drip_timing_pending = false;
@@ -277,6 +279,7 @@ struct Ds41Cuda final : Engine {
     int dspark_max_slots = 0;
     float dspark_conf_env = -1.0f;
     bool dspark_probe_log = false;
+    DsparkSpecPolicy dspark_policy{};
     void apply_dspark_conf(bool any_partial, bool log_threshold);
     SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
     struct VerifyPending {
@@ -285,6 +288,7 @@ struct Ds41Cuda final : Engine {
         int n = 0;
         std::vector<uint32_t> tokens;
         std::vector<int32_t> history_before;
+        std::vector<std::vector<int>> layer_routes;
     } verify_pending;
     bool verify_recording = false;
     size_t expert_bytes = 0;

@@ -235,17 +235,20 @@ struct X3Format final : WeightFormat {
                 throw std::runtime_error("x3: weights on a second GPU in one process are not supported (the routed-expert and "
                                          "matvec scratch is one per process): run one tqserve per GPU (--split layer)");
             sc.device = dev;
-            size_t lb = 0;
-            for (const X3Part& p : d->parts) {
-                lb = std::max(lb, p.codec->ws_bytes(p.cols, p.rows));
-            }
-            const int nb = max_matvec_cols();
-            grow(reinterpret_cast<void**>(&sc.a), sc.a_cap, size_t(nb) * cols * sizeof(float));
-            grow(reinterpret_cast<void**>(&sc.had), sc.had_cap, size_t(nb) * cols * sizeof(half));
-            grow(reinterpret_cast<void**>(&sc.c), sc.c_cap, size_t(nb) * rows * sizeof(float));
-            if (lb) grow(reinterpret_cast<void**>(&sc.locks), sc.locks_cap, lb);
-            window_scratch(sc, *d);
             build_bank(*d, sc);
+            const bool dense_like = !d->bank || d->parts.size() <= size_t(x3::XW_MAX_PARTS);
+            if (dense_like) {
+                if (window_ok(*d) || window_f32_ok(*d)) window_scratch(sc, *d);
+                if (!window_ok(*d)) {
+                    size_t lb = 0;
+                    for (const X3Part& p : d->parts) lb = std::max(lb, p.codec->ws_bytes(p.cols, p.rows));
+                    const int nb = max_matvec_cols();
+                    grow(reinterpret_cast<void**>(&sc.a), sc.a_cap, size_t(nb) * cols * sizeof(float));
+                    grow(reinterpret_cast<void**>(&sc.had), sc.had_cap, size_t(nb) * cols * sizeof(half));
+                    grow(reinterpret_cast<void**>(&sc.c), sc.c_cap, size_t(nb) * rows * sizeof(float));
+                    if (lb) grow(reinterpret_cast<void**>(&sc.locks), sc.locks_cap, lb);
+                }
+            }
         }
 
         // dense matrices take the int8 prefill path: their row scales at load, as before (built on the first prefill they
