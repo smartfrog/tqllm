@@ -209,6 +209,7 @@ struct Ds41Cuda final : Engine {
     void set_ignore_eos(bool flag) override { ignore_eos = flag; }
     void set_first_token_hook(std::function<void()> hook) override { first_token_hook = std::move(hook); }
     const float *logits() const override { return scores; }
+    const float *verify_logits() const override { return tp ? nullptr : scores; }  // [n][vocab] of the last verify
     void synchronize() override;
     uint32_t layers() const override { return cfg.n_layer; }
     uint32_t hidden() const override { return cfg.hidden; }
@@ -451,7 +452,8 @@ struct Ds41Cuda final : Engine {
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);
     void seed_route_trace(uint32_t pos) noexcept;
-    std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill);
+    std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill,
+                                            int n_tokens = 1);
     void trace_unbanked_layer(int layer, int pos, int n, const int *device_ids, bool is_prefill) noexcept;
     void trace_prefill_layer(int layer, int pos, int n, const std::vector<int> &ids,
                              const ExpertCacheStats &before) noexcept;

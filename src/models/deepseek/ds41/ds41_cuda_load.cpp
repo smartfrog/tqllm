@@ -111,6 +111,16 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
     default_suffix_draft = ds41_parse_suffix_draft_env(std::getenv("TQLLM_DS41_SUFFIX_DRAFT"));
+    if (tp && tp->world() > 1) {
+        const int32_t mine = int32_t(default_suffix_draft);
+        std::vector<int32_t> all(static_cast<size_t>(tp->world()), 0);
+        tp->ctl_all_gather(&mine, all.data(), sizeof mine);
+        for (int r = 0; r < tp->world(); ++r) {
+            if (all[size_t(r)] != mine)
+                throw std::invalid_argument(
+                    "deepseek41: all layer-split ranks must use the same TQLLM_DS41_SUFFIX_DRAFT");
+        }
+    }
     initial_host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
     // Opt into DS41 T=1 vector-dot / MT=2 grouped matvec for IQ2_XXS (8) and IQ1_S (11); RAII restores on destruction.
     expert_mt_guard.enable();
@@ -746,7 +756,8 @@ void Ds41Cuda::allocate_state() {
     x = alloc(size_t(chunk) * H); y = alloc(size_t(chunk) * H);
     qr = alloc(chunk * cfg.q_lora_rank); q = alloc(size_t(chunk) * heads * D); kv = alloc(chunk * D);
     attended = alloc(size_t(chunk) * heads * D); o_mid = alloc(chunk * cfg.o_groups * cfg.o_lora_rank);
-    attn_split_cap = std::max(attn_splits, 32);
+    constexpr int kDs41MaxAttnSplits = 32;
+    attn_split_cap = kDs41MaxAttnSplits;
     attn_split_buf = alloc(size_t(attn_split_cap) * size_t(heads) * (size_t(D) + 2));
     group_input = alloc(size_t(chunk) * heads * D / cfg.o_groups);
     group_output = alloc(chunk * cfg.o_lora_rank);

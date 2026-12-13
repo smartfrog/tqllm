@@ -597,10 +597,11 @@ void Ds41Cuda::seed_route_trace(uint32_t pos) noexcept {
     }
 }
 
-std::vector<int> Ds41Cuda::prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill) {
+std::vector<int> Ds41Cuda::prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill,
+                                                  int n_tokens) {
     if (!is_prefill && route_trace.seed_pending) seed_route_trace(pos);
     const int l = layer - lo;
-    auto slots = bank->prepare(l, ids);
+    auto slots = (!is_prefill && n_tokens > 1) ? bank->prepare_verify(l, ids, n_tokens) : bank->prepare(l, ids);
     // prepare() has submitted the expert uploads. Record to memory while those copies can run.
     if (!route_trace.on) return slots;
     try {
@@ -613,8 +614,8 @@ std::vector<int> Ds41Cuda::prepare_traced_experts(int layer, int pos, const std:
             misses += missed[i];
         }
         const size_t bytes = bank->bank_layout(l).block * misses;
-        route_trace.routes(is_prefill, layer, pos, 1, bank->slots(l), requests, misses, bytes,
-                           ids.data(), ids.size(), missed.data());
+        route_trace.routes(is_prefill, layer, pos, uint32_t(std::max(1, n_tokens)), bank->slots(l), requests, misses,
+                           bytes, ids.data(), ids.size(), missed.data());
     } catch (const std::exception &e) {
         route_trace.disable(e.what());
     }

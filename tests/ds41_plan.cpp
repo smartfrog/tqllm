@@ -767,6 +767,31 @@ void test_adaptive_heat_policy() {
               dp2.gu_map[1] == 8 && dp2.gu_map[size_t(kDs41VerifyDedupStride) + 1] == 2,
               "verify dedup chunks >8 duplicate assignments into groups of <=8");
     }
+    // 9k. ExpertHeatPolicy multi-token verify scaling: scales w_long drop by 1/n_tokens, suppresses burst decay,
+    // and scales credit_decode by 1/n_tokens while preserving bit-identical behavior for n_tokens == 1.
+    {
+        ExpertHeatPolicy p1, p5;
+        p1.init(1, 32);
+        p5.init(1, 32);
+        p1.w_long[0] = p5.w_long[0] = 0.80f;
+        for (int e = 0; e < 16; ++e) p1.long_h[size_t(e)] = p5.long_h[size_t(e)] = 10.f;
+        std::vector<int> sl(16);
+        std::iota(sl.begin(), sl.end(), 0);
+        std::vector<uint64_t> ag(16, 100);
+        std::vector<uint8_t> pr1, pr5;
+        bool lru1 = false, lru5 = false;
+        const std::vector<int> miss = {20, 21, 22, 23, 24};
+        p1.prepare_decode(0, 16, sl, ag, miss, pr1, lru1, 6, 1);
+        p5.prepare_decode(0, 16, sl, ag, miss, pr5, lru5, 6, 5);
+        check(std::fabs((0.80f - p1.w_long[0]) - 0.20f) < 1e-5f, "n=1 decode drops w_long by 0.04 per cold miss");
+        check(std::fabs((0.80f - p5.w_long[0]) - 0.04f) < 1e-5f, "n=5 verify scales w_long drop by 1/n_tokens");
+        check(p5.long_h[0] > p1.long_h[0] && std::fabs(p5.long_h[0] - 10.f * ExpertHeatPolicy::kLongDecay) < 1e-4f,
+              "n>1 verify suppresses single-token burst decay on long_h");
+        const float h20_before = p5.short_h[20];
+        p5.credit_decode(0, {20}, 0.2f);
+        check(std::fabs((p5.short_h[20] - h20_before) - 0.2f) < 1e-6f,
+              "credit_decode(weight=1/n) applies fractional credit cleanly");
+    }
 }
 }  // namespace
 

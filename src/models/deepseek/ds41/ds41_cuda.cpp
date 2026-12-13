@@ -222,7 +222,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
                      : drafts == 0 ? default_suffix_draft
                      : std::min(drafts, kDs41VerifyMax - 1);
     copy_idx.reset();
-    copy_idx.append(ids.data(), ids.size());
+    if (spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
     if (pf_session.active) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
         pf_session = Ds41PrefillSession{};
@@ -316,7 +316,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     first_logits_ready = scores != nullptr;
     if (generation_limit && (ignore_eos || pending_token != eos())) {
         generated.push_back(pending_token);
-        copy_idx.append(pending_token);
+        if (spec_draft_limit > 0) copy_idx.append(pending_token);
     }
     Ds41PrefillSession done = std::move(pf_session);
     pf_session = Ds41PrefillSession{};
@@ -413,7 +413,7 @@ bool Ds41Cuda::spec_advance() {
     }
     if (!ignore_eos && pending_token == eos()) return false;
     generated.push_back(pending_token);
-    copy_idx.append(pending_token);
+    if (spec_draft_limit > 0) copy_idx.append(pending_token);
     return true;
 }
 
@@ -670,13 +670,15 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
             prof.chunk.requested += uint64_t(n_unique);
         }
         const auto slots = route_trace.on
-            ? prepare_traced_experts(layer, pos, req_ids, false)
+            ? prepare_traced_experts(layer, pos, req_ids, false, n)
             : bank->prepare_verify(local_layer, req_ids, n);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
         const bool can_dedup = g.fmt && u.fmt && d.fmt &&
                                g.fmt->has_expert_dedup() && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup();
         if (can_dedup) {
             const auto dp = ds41_build_verify_dedup_maps(slots, bank->last_missed(), n, K);
+            if (dp.hit_asgs + dp.miss_asgs != total_asg)
+                throw std::logic_error("deepseek41: verify dedup plan does not cover every assignment");
             const size_t gu_ints = dp.gu_map.size();
             const size_t dn_ints = dp.dn_map.size();
             std::copy(dp.gu_map.begin(), dp.gu_map.end(), pinned_dmap);

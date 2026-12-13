@@ -184,10 +184,9 @@ ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const W
             if (r.error.empty()) {
                 constexpr int kN = 5;
                 constexpr int kDedupStride = 2 + 2 * 8;
-                __half * dmx = nullptr; float * dmy = nullptr; float * dmr = nullptr; int * ddm = nullptr;
+                __half * dmx = nullptr; float * dmy = nullptr; int * ddm = nullptr;
                 check(cudaMalloc(&dmx, size_t(kN) * kGroups * kCols * sizeof(__half)));
                 check(cudaMalloc(&dmy, size_t(kN) * kRows * sizeof(float)));
-                check(cudaMalloc(&dmr, size_t(kN) * kRows * sizeof(float)));
                 check(cudaMalloc(&ddm, size_t(kGroups) * kDedupStride * sizeof(int)));
                 std::vector<__half> mx(size_t(kN) * kGroups * kCols);
                 for (auto & v : mx) v = __float2half(nd(rng));
@@ -229,7 +228,7 @@ ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const W
                     for (size_t i = 0; i < my.size(); ++i)
                         if (my[i] != mr[i]) { r.error = "grouped_matvec_f32_dedup differs from per-slice matvec_f32"; break; }
                 }
-                cudaFree(dmx); cudaFree(dmy); cudaFree(dmr); cudaFree(ddm);
+                cudaFree(dmx); cudaFree(dmy); cudaFree(ddm);
             }
         }
         // Paired T=1 FP32 matvec hook parity: when supported, pair_matvec_f32 must match two matvec_f32 calls bit-for-bit.
