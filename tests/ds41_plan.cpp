@@ -423,11 +423,14 @@ void test_adaptive_heat_policy() {
     for (int e = 12; e < 20; ++e) pscores[size_t(e)] = 40.f;          // inactive but decode-hot
     for (int e = 36; e < 38; ++e) pscores[size_t(e)] = 60.f;          // hottest misses
     const auto aplan = ds41_plan_prefill_lots(pbuck, 50, pres, 24, 1024, false, 48, &pscores, 4, 4);
-    check(aplan.cold_lot_begin < aplan.cold_lot_end && aplan.cold_lot_end < aplan.lots.size(),
-          "projected plan separates resident, cold-scan, and hot-miss lot ranges");
-    // slots_bank=24, prob=4 -> target_n=20 (36,37 hot misses + 18 hot residents) -> cold_lot_cap = max(4, 24-18) = 6.
-    for (size_t i = aplan.cold_lot_begin; i < aplan.cold_lot_end; ++i)
+    size_t a_cold_cnt = 0;
+    for (size_t i = 0; i < aplan.lots.size(); ++i) {
+        if (!aplan.is_cold_lot[i]) continue;
+        ++a_cold_cnt;
         check(int(aplan.lots[i].size()) <= 6, "projected cold lots respect free non-target slots cap when bank is warm");
+    }
+    check(a_cold_cnt > 0 && !aplan.is_cold_lot.front() && !aplan.is_cold_lot.back(),
+          "projected plan separates resident, cold-scan, and hot-miss lot flags");
     check(std::find(aplan.tail_hot.begin(), aplan.tail_hot.end(), 15) != aplan.tail_hot.end(),
           "projected tail_hot retains high-score inactive decode residents for refill");
     check(aplan.lots.back().size() == 2 && aplan.lots.back()[0] == 36 && aplan.lots.back()[1] == 37,
@@ -437,13 +440,19 @@ void test_adaptive_heat_policy() {
     std::vector<uint8_t> pres_sat = pres;
     pres_sat[36] = 1; pres_sat[37] = 1;
     const auto splan = ds41_plan_prefill_lots(pbuck, 50, pres_sat, 24, 1024, false, 48, &pscores, 4, 4);
-    for (size_t i = splan.cold_lot_begin; i < splan.cold_lot_end; ++i)
-        check(int(splan.lots[i].size()) <= 4, "saturated warm bank caps cold lots at scan_slots");
+    for (size_t i = 0; i < splan.lots.size(); ++i)
+        if (splan.is_cold_lot[i]) check(int(splan.lots[i].size()) <= 4, "saturated warm bank caps cold lots at scan_slots");
 
     // 5. Cold bank (no residents) uses wide ping-pong lots (half of slots_bank) instead of tiny scan_slots waves.
     std::vector<uint8_t> pres_cold(40, 0);
     const auto cplan = ds41_plan_prefill_lots(pbuck, 50, pres_cold, 24, 1024, false, 48, &pscores, 4, 4);
-    check(cplan.cold_lot_end - cplan.cold_lot_begin == 2 && cplan.lots[cplan.cold_lot_begin].size() == 12,
+    size_t c_cold_cnt = 0, c_cold_first = cplan.lots.size();
+    for (size_t i = 0; i < cplan.lots.size(); ++i) {
+        if (!cplan.is_cold_lot[i]) continue;
+        if (c_cold_first == cplan.lots.size()) c_cold_first = i;
+        ++c_cold_cnt;
+    }
+    check(c_cold_cnt == 2 && cplan.lots[c_cold_first].size() == 12,
           "cold bank streams cold misses in ping-pong half-bank lots for DMA/MMQ overlap");
 
     // 6. Borrowed temp bank >= 16 slots ping-pongs at temp_slots / 2; avoid_slots skips in-use slots first.
@@ -571,7 +580,6 @@ void test_adaptive_heat_policy() {
     check(tp0.reserve_bytes == 12 * GiB && tp0.want_bytes == 46 * GiB && tp1.want_bytes == 30 * GiB + 512 * MiB &&
           tp0.elastic_chunks == 92 && tp1.elastic_chunks == 61 && tp0.vram_overhead == 46 * 4 * MiB,
           "2-GPU host tier splits usable RAM proportionally into 512 MiB elastic chunks with VRAM overhead");
-    check(tp0.copy_back && tp1.copy_back, "partial host tier (< 100% of rank experts) enables exclusive copy_back");
     // 9a2. Mixed-quant PCIe traffic weighting (sum slot_bytes^2) shifts usable host RAM toward heavier-expert rank,
     // while uniform-quant weights collapse identically to byte share:
     const auto tpw0 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 56 * GiB, 114 * GiB, 2, 2, 2 * GiB, {}, false, 45.0, 100.0);
@@ -599,17 +607,18 @@ void test_adaptive_heat_policy() {
     const auto tp_off = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB,
                                             ds41_parse_host_tier_env("off"), /*wsl=*/false);
     check(tp_off.want_bytes == 0, "TQLLM_HOST_TIER=off disables host tier");
-    // 9d. 32 GiB host reserves 6 GiB (min reserve) and enables copy_back; 16 GiB disables cleanly if below min:
+    // 9d. 32 GiB host reserves 6 GiB (min reserve); 16 GiB disables cleanly if below min:
     const auto tp_32 = ds41_plan_host_tier(24 * GiB, 32 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
-    check(tp_32.reserve_bytes == 6 * GiB && tp_32.want_bytes == 9 * GiB && tp_32.copy_back,
-          "32 GiB machine reserves 6 GiB and builds exclusive copy-back tier");
+    check(tp_32.reserve_bytes == 6 * GiB && tp_32.want_bytes == 9 * GiB &&
+          ds41_host_tier_needs_copy_back(tp_32.want_bytes, 40 * GiB),
+          "32 GiB machine reserves 6 GiB and requires exclusive copy-back tier");
     const auto tp_16 = ds41_plan_host_tier(7 * GiB, 16 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
     check(tp_16.want_bytes == 0, "16 GiB machine below min_bytes cleanly disables host tier");
     // 9e. 4-GPU single-node and 2-node multi-node share correctly (60% cap = 76.8 GiB usable on 128 GiB):
     const auto tp_4g = ds41_plan_host_tier(96 * GiB, 128 * GiB, 30 * GiB, 100 * GiB, 4, 4, 2 * GiB);
     check(tp_4g.want_bytes == 23 * GiB, "4-GPU single-node splits proportionally by rank_experts / model_experts");
     const auto tp_mn = ds41_plan_host_tier(96 * GiB, 128 * GiB, 30 * GiB, 100 * GiB, 2, 4, 2 * GiB);
-    check(tp_mn.want_bytes == 30 * GiB && !tp_mn.copy_back,
+    check(tp_mn.want_bytes == 30 * GiB && !ds41_host_tier_needs_copy_back(tp_mn.want_bytes, 30 * GiB),
           "multi-node divides local RAM by local_ranks, caps at rank_experts, and disables copy_back when 100% covered");
     // 9f. Dynamic split slot estimation across 16/24/48/80 GB GPU clusters:
     const uint64_t non_exp = 11 * GiB;

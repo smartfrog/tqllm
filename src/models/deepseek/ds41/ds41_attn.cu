@@ -245,7 +245,7 @@ __global__ void k_idx_score_4(const float * iq, const float * iw, const void * i
         // Reuse a visible row for unused tail slots; never read beyond the cache.
         const size_t row = size_t(first) + (j < left ? j : 0);
         if constexpr (IK_FP4) {
-            constexpr size_t kIkFp4RowBytes = (kIdxDim / 2) + ((kIdxDim / 32 + 15) & ~15);
+            constexpr size_t kIkFp4RowBytes = ds41_fp4_row_bytes(kIdxDim, 32);
             const uint8_t * row_p = static_cast<const uint8_t *>(ik_cache) + row * kIkFp4RowBytes;
             const uint32_t sc4 = *reinterpret_cast<const uint32_t *>(row_p + (kIdxDim / 2));
             #pragma unroll

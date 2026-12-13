@@ -79,7 +79,7 @@ class MixedExpertCache {
     std::unique_ptr<State> state_;
     void prefetch_impl(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream, bool after_release);
     std::vector<int> prepare_impl(int layer, const std::vector<int> & expert_ids, int temporary_slots,
-                                  bool prefill_lot, bool protect_scan);
+                                  bool prefill_lot, bool protect_scan, bool demand_accounting = true);
     int drip_from_loader(size_t budget);
 public:
     using Source = std::function<std::array<ExpertPayload, 3>(int layer, int expert)>;

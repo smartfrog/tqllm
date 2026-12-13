@@ -530,7 +530,7 @@ int Ds41Cuda::host_tier_layer_max_miss(int local_layer) const {
         layer_tier_per_chunk[size_t(local_layer)] <= 0)
         return 0;
     const size_t cls_blocks = size_t(host_tier->attached_chunks()) * size_t(layer_tier_per_chunk[size_t(local_layer)]);
-    return int(std::max<size_t>(size_t(cfg.n_experts_used), cls_blocks / (host_tier_plan.copy_back ? 2u : 1u)));
+    return int(std::max<size_t>(size_t(cfg.n_experts_used), cls_blocks / (host_tier_copy_back ? 2u : 1u)));
 }
 
 void Ds41Cuda::fit_host_tier_for_request(size_t extra_host_need) {
@@ -610,7 +610,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach) {
     }
     const size_t attached_bytes = size_t(now) * host_tier->chunk_bytes();
     const bool cb = ds41_host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
-    host_tier_plan.copy_back = cb;
+    host_tier_copy_back = cb;
     host_tier_discard_pages->store(cb, std::memory_order_relaxed);
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/cb);
     host_tier_enabled_in_bank = true;

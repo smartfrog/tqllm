@@ -97,11 +97,51 @@ inline int ds41_attn_splits(int n_heads, int sm_count, bool tc_path) {
     return std::clamp(splits, 4, 32);
 }
 
+// Shared layout arithmetic for Ds41PrefillWork so ds41_prefill_work_bytes() and ensure_prefill_work()
+// never drift on chunk sizes, aliasing boundaries, or 256-byte alignments.
+struct Ds41PrefillLayout {
+    int batch_cap = 0, tiles_cap = 0, attn_chunk = 0;
+    size_t q_bytes = 0, q_pitch = 0, down_bytes = 0, shared_bytes = 0;
+    size_t o_mid_elems = 0, o_mid_pitch = 0, gin_elems = 0, gin_pitch = 0, gout_elems = 0;
+    bool alias_q = false;
+    size_t bg_b = 0, bu_b = 0, ba_b = 0, bd_b = 0;
+};
+
+inline Ds41PrefillLayout ds41_prefill_layout(const Ds41WorkShape &s, int w) {
+    Ds41PrefillLayout l{};
+    if (w <= 0) return l;
+    auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+    const size_t H = size_t(s.hidden), F = size_t(s.ff_exp), K = size_t(s.top_k);
+    const size_t D = size_t(s.head_dim), heads = size_t(s.n_heads);
+    const size_t max_slots = size_t(std::max(0, s.max_slots));
+    l.batch_cap = int(std::min<size_t>(size_t(kDs41PlanBatchAssign), size_t(w) * K));
+    l.tiles_cap = int(max_slots) + l.batch_cap;
+    l.attn_chunk = ds41_prefill_attn_chunk(s, w);
+    const size_t attn_s = size_t(l.attn_chunk);
+    l.q_bytes = attn_s * heads * D * sizeof(float);
+    l.q_pitch = align256(l.q_bytes);
+    l.down_bytes = size_t(w) * K * H * 2;  // __nv_bfloat16 = 2 bytes
+    l.shared_bytes = std::max(size_t(2) * l.q_pitch, l.down_bytes);
+    const size_t og = size_t(std::max(1, s.o_groups));
+    l.o_mid_elems = attn_s * og * size_t(s.o_lora_rank);
+    l.o_mid_pitch = align256(l.o_mid_elems * sizeof(float));
+    l.gin_elems = (og > 1 && heads > 0) ? attn_s * (heads * D / og) : 0;
+    l.gin_pitch = align256(l.gin_elems * sizeof(float));
+    l.gout_elems = (og > 1 && heads > 0) ? attn_s * size_t(s.o_lora_rank) : 0;
+    l.alias_q = heads > 0 && l.q_bytes > 0 && (l.o_mid_pitch + l.gin_pitch + l.gout_elems * sizeof(float) <= l.q_pitch);
+    l.bg_b = align256(size_t(l.batch_cap) * F * 2);
+    l.bu_b = align256(size_t(l.batch_cap) * F * 2);
+    l.ba_b = align256(size_t(l.batch_cap) * F * 2);
+    l.bd_b = align256(size_t(l.batch_cap) * H * 2);
+    return l;
+}
+
 // Device bytes needed by Ds41PrefillWork for a layer-major window of `w` tokens.
 inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x_bytes, size_t mq_a_bytes) {
     if (w <= 0) return 0;
+    const Ds41PrefillLayout l = ds41_prefill_layout(s, w);
     const size_t H = size_t(s.hidden), hc = size_t(s.hc_mult), F = size_t(s.ff_exp), K = size_t(s.top_k);
-    const size_t D = size_t(s.head_dim), heads = size_t(s.n_heads), E = size_t(s.n_experts);
+    const size_t D = size_t(s.head_dim), E = size_t(s.n_experts);
     const size_t max_slots = size_t(std::max(0, s.max_slots));
     const size_t per_tok =
         (hc * H + H) * sizeof(float) + H * 2 +  // __half
@@ -109,25 +149,13 @@ inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x
         (size_t(s.q_lora_rank) + D + E + size_t(s.indexer_heads)) * sizeof(float) +
         K * (sizeof(int) + sizeof(float)) +
         size_t(s.indexer_top_k + 1) * sizeof(int) + size_t(s.block_stride);
-    const size_t batch_cap = std::min<size_t>(size_t(kDs41PlanBatchAssign), size_t(w) * K);
-    const size_t attn_s = size_t(ds41_prefill_attn_chunk(s, w));
-    const size_t q_bytes = attn_s * heads * D * sizeof(float);
-    const size_t q_pitch = (q_bytes + 255u) & ~size_t(255u);
-    const size_t shared_bytes = std::max(size_t(2) * q_pitch, size_t(w) * K * H * 2);  // q+attended vs down_b
-    const size_t og = size_t(std::max(1, s.o_groups));
-    const size_t o_mid_bytes = attn_s * og * size_t(s.o_lora_rank) * sizeof(float);
-    const size_t o_mid_pitch = (o_mid_bytes + 255u) & ~size_t(255u);
-    const size_t gin_bytes = (og > 1 && heads > 0) ? attn_s * (heads * D / og) * sizeof(float) : 0;
-    const size_t gin_pitch = (gin_bytes + 255u) & ~size_t(255u);
-    const size_t gout_bytes = (og > 1 && heads > 0) ? attn_s * size_t(s.o_lora_rank) * sizeof(float) : 0;
-    // o_mid, group_in and group_out are only live inside attention_output_at after sparse_attn finishes reading q.
-    const bool alias_q = heads > 0 && q_bytes > 0 && (o_mid_pitch + gin_pitch + gout_bytes <= q_pitch);
-    const size_t attn_bytes = alias_q ? 0 : (o_mid_bytes + gin_bytes + gout_bytes);
+    const size_t attn_bytes = l.alias_q ? 0 : (l.o_mid_elems + l.gin_elems + l.gout_elems) * sizeof(float);
+    const size_t batch_cap = size_t(l.batch_cap);
     const size_t batch_bytes =
         batch_cap * (H * 4 + F * 6 + 4 * sizeof(int)) + mq_x_bytes + mq_a_bytes +
-        (max_slots + batch_cap) * 8 + 2 * max_slots * sizeof(int) +  // int2 = 8 bytes; double-buffered counts/tok/asg
+        size_t(l.tiles_cap) * 8 + 2 * max_slots * sizeof(int) +  // int2 = 8 bytes; double-buffered counts/tok/asg
         2 * max_slots * std::min<size_t>(size_t(w), batch_cap) * sizeof(int);
-    return size_t(w) * per_tok + shared_bytes + batch_bytes + attn_bytes + kDs41AllocSlack;
+    return size_t(w) * per_tok + l.shared_bytes + batch_bytes + attn_bytes + kDs41AllocSlack;
 }
 
 struct Ds41BudgetDecision {
@@ -312,7 +340,6 @@ struct Ds41HostTierPlan {
     size_t want_bytes = 0;    // elastic_chunks * chunk_bytes
     size_t reserve_bytes = 0; // host RAM kept available beside pinned chunks
     size_t vram_overhead = 0; // approximate CUDA host-mapping page-table VRAM (~4 MiB per GiB)
-    bool copy_back = false;
 };
 
 // Size one rank's elastic pinned host expert tier (matching Flash-Next's 512 MiB elastic chunks):
@@ -354,7 +381,6 @@ inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total
     plan.elastic_chunks = int(aligned / kDs41HostTierChunk);
     plan.want_bytes = size_t(plan.elastic_chunks) * kDs41HostTierChunk;
     plan.vram_overhead = ((plan.want_bytes + (size_t(1) << 30) - 1) >> 30) * (size_t(4) << 20);
-    plan.copy_back = ds41_host_tier_needs_copy_back(plan.want_bytes, rank_experts_bytes);
     return plan;
 }
 
@@ -378,8 +404,6 @@ struct Ds41PrefillLots {
     std::vector<std::vector<int>> lots;
     std::vector<uint8_t> is_cold_lot;  // 1 for cold-miss scan lots (parallel with `lots`)
     std::vector<int> tail_hot;  // top experts ordered hottest-first (projected score, or prompt tail then total count)
-    size_t cold_lot_begin = 0;  // index of first cold-miss lot in `lots`
-    size_t cold_lot_end = 0;    // one past last cold-miss lot in `lots`
 };
 
 // Count per-expert total and prompt-tail assignments from prefill buckets.
@@ -422,28 +446,29 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     std::vector<int> local_tail_cnt;
     const std::vector<int> *tail_ptr =
         (precomputed_tail_cnt && int(precomputed_tail_cnt->size()) == E) ? precomputed_tail_cnt : nullptr;
-    if (!tail_ptr) local_tail_cnt.assign(size_t(E), 0);
-    for (int e = 0; e < E; ++e) {
-        if (buckets[size_t(e)].empty()) continue;
-        active.push_back(e);
-        if (!tail_ptr) {
-            int tc = 0;
-            for (int a : buckets[size_t(e)])
-                if (a >= tail_start_asg) ++tc;
-            local_tail_cnt[size_t(e)] = tc;
-        }
+    if (!tail_ptr) {
+        std::vector<int> unused_total;
+        ds41_bucket_counts(buckets, tail_start_asg, local_tail_cnt, unused_total);
     }
+    for (int e = 0; e < E; ++e)
+        if (!buckets[size_t(e)].empty()) active.push_back(e);
     const auto &tail_cnt = tail_ptr ? *tail_ptr : local_tail_cnt;
     if (active.empty()) return out;
 
     const bool use_proj = projected_scores && int(projected_scores->size()) == E;
-    auto hotter = [&](int a, int b) {
+    auto prio_cmp = [&](int a, int b, bool desc) {
         if (use_proj && (*projected_scores)[size_t(a)] != (*projected_scores)[size_t(b)])
-            return (*projected_scores)[size_t(a)] > (*projected_scores)[size_t(b)];
-        if (tail_cnt[size_t(a)] != tail_cnt[size_t(b)]) return tail_cnt[size_t(a)] > tail_cnt[size_t(b)];
-        if (buckets[size_t(a)].size() != buckets[size_t(b)].size()) return buckets[size_t(a)].size() > buckets[size_t(b)].size();
+            return desc ? ((*projected_scores)[size_t(a)] > (*projected_scores)[size_t(b)])
+                        : ((*projected_scores)[size_t(a)] < (*projected_scores)[size_t(b)]);
+        if (tail_cnt[size_t(a)] != tail_cnt[size_t(b)])
+            return desc ? (tail_cnt[size_t(a)] > tail_cnt[size_t(b)]) : (tail_cnt[size_t(a)] < tail_cnt[size_t(b)]);
+        if (buckets[size_t(a)].size() != buckets[size_t(b)].size())
+            return desc ? (buckets[size_t(a)].size() > buckets[size_t(b)].size())
+                        : (buckets[size_t(a)].size() < buckets[size_t(b)].size());
         return a < b;
     };
+    auto hotter = [&](int a, int b) { return prio_cmp(a, b, true); };
+    auto colder = [&](int a, int b) { return prio_cmp(a, b, false); };
 
     std::vector<int> ranked;
     if (use_proj) {
@@ -485,9 +510,10 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     if (borrowed) {
         // Run colder active experts first and hottest last; ping-pong half the temporary bank so
         // DMA/GPU-repack for lot li+1 overlaps cleanly with MMQ compute for lot li.
-        std::vector<int> active_ranked = active;
-        std::sort(active_ranked.begin(), active_ranked.end(), hotter);
-        std::vector<int> order(active_ranked.rbegin(), active_ranked.rend());
+        std::vector<int> order;
+        order.reserve(active.size());
+        for (auto it = ranked.rbegin(); it != ranked.rend(); ++it)
+            if (!buckets[size_t(*it)].empty()) order.push_back(*it);
         const int eff_temp = std::min(slots_bank, std::max(1, temp_slots));
         const int borrow_lot = std::min(miss_cap, eff_temp >= 16 ? (eff_temp / 2) : eff_temp);
         pack(order, borrow_lot);
@@ -515,13 +541,6 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     }
 
     // Cold misses ascending by priority; hot misses ascending so hottest land last.
-    auto colder = [&](int a, int b) {
-        if (use_proj && (*projected_scores)[size_t(a)] != (*projected_scores)[size_t(b)])
-            return (*projected_scores)[size_t(a)] < (*projected_scores)[size_t(b)];
-        if (tail_cnt[size_t(a)] != tail_cnt[size_t(b)]) return tail_cnt[size_t(a)] < tail_cnt[size_t(b)];
-        if (buckets[size_t(a)].size() != buckets[size_t(b)].size()) return buckets[size_t(a)].size() < buckets[size_t(b)].size();
-        return a < b;
-    };
     std::sort(cold_misses.begin(), cold_misses.end(), colder);
     std::sort(hot_misses.begin(), hot_misses.end(), colder);
 
@@ -551,7 +570,6 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
                 const int res_step = std::max(20, int((res_tail.size() + n_cold - 1) / n_cold));
                 pack_into(res_tail, res_step, res_lots);
             }
-            out.cold_lot_begin = 1;
             size_t ri = 0, ci = 0;
             while (ri < res_lots.size() || ci < cold_lots.size()) {
                 if (ri < res_lots.size()) {
@@ -563,16 +581,13 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
                     out.is_cold_lot.push_back(1);
                 }
             }
-            out.cold_lot_end = out.lots.size();
             pack(hot_misses, miss_cap, 0);
             return out;
         }
     }
 
     pack(res_ids, slots_bank, 0);
-    out.cold_lot_begin = out.lots.size();
     pack(cold_misses, cold_lot_cap, 1);
-    out.cold_lot_end = out.lots.size();
     pack(hot_misses, miss_cap, 0);
     return out;
 }

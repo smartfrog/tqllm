@@ -378,17 +378,9 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
                             ? int(std::min<size_t>(input_half_elems / size_t(att_stride),
                                                    size_t(std::numeric_limits<int>::max() / att_stride)))
                             : 0;
-    bool has_quant_oa = false;
-    bool all_quant_oa = groups > 1;
-    int oa_max_mv = 0;
-    for (int group = 0; group < groups && groups > 1; ++group) {
-        if (w.oa.groups[group].fmt) {
-            has_quant_oa = true;
-            oa_max_mv = std::max(oa_max_mv, w.oa.groups[group].fmt->max_matvec_cols());
-        } else {
-            all_quant_oa = false;
-        }
-    }
+    const bool has_quant_oa = groups > 1 && w.oa.mat.fmt != nullptr;
+    const bool all_quant_oa = has_quant_oa;
+    const int oa_max_mv = has_quant_oa ? w.oa.mat.fmt->max_matvec_cols() : 0;
     if (groups == 1) {
         if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
         if (oa_dq && oa_dq[0] && w.oa.mat.fmt) project_with_half_weights(w.oa.mat, oa_dq[0], att, mid, n);
@@ -466,9 +458,8 @@ void Ds41Cuda::hc_post_window(const float *y_in, float *h_io, const float *post_
     ds41_hc_post(y_in, h_io, post_in, comb_in, h_io, cfg.hc_mult, cfg.hidden, n, s());
 }
 
-void Ds41Cuda::attention_at(const Ds41Layer &w, int layer, int pos, int n,
-                            int *tk_ids, int *tk_counts, uint8_t *cand, const __half *x_h,
-                            const int *pos_dev, int idx_cap) {
+void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h,
+                         const int *pos_dev, int idx_cap) {
     const int D = cfg.head_dim, heads = cfg.n_heads, rd = cfg.rope_dim;
     const int ratio = cfg.compress_ratios[layer], source = cfg.kv_src_of[layer];
     const float *freq = ratio ? compressed_freq : window_freq;
@@ -497,18 +488,75 @@ void Ds41Cuda::attention_at(const Ds41Layer &w, int layer, int pos, int n,
 
     if (cfg.is_kv_source(layer)) compress(w, layer, freq, pos, n, xh, pos_dev);
     if (cfg.is_topk_source(layer))
-        index_select_window(w, layer, freq, pos, n, x, qr, iw, tk_ids, tk_counts, cand, block_stride,
+        index_select_window(w, layer, freq, pos, n, x, qr, iw, topk_ids, topk_counts, candidates, block_stride,
                             xh, pos_dev, idx_cap);
     const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
-    ds41_sparse_attn(q, w.sinks, ring, comp, tk_ids, tk_counts, attended, heads, D, cfg.sliding_window,
+    ds41_sparse_attn(q, w.sinks, ring, comp, topk_ids, topk_counts, attended, heads, D, cfg.sliding_window,
                      ring_rows, pos, cfg.indexer_top_k, 1.f / std::sqrt(float(D)), source >= 0, n, s(),
                      n == 1 ? attn_split_buf : nullptr, n == 1 ? attn_splits : 0, compact_ckv, compact_ckv, pos_dev);
     attention_output_at(w, freq, pos, n, attended, o_mid, group_input, group_output, y, nullptr, nullptr, false, pos_dev);
 }
 
-void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h,
-                         const int *pos_dev, int idx_cap) {
-    attention_at(w, layer, pos, n, topk_ids, topk_counts, candidates, x_h, pos_dev, idx_cap);
+std::vector<int64_t> Ds41Cuda::advance_engram_hashes(const uint32_t *ids, int n) {
+    std::vector<int64_t> hashes;
+    if (!engram.is_open()) return hashes;
+    const int cols = cfg.engram_cols, keep = cfg.engram_ngram_size - 1;
+    hashes.resize(cfg.engram_layers.size() * size_t(n) * size_t(cols));
+    std::vector<int64_t> token_hash;
+    for (int t = 0; t < n; ++t) {
+        ds41_engram_hash_step(cfg, int32_t(ids[t]), history, token_hash);
+        for (size_t e = 0; e < cfg.engram_layers.size(); ++e)
+            std::copy_n(token_hash.data() + e * size_t(cols), cols, hashes.data() + (e * size_t(n) + size_t(t)) * size_t(cols));
+        if (int(history.size()) == keep) history.erase(history.begin());
+        history.push_back(int32_t(ids[t]));
+    }
+    return hashes;
+}
+
+void Ds41Cuda::decode_shared_expert(const Ds41Layer &w, int layer, const __half *xh) {
+    project_pair_half(w.shared_gate.mat, w.shared_up.mat, x, xh, gate_f, up_f);
+    const int sh_w = cfg.ff_exp * cfg.n_expert_shared;
+    if (w.shared_down.mat.fmt && 1 <= w.shared_down.mat.fmt->max_matvec_cols() && size_t(sh_w) <= input_half_elems) {
+        ds41_swiglu_clamp_f32_to_half(gate_f, up_f, input_half, sh_w, cfg.swiglu_clamp_shexp[layer], s());
+        project_half(w.shared_down.mat, nullptr, input_half, shared);
+    } else {
+        ds41_swiglu_clamp_f32_to_f32(gate_f, up_f, act_f, sh_w, cfg.swiglu_clamp_shexp[layer], s());
+        project(w.shared_down.mat, act_f, shared, 1);
+    }
+}
+
+void Ds41Cuda::partition_decode_slots(const std::vector<int> &slots, const std::vector<uint8_t> &missed,
+                                      int *slot_buf, int *asg_buf, int &n_hit, int &n_miss) const {
+    const int K = cfg.n_experts_used;
+    n_hit = 0;
+    n_miss = 0;
+    for (int k = 0; k < K; ++k) {
+        if (missed[size_t(k)]) ++n_miss;
+        else ++n_hit;
+    }
+    if (n_hit > 0 && n_miss > 0) {
+        int hi_i = 0, mi_i = n_hit;
+        for (int k = 0; k < K; ++k) {
+            const int dst = missed[size_t(k)] ? mi_i++ : hi_i++;
+            slot_buf[dst] = slots[size_t(k)];
+            asg_buf[dst] = k;
+        }
+    } else {
+        std::copy_n(slots.data(), K, slot_buf);
+    }
+}
+
+void Ds41Cuda::project_decode_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
+                                      const int *slot_ids, int count, float limit, __nv_bfloat16 *out_b) {
+    const int F = cfg.ff_exp, H = cfg.hidden;
+    if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
+        g.fmt->expert_matvec2(g, u, xh, gate_b, up_b, F, slot_ids, 1, count, s());
+    } else {
+        g.fmt->expert_matvec(g, xh, gate_b, F, slot_ids, 1, count, false, s());
+        u.fmt->expert_matvec(u, xh, up_b, F, slot_ids, 1, count, false, s());
+    }
+    moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * F, limit, s());
+    d.fmt->expert_matvec(d, expert_act, out_b, H, slot_ids, 1, count, true, s());
 }
 
 void Ds41Cuda::seed_route_trace(uint32_t pos) noexcept {
@@ -593,16 +641,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             xh = expert_input;
         }
         if (cfg.n_expert_shared) {
-            project_pair_half(w.shared_gate.mat, w.shared_up.mat, x, xh, gate_f, up_f);
-            const int sh_w = F * cfg.n_expert_shared;
-            if (w.shared_down.mat.fmt && 1 <= w.shared_down.mat.fmt->max_matvec_cols() &&
-                size_t(sh_w) <= input_half_elems) {
-                ds41_swiglu_clamp_f32_to_half(gate_f, up_f, input_half, sh_w, cfg.swiglu_clamp_shexp[layer], s());
-                project_half(w.shared_down.mat, nullptr, input_half, shared);
-            } else {
-                ds41_swiglu_clamp_f32_to_f32(gate_f, up_f, act_f, sh_w, cfg.swiglu_clamp_shexp[layer], s());
-                project(w.shared_down.mat, act_f, shared, 1);
-            }
+            decode_shared_expert(w, layer, xh);
             shared_output = shared;
         }
         ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for routed experts");
@@ -620,64 +659,32 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         const auto slots = route_trace.on && (!is_prefill || route_trace.prefill)
             ? prepare_traced_experts(layer, pos, req_ids, is_prefill)
             : bank->prepare(local_layer, req_ids);
-        const auto &missed = bank->last_missed();
         int *slot_buf = pinned_slots + size_t(local_layer) * K;
         int *asg_buf = pinned_asg + size_t(local_layer) * K;
         int n_hit = 0, n_miss = 0;
-        for (int k = 0; k < K; ++k) {
-            if (missed[size_t(k)]) ++n_miss;
-            else ++n_hit;
-        }
+        partition_decode_slots(slots, bank->last_missed(), slot_buf, asg_buf, n_hit, n_miss);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
         if (n_hit > 0 && n_miss > 0) {
-            int hi_i = 0, mi_i = n_hit;
-            for (int k = 0; k < K; ++k) {
-                if (missed[size_t(k)]) {
-                    slot_buf[mi_i] = slots[size_t(k)];
-                    asg_buf[mi_i] = k;
-                    ++mi_i;
-                } else {
-                    slot_buf[hi_i] = slots[size_t(k)];
-                    asg_buf[hi_i] = k;
-                    ++hi_i;
-                }
-            }
             ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading split expert slot IDs");
             ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
-            auto project_assignments = [&](int offset, int count) {
-                const int *slot_ids = expert_ids + offset;
-                if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
-                    g.fmt->expert_matvec2(g, u, xh, gate_b, up_b, F, slot_ids, 1, count, s());
-                } else {
-                    g.fmt->expert_matvec(g, xh, gate_b, F, slot_ids, 1, count, false, s());
-                    u.fmt->expert_matvec(u, xh, up_b, F, slot_ids, 1, count, false, s());
-                }
-                moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * F, limit, s());
-                d.fmt->expert_matvec(d, expert_act, decode_tmp_b, H, slot_ids, 1, count, true, s());
+            auto run_split = [&](int offset, int count) {
+                project_decode_experts(g, u, d, xh, expert_ids + offset, count, limit, decode_tmp_b);
                 ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + offset, down_b, count, H, s());
             };
-            project_assignments(0, n_hit);
+            run_split(0, n_hit);
             bank->wait_misses();
             lap(Ds41Prof::load);
-            project_assignments(n_hit, n_miss);
+            run_split(n_hit, n_miss);
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             lap(Ds41Prof::expert);
         } else {
-            std::copy_n(slots.data(), K, slot_buf);
             ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
             if (n_miss > 0) bank->wait_misses();
             lap(Ds41Prof::load);
-            if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
-                g.fmt->expert_matvec2(g, u, xh, gate_b, up_b, F, expert_ids, 1, K, s());
-            } else {
-                g.fmt->expert_matvec(g, xh, gate_b, F, expert_ids, 1, K, false, s());
-                u.fmt->expert_matvec(u, xh, up_b, F, expert_ids, 1, K, false, s());
-            }
-            moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, K * F, limit, s());
-            d.fmt->expert_matvec(d, expert_act, down_b, H, expert_ids, 1, K, true, s());
+            project_decode_experts(g, u, d, xh, expert_ids, K, limit, down_b);
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             lap(Ds41Prof::expert);
         }
@@ -878,19 +885,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             }
             lap(Ds41Prof::relay_wait);
         }
-        std::vector<int64_t> hashes;
-        if (engram.is_open()) {
-            const int cols = cfg.engram_cols, keep = cfg.engram_ngram_size - 1;
-            hashes.resize(cfg.engram_layers.size() * n * cols);
-            std::vector<int64_t> token_hash;
-            for (int t = 0; t < n; ++t) {
-                ds41_engram_hash_step(cfg, int32_t(ids[t]), history, token_hash);
-                for (size_t e = 0; e < cfg.engram_layers.size(); ++e)
-                    std::copy_n(token_hash.data() + e * cols, cols, hashes.data() + (e * n + t) * cols);
-                if (int(history.size()) == keep) history.erase(history.begin());
-                history.push_back(int32_t(ids[t]));
-            }
-        }
+        const std::vector<int64_t> hashes = advance_engram_hashes(ids, n);
         if (decode && !capture && !disable_decode_graphs && d_pos && pinned_pos) {
             if (pos_ev_pending) {
                 ds41_check(cudaEventSynchronize(pos_ev.get()), "waiting for decode position upload");
@@ -991,16 +986,17 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     }
     pf_work.reset();
     const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used, E = cfg.n_experts;
-    const int D = cfg.head_dim, heads = cfg.n_heads;
+    const int D = cfg.head_dim;
     const int max_slots = bank->slots();
+    const Ds41PrefillLayout layout = ds41_prefill_layout(work_shape(), win_cap);
     auto w = std::make_unique<Ds41PrefillWork>();
     w->stream = s();
     w->miss_stream = bank_miss_stream;
     w->win_cap = win_cap;
     w->cand_stride = cand_stride;
-    w->batch_cap = std::min(kDs41BatchAssign, win_cap * K);
-    w->tiles_cap = max_slots + w->batch_cap;
-    w->attn_chunk = ds41_prefill_attn_chunk(work_shape(), win_cap);
+    w->batch_cap = layout.batch_cap;
+    w->tiles_cap = layout.tiles_cap;
+    w->attn_chunk = layout.attn_chunk;
     w->h = w->alloc(size_t(win_cap) * hc * H);
     w->pre = w->alloc(size_t(win_cap) * hc);
     w->post = w->alloc(size_t(win_cap) * hc);
@@ -1011,33 +1007,23 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     w->kv = w->alloc(size_t(win_cap) * D);
     w->route_scores = w->alloc(size_t(win_cap) * E);
     w->iw = w->alloc(size_t(win_cap) * cfg.indexer_heads);
-    w->q_floats = size_t(w->attn_chunk) * heads * D;
-    w->attended_floats = size_t(w->attn_chunk) * heads * D;
     // q+attended (attention + shared expert) and down_b (routed expert scatter/sum) have disjoint same-stream lifetimes.
-    const size_t q_bytes = w->q_floats * sizeof(float);
-    const size_t q_pitch = (q_bytes + 255u) & ~size_t(255u);
-    const size_t down_bytes = size_t(win_cap) * K * H * sizeof(__nv_bfloat16);
-    uint8_t *shared_buf = w->alloc<uint8_t>(std::max(size_t(2) * q_pitch, down_bytes));
-    w->q = q_bytes ? reinterpret_cast<float *>(shared_buf) : nullptr;
-    w->attended = q_bytes ? reinterpret_cast<float *>(shared_buf + q_pitch) : nullptr;
-    const size_t o_mid_elems = size_t(w->attn_chunk) * size_t(cfg.o_groups) * size_t(cfg.o_lora_rank);
-    const size_t o_mid_pitch = (o_mid_elems * sizeof(float) + 255u) & ~size_t(255u);
-    const size_t gin_elems = cfg.o_groups > 1 ? size_t(w->attn_chunk) * heads * D / size_t(cfg.o_groups) : 0;
-    const size_t gout_elems = cfg.o_groups > 1 ? size_t(w->attn_chunk) * cfg.o_lora_rank : 0;
-    const size_t gin_pitch = (gin_elems * sizeof(float) + 255u) & ~size_t(255u);
-    if (q_bytes > 0 && o_mid_pitch + gin_pitch + gout_elems * sizeof(float) <= q_pitch) {
+    uint8_t *shared_buf = w->alloc<uint8_t>(layout.shared_bytes);
+    w->q = layout.q_bytes ? reinterpret_cast<float *>(shared_buf) : nullptr;
+    w->attended = layout.q_bytes ? reinterpret_cast<float *>(shared_buf + layout.q_pitch) : nullptr;
+    if (layout.alias_q) {
         // o_mid, group_in and group_out are only live inside attention_output_at after sparse_attn finishes reading q.
-        w->o_mid = o_mid_elems ? reinterpret_cast<float *>(shared_buf) : nullptr;
-        w->group_in = gin_elems ? reinterpret_cast<float *>(shared_buf + o_mid_pitch) : nullptr;
-        w->group_out = gout_elems ? reinterpret_cast<float *>(shared_buf + o_mid_pitch + gin_pitch) : nullptr;
+        w->o_mid = layout.o_mid_elems ? reinterpret_cast<float *>(shared_buf) : nullptr;
+        w->group_in = layout.gin_elems ? reinterpret_cast<float *>(shared_buf + layout.o_mid_pitch) : nullptr;
+        w->group_out = layout.gout_elems ? reinterpret_cast<float *>(shared_buf + layout.o_mid_pitch + layout.gin_pitch) : nullptr;
     } else {
-        w->o_mid = w->alloc(o_mid_elems);
-        w->group_in = gin_elems ? w->alloc(gin_elems) : nullptr;
-        w->group_out = gout_elems ? w->alloc(gout_elems) : nullptr;
+        w->o_mid = w->alloc(layout.o_mid_elems);
+        w->group_in = layout.gin_elems ? w->alloc(layout.gin_elems) : nullptr;
+        w->group_out = layout.gout_elems ? w->alloc(layout.gout_elems) : nullptr;
     }
     w->xh_halfs = size_t(win_cap) * H;
     w->xh = w->alloc<__half>(w->xh_halfs);
-    w->down_b = down_bytes ? reinterpret_cast<__nv_bfloat16 *>(shared_buf) : nullptr;
+    w->down_b = layout.down_bytes ? reinterpret_cast<__nv_bfloat16 *>(shared_buf) : nullptr;
     w->ids = w->alloc<int>(size_t(win_cap) * K);
     w->weights = w->alloc(size_t(win_cap) * K);
     w->topk_ids = w->alloc<int>(size_t(win_cap) * cfg.indexer_top_k);
@@ -1046,16 +1032,13 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     w->cand_bytes = alloc_cand ? size_t(win_cap) * size_t(alloc_cand) : 0;
     w->cand = w->cand_bytes ? w->alloc<uint8_t>(w->cand_bytes) : nullptr;
     w->batch_xh = w->alloc<__half>(size_t(w->batch_cap) * H);
-    const size_t bg_b = (size_t(w->batch_cap) * F * sizeof(__nv_bfloat16) + 255u) & ~size_t(255u);
-    const size_t bu_b = (size_t(w->batch_cap) * F * sizeof(__nv_bfloat16) + 255u) & ~size_t(255u);
-    const size_t ba_b = (size_t(w->batch_cap) * F * sizeof(__half) + 255u) & ~size_t(255u);
-    const size_t bd_b = (size_t(w->batch_cap) * H * sizeof(__nv_bfloat16) + 255u) & ~size_t(255u);
-    w->batch_slab = w->alloc<uint8_t>(bg_b + bu_b + ba_b + bd_b);
-    w->batch_slab_halfs = (bg_b + bu_b + ba_b + bd_b) / sizeof(__half);
+    const size_t slab_bytes = layout.bg_b + layout.bu_b + layout.ba_b + layout.bd_b;
+    w->batch_slab = w->alloc<uint8_t>(slab_bytes);
+    w->batch_slab_halfs = slab_bytes / sizeof(__half);
     w->batch_gate_b = reinterpret_cast<__nv_bfloat16 *>(w->batch_slab);
-    w->batch_up_b = reinterpret_cast<__nv_bfloat16 *>(w->batch_slab + bg_b);
-    w->batch_act = reinterpret_cast<__half *>(w->batch_slab + bg_b + bu_b);
-    w->batch_down_b = reinterpret_cast<__nv_bfloat16 *>(w->batch_slab + bg_b + bu_b + ba_b);
+    w->batch_up_b = reinterpret_cast<__nv_bfloat16 *>(w->batch_slab + layout.bg_b);
+    w->batch_act = reinterpret_cast<__half *>(w->batch_slab + layout.bg_b + layout.bu_b);
+    w->batch_down_b = reinterpret_cast<__nv_bfloat16 *>(w->batch_slab + layout.bg_b + layout.bu_b + layout.ba_b);
     for (int b = 0; b < 2; ++b) {
         w->d_counts[b] = w->alloc<int>(size_t(max_slots));
         w->d_tok_of[b] = w->alloc<int>(size_t(w->batch_cap));
@@ -1255,19 +1238,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             lap(Ds41Prof::relay_wait);
         }
 
-        std::vector<int64_t> hashes;
-        if (engram.is_open()) {
-            const int cols = cfg.engram_cols, keep = cfg.engram_ngram_size - 1;
-            hashes.resize(cfg.engram_layers.size() * size_t(n) * cols);
-            std::vector<int64_t> token_hash;
-            for (int t = 0; t < n; ++t) {
-                ds41_engram_hash_step(cfg, int32_t(ids[t]), history, token_hash);
-                for (size_t e = 0; e < cfg.engram_layers.size(); ++e)
-                    std::copy_n(token_hash.data() + e * cols, cols, hashes.data() + (e * size_t(n) + t) * cols);
-                if (int(history.size()) == keep) history.erase(history.begin());
-                history.push_back(int32_t(ids[t]));
-            }
-        }
+        const std::vector<int64_t> hashes = advance_engram_hashes(ids, n);
 
         struct ScopedInputHalf {
             __half *&ptr;
@@ -1500,31 +1471,21 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     const int sh_w = F * cfg.n_expert_shared;
                     const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
                     const int sh_step = int(eff_q / size_t(sh_w));
-                    if (sh_step >= 1) {
-                        for (int d = 0; d < n; d += sh_step) {
-                            const int nd = std::min(sh_step, n - d);
-                            project_with_half_in(w.shared_gate.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, pf.q, nd);
-                            project_with_half_in(w.shared_up.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, pf.attended, nd);
-                            if (w.shared_down.mat.fmt && size_t(nd) * size_t(sh_w) <= input_half_elems) {
-                                swiglu_clamp_rows_half(pf.q, pf.attended, input_half, nd, sh_w, cfg.swiglu_clamp_shexp[l], s());
-                                project_with_half_in(w.shared_down.mat, nullptr, input_half, pf.y + size_t(d) * H, nd);
-                            } else {
-                                swiglu_clamp_rows(pf.q, pf.attended, pf.q, nd, sh_w, cfg.swiglu_clamp_shexp[l], s());
-                                project(w.shared_down.mat, pf.q, pf.y + size_t(d) * H, nd);
-                            }
-                        }
-                    } else {
-                        for (int d = 0; d < n; d += chunk) {
-                            const int nd = std::min(chunk, n - d);
-                            project_with_half_in(w.shared_gate.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, gate_f, nd);
-                            project_with_half_in(w.shared_up.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, up_f, nd);
-                            if (w.shared_down.mat.fmt && size_t(nd) * size_t(sh_w) <= input_half_elems) {
-                                swiglu_clamp_rows_half(gate_f, up_f, input_half, nd, sh_w, cfg.swiglu_clamp_shexp[l], s());
-                                project_with_half_in(w.shared_down.mat, nullptr, input_half, pf.y + size_t(d) * H, nd);
-                            } else {
-                                swiglu_clamp_rows(gate_f, up_f, act_f, nd, sh_w, cfg.swiglu_clamp_shexp[l], s());
-                                project(w.shared_down.mat, act_f, pf.y + size_t(d) * H, nd);
-                            }
+                    const bool use_q = sh_step >= 1;
+                    const int step = use_q ? sh_step : chunk;
+                    float *g_buf = use_q ? pf.q : gate_f;
+                    float *u_buf = use_q ? pf.attended : up_f;
+                    float *a_buf = use_q ? pf.q : act_f;
+                    for (int d = 0; d < n; d += step) {
+                        const int nd = std::min(step, n - d);
+                        project_with_half_in(w.shared_gate.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, g_buf, nd);
+                        project_with_half_in(w.shared_up.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, u_buf, nd);
+                        if (w.shared_down.mat.fmt && size_t(nd) * size_t(sh_w) <= input_half_elems) {
+                            swiglu_clamp_rows_half(g_buf, u_buf, input_half, nd, sh_w, cfg.swiglu_clamp_shexp[l], s());
+                            project_with_half_in(w.shared_down.mat, nullptr, input_half, pf.y + size_t(d) * H, nd);
+                        } else {
+                            swiglu_clamp_rows(g_buf, u_buf, a_buf, nd, sh_w, cfg.swiglu_clamp_shexp[l], s());
+                            project(w.shared_down.mat, a_buf, pf.y + size_t(d) * H, nd);
                         }
                     }
                 }
@@ -1840,11 +1801,10 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
     return next_out;
 }
 
-uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample, uint32_t cached) {
+void Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total) {
     const int win_cap = std::min(total, pf_window);
     const int cand_stride = request_cand_stride(size_t(pos) + size_t(total));
-    const uint32_t full_total = cached + uint32_t(total);
-    uint32_t final_next = 0;
+    const uint32_t full_total = uint32_t(total);
     Ds41PrefillBorrow borrow;
     Ds41PrefillWork *work = nullptr;
     try {
@@ -1858,11 +1818,7 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
         Ds41PrefillWork &pf = *work;
         for (int off = 0, widx = 0; off < total; off += win_cap, ++widx) {
             const int n = std::min(win_cap, total - off);
-            const int wpos = pos + off;
-            const bool is_last = off + n == total;
-            const uint32_t tok = prefill_layer_major_window(
-                ids + off, wpos, n, widx, is_last && sample, cached, full_total, pf, borrow);
-            if (is_last && sample) final_next = tok;
+            (void)prefill_layer_major_window(ids + off, pos + off, n, widx, false, 0, full_total, pf, borrow);
         }
         release_prefill_borrow(borrow, /*allow_refill=*/true);
         shrink_host_rows();
@@ -1871,7 +1827,6 @@ uint32_t Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total, 
         shrink_host_rows();
         throw;
     }
-    return final_next;
 }
 
 }  // namespace tqllm

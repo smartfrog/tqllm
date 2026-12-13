@@ -633,23 +633,16 @@ bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const void * 
         win <= 0 || ring_cap < win || ring_cap < T || ring_cap > INT_MAX / 2 ||
         max_topk < 0 || max_topk > kTcMaxIds || !aligned16 || !tqllm::has_mma_m16n8())
         return false;
+    if (!ckv_fp4) return false;
     const dim3 grid(unsigned((nh + kTcHeads - 1) / kTcHeads), unsigned(T));
-    if (ckv_fp4) {
-        if (swa_fp16) {
-            k_mqa_tc_512<true, true><<<grid, 256, 0, s>>>(
-                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
-                nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
-        } else {
-            k_mqa_tc_512<true, false><<<grid, 256, 0, s>>>(
-                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
-                nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
-        }
-    } else if (!swa_fp16) {
-        k_mqa_tc_512<false, false><<<grid, 256, 0, s>>>(
+    if (swa_fp16) {
+        k_mqa_tc_512<true, true><<<grid, 256, 0, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
             nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
     } else {
-        return false;
+        k_mqa_tc_512<true, false><<<grid, 256, 0, s>>>(
+            q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+            nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
     }
     return true;
 }

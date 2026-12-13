@@ -27,11 +27,8 @@ namespace tqllm {
 
 inline constexpr int kDs41Chunk = kDs41PlanChunk;
 inline constexpr int kDs41IndexGroup = 16;
-inline constexpr int kDs41AttnChunk = kDs41PlanAttnChunk;
-inline constexpr int kDs41PrefillMax = kDs41PlanPrefillMax;
 inline constexpr int kDs41BatchAssign = kDs41PlanBatchAssign;
 inline constexpr int kDs41PrefixSlack = 1024;
-inline constexpr int kDs41AttnSplits = 16;
 
 void ds41_check(cudaError_t status, const char *what);
 
@@ -81,7 +78,7 @@ struct Ds41Kv {
 struct Ds41PrefillWork {
     cudaStream_t stream = nullptr, miss_stream = nullptr;
     int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0, cand_stride = 0;
-    size_t q_floats = 0, attended_floats = 0, cand_bytes = 0;
+    size_t cand_bytes = 0;
     size_t xh_halfs = 0, batch_slab_halfs = 0, mq_x_halfs = 0, mq_a_halfs = 0;
     uint8_t *batch_slab = nullptr;
     std::vector<Ds41Allocation> owned;
@@ -227,7 +224,7 @@ struct Ds41Cuda final : Engine {
     const int index_group;
     int pf_window = 0;
     int sm_count = 1;
-    int attn_splits = kDs41AttnSplits;
+    int attn_splits = 0;
     int mhc_splits = 4;
     int mhc_split_rows = 0;
     size_t main_split_cap = 0;
@@ -264,6 +261,8 @@ struct Ds41Cuda final : Engine {
     struct StreamFree { void operator()(cudaStream_t s) const { cudaStreamDestroy(s); } };
     struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
+    struct GraphExecFree { void operator()(cudaGraphExec_t e) const { cudaGraphExecDestroy(e); } };
+    using GraphExec = std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, GraphExecFree>;
     struct TiledExpertsGuard {
         bool active = false, on = false;
         void set(bool v);
@@ -278,22 +277,6 @@ struct Ds41Cuda final : Engine {
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
-    struct GraphExec {
-        cudaGraphExec_t exec = nullptr;
-        void reset(cudaGraphExec_t next = nullptr) noexcept {
-            if (exec) cudaGraphExecDestroy(exec);
-            exec = next;
-        }
-        ~GraphExec() { reset(); }
-        GraphExec() = default;
-        GraphExec(const GraphExec &) = delete;
-        GraphExec &operator=(const GraphExec &) = delete;
-        GraphExec(GraphExec &&o) noexcept : exec(o.exec) { o.exec = nullptr; }
-        GraphExec &operator=(GraphExec &&o) noexcept {
-            if (this != &o) { reset(o.exec); o.exec = nullptr; }
-            return *this;
-        }
-    };
     struct DecodeLayerGraphs {
         GraphExec pre[2];
         uint64_t pre_key[2] = {0, 0};
@@ -307,14 +290,7 @@ struct Ds41Cuda final : Engine {
     bool fail_next_graph_capture = false;   // tests: inject one graph capture error to verify eager fallback
     bool pos_ev_pending = false;
     void clear_decode_graphs() noexcept {
-        for (auto &dg : decode_graphs) {
-            dg.pre[0].reset(); dg.pre[1].reset();
-            dg.pre_key[0] = dg.pre_key[1] = 0;
-            dg.shared.reset();
-            dg.moe_hit.reset();
-            dg.moe_sig = 0;
-            std::fill_n(dg.moe_ptrs, 6, nullptr);
-        }
+        for (auto &dg : decode_graphs) dg = DecodeLayerGraphs{};
     }
     cudaStream_t s() const { return stream.get(); }
     bool drain_streams() noexcept;
@@ -335,6 +311,7 @@ struct Ds41Cuda final : Engine {
     int host_tier_min_viable_chunks = 0;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
+    bool host_tier_copy_back = false;
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     std::unique_ptr<HostExpertTier> host_tier;
     int host_tier_layer_max_miss(int local_layer) const;
@@ -423,11 +400,14 @@ struct Ds41Cuda final : Engine {
                              const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr,
                              bool oa_dq_contiguous = false, const int *pos_dev = nullptr);
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
-    void attention_at(const Ds41Layer &w, int layer, int pos, int n,
-                      int *tk_ids, int *tk_counts, uint8_t *cand, const __half *x_h = nullptr,
-                      const int *pos_dev = nullptr, int idx_cap = 0);
     void attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h = nullptr,
                    const int *pos_dev = nullptr, int idx_cap = 0);
+    std::vector<int64_t> advance_engram_hashes(const uint32_t *ids, int n);
+    void decode_shared_expert(const Ds41Layer &w, int layer, const __half *xh);
+    void partition_decode_slots(const std::vector<int> &slots, const std::vector<uint8_t> &missed,
+                                int *slot_buf, int *asg_buf, int &n_hit, int &n_miss) const;
+    void project_decode_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
+                                const int *slot_ids, int count, float limit, __nv_bfloat16 *out_b);
     bool can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const;
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);
@@ -446,7 +426,7 @@ struct Ds41Cuda final : Engine {
     uint32_t prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,
                                         uint32_t cached, uint32_t full_total, Ds41PrefillWork &pf,
                                         Ds41PrefillBorrow &borrow);
-    uint32_t prefill_layer_major(const uint32_t *ids, int pos, int total, bool sample, uint32_t cached = 0);
+    void prefill_layer_major(const uint32_t *ids, int pos, int total);
     uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample, bool need_logits_on_rank0 = true,
                            bool client = false);
     void finish_prefill_cancel(bool broadcast);

@@ -108,7 +108,7 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     first_logits_ready = false;
     prof.begin_request();
     if (use_layer_major(ids.size())) {
-        prefill_layer_major(ids.data(), int(pos), int(ids.size()), false);
+        prefill_layer_major(ids.data(), int(pos), int(ids.size()));
     } else {
         for (size_t i = 0; i < ids.size(); i += chunk) {
             const int n = int(std::min<size_t>(chunk, ids.size() - i));
@@ -389,7 +389,7 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
 void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos) {
     using namespace tqllm_cuda;
     const int local_layer = layer - lo;
-    const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used;
+    const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used;
     const float limit = cfg.swiglu_clamp_exp[layer];
     const int parity = (cfg.is_kv_source(layer) && cfg.compress_ratios[layer] == 2) ? (pos & 1) : 0;
     constexpr int kIdxGraphBucket = 4096;
@@ -439,7 +439,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
                 return;
             }
         }
-        ds41_check(cudaGraphLaunch(slot.exec, s()), "launching decode CUDA graph");
+        ds41_check(cudaGraphLaunch(slot.get(), s()), "launching decode CUDA graph");
     };
 
     auto run_pre = [&](const int *pos_ptr, int cap_override, bool allow_inject) {
@@ -464,92 +464,49 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
     };
     auto pre_body = [&] { run_pre(d_pos, idx_cap, /*allow_inject=*/true); };
     auto pre_eager = [&] { run_pre(nullptr, 0, /*allow_inject=*/false); };
-    run_or_capture(dg.pre[parity], !dg.pre[parity].exec || dg.pre_key[parity] != pre_key,
+    run_or_capture(dg.pre[parity], !dg.pre[parity] || dg.pre_key[parity] != pre_key,
                    [&] { dg.pre_key[parity] = pre_key; }, pre_body, pre_eager, /*drain_before_capture=*/true);
     ds41_check(cudaEventRecord(route_ev.get(), s()), "recording router event");
 
     const float *shared_output = nullptr;
     if (cfg.n_expert_shared) {
-        auto shared_body = [&] {
-            project_pair_half(w.shared_gate.mat, w.shared_up.mat, x, expert_input, gate_f, up_f);
-            const int sh_w = F * cfg.n_expert_shared;
-            if (w.shared_down.mat.fmt && 1 <= w.shared_down.mat.fmt->max_matvec_cols() &&
-                size_t(sh_w) <= input_half_elems) {
-                ds41_swiglu_clamp_f32_to_half(gate_f, up_f, input_half, sh_w, cfg.swiglu_clamp_shexp[layer], s());
-                project_half(w.shared_down.mat, nullptr, input_half, shared);
-            } else {
-                ds41_swiglu_clamp_f32_to_f32(gate_f, up_f, act_f, sh_w, cfg.swiglu_clamp_shexp[layer], s());
-                project(w.shared_down.mat, act_f, shared, 1);
-            }
-        };
-        run_or_capture(dg.shared, !dg.shared.exec, [] {}, shared_body, shared_body);
+        auto shared_body = [&] { decode_shared_expert(w, layer, expert_input); };
+        run_or_capture(dg.shared, !dg.shared, [] {}, shared_body, shared_body);
         shared_output = shared;
     }
 
     ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for routed experts");
     const std::vector<int> req_ids(pinned_experts, pinned_experts + K);
     const auto slots = bank->prepare(local_layer, req_ids);
-    const auto &missed = bank->last_missed();
     int *slot_buf = pinned_slots + size_t(local_layer) * K;
     int *asg_buf = pinned_asg + size_t(local_layer) * K;
     int n_hit = 0, n_miss = 0;
-    for (int k = 0; k < K; ++k) {
-        if (missed[size_t(k)]) ++n_miss;
-        else ++n_hit;
-    }
+    partition_decode_slots(slots, bank->last_missed(), slot_buf, asg_buf, n_hit, n_miss);
     const auto g = bank->gate(), u = bank->up(), d = bank->down();
     if (n_hit > 0 && n_miss > 0) {
-        int hi_i = 0, mi_i = n_hit;
-        for (int k = 0; k < K; ++k) {
-            if (missed[size_t(k)]) {
-                slot_buf[mi_i] = slots[size_t(k)];
-                asg_buf[mi_i] = k;
-                ++mi_i;
-            } else {
-                slot_buf[hi_i] = slots[size_t(k)];
-                asg_buf[hi_i] = k;
-                ++hi_i;
-            }
-        }
         ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
                                   cudaMemcpyHostToDevice, s()), "uploading split expert slot IDs");
         ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
                                   cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
-        auto project_assignments = [&](int offset, int count) {
-            const int *slot_ids = expert_ids + offset;
-            if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
-                g.fmt->expert_matvec2(g, u, expert_input, gate_b, up_b, F, slot_ids, 1, count, s());
-            } else {
-                g.fmt->expert_matvec(g, expert_input, gate_b, F, slot_ids, 1, count, false, s());
-                u.fmt->expert_matvec(u, expert_input, up_b, F, slot_ids, 1, count, false, s());
-            }
-            moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * F, limit, s());
-            d.fmt->expert_matvec(d, expert_act, decode_tmp_b, H, slot_ids, 1, count, true, s());
+        auto run_split = [&](int offset, int count) {
+            project_decode_experts(g, u, d, expert_input, expert_ids + offset, count, limit, decode_tmp_b);
             ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + offset, down_b, count, H, s());
         };
-        project_assignments(0, n_hit);
+        run_split(0, n_hit);
         bank->wait_misses();
-        project_assignments(n_hit, n_miss);
+        run_split(n_hit, n_miss);
         moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
         ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
     } else {
-        std::copy_n(slots.data(), K, slot_buf);
         if (n_miss > 0) bank->wait_misses();
         const auto st = bank->stats();
         const uint64_t sig = (st.bank_builds ^ (st.bank_drops << 32)) | 1ull;
         const void *ptrs[6] = {g.p, g.aux, u.p, u.aux, d.p, d.aux};
-        const bool need_moe = !dg.moe_hit.exec || dg.moe_sig != sig || !std::equal(ptrs, ptrs + 6, dg.moe_ptrs);
+        const bool need_moe = !dg.moe_hit || dg.moe_sig != sig || !std::equal(ptrs, ptrs + 6, dg.moe_ptrs);
         auto moe_body = [&] {
             ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
-            if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
-                g.fmt->expert_matvec2(g, u, expert_input, gate_b, up_b, F, expert_ids, 1, K, s());
-            } else {
-                g.fmt->expert_matvec(g, expert_input, gate_b, F, expert_ids, 1, K, false, s());
-                u.fmt->expert_matvec(u, expert_input, up_b, F, expert_ids, 1, K, false, s());
-            }
-            moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, K * F, limit, s());
-            d.fmt->expert_matvec(d, expert_act, down_b, H, expert_ids, 1, K, true, s());
+            project_decode_experts(g, u, d, expert_input, expert_ids, K, limit, down_b);
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
         };

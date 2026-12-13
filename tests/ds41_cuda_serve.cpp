@@ -714,13 +714,13 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
             if (inject_fail && s == 0) {
                 check(ds.disable_decode_graphs, "graph capture failure disables decode graphs");
                 for (const auto &dg : ds.decode_graphs)
-                    check(!dg.pre[0].exec && !dg.pre[1].exec && !dg.shared.exec && !dg.moe_hit.exec,
+                    check(!dg.pre[0] && !dg.pre[1] && !dg.shared && !dg.moe_hit,
                           "graph capture failure clears all decode graphs");
             }
         }
         if (!disable_graphs && !inject_fail) {
             const auto &dg0 = ds.decode_graphs.at(0);
-            check(dg0.pre[0].exec && dg0.pre[1].exec && dg0.shared.exec && dg0.moe_hit.exec,
+            check(dg0.pre[0] && dg0.pre[1] && dg0.shared && dg0.moe_hit,
                   "graphed decode captured pre[0], pre[1], shared, and moe_hit graphs");
         }
         final_logits.resize(size_t(V));
@@ -753,7 +753,7 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
         uint32_t cur = ds.spec_tokens(0).at(0);
         cur = ds.step(cur, uint32_t(prompt.size()), true, nullptr);
         check(!ds.disable_decode_graphs, "short context skips graphs cleanly without triggering capture error");
-        check(!ds.decode_graphs.at(0).pre[0].exec && !ds.decode_graphs.at(0).pre[1].exec,
+        check(!ds.decode_graphs.at(0).pre[0] && !ds.decode_graphs.at(0).pre[1],
               "short context leaves decode graphs uncaptured");
     }
 

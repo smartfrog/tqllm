@@ -155,7 +155,7 @@ __global__ void k_sparse_attn_mqa(const float * __restrict__ q, const float * __
         if (first >= ring_cap) first -= ring_cap;
         const int total = n_swa + n_comp;
         if constexpr (CKV_FP4) {
-            constexpr size_t kCkvFp4RowBytes = (512 / 2) + ((512 / 16 + 15) & ~15);
+            constexpr size_t kCkvFp4RowBytes = ds41_fp4_row_bytes(512, 16);
             for (int base = 0; base < total; base += TILE_K) {
                 const int r = threadIdx.x >> 6;
                 const int tr = threadIdx.x & 63;

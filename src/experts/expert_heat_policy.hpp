@@ -28,7 +28,6 @@ struct ExpertHeatPolicy {
     static constexpr float kPfShiftDecay = 0.50f;
     static constexpr float kPfOverlapThresh = 0.65f;
     static constexpr float kProbLruThresh = 0.25f;
-    static constexpr int kScanSlots = 16;
     static constexpr int kProbationSlots = 6;
 
     // Scale scan and probation windows proportionally to bank capacity (rounded to even so ping-pong
@@ -131,7 +130,6 @@ struct ExpertHeatPolicy {
         }
         if (has_long && !active.empty()) {
             const size_t k_tail = std::min(active.size(), size_t(cap));
-            std::vector<int> tail_top = active;
             auto tail_cmp = [&](int a, int b) {
                 if (tail_counts[size_t(a)] != tail_counts[size_t(b)])
                     return tail_counts[size_t(a)] > tail_counts[size_t(b)];
@@ -139,7 +137,7 @@ struct ExpertHeatPolicy {
                     return total_counts[size_t(a)] > total_counts[size_t(b)];
                 return a < b;
             };
-            std::partial_sort(tail_top.begin(), tail_top.begin() + ptrdiff_t(k_tail), tail_top.end(), tail_cmp);
+            std::partial_sort(active.begin(), active.begin() + ptrdiff_t(k_tail), active.end(), tail_cmp);
 
             const size_t k_long = std::min(size_t(experts), size_t(cap));
             std::vector<int> long_top(static_cast<size_t>(experts));
@@ -154,7 +152,7 @@ struct ExpertHeatPolicy {
             std::vector<uint8_t> in_long(size_t(experts), 0);
             for (size_t i = 0; i < k_long; ++i) in_long[size_t(long_top[i])] = 1;
             int ov_cnt = 0;
-            for (size_t i = 0; i < k_tail; ++i) ov_cnt += in_long[size_t(tail_top[i])];
+            for (size_t i = 0; i < k_tail; ++i) ov_cnt += in_long[size_t(active[i])];
             const float ov = float(ov_cnt) / float(std::max<size_t>(1, k_tail));
             if (ov >= kPfOverlapThresh) {
                 w_long[size_t(layer)] = std::min(0.92f, w_long[size_t(layer)] + 0.35f);
@@ -212,7 +210,6 @@ struct ExpertHeatPolicy {
     void prepare_decode(int layer, int cap, const std::vector<int> & slot_ids,
                         const std::vector<uint64_t> & slot_ages, const std::vector<int> & missing,
                         std::vector<uint8_t> & protected_slots, bool & use_prob_lru, int top_k = 6) {
-        protected_slots.assign(slot_ids.size(), 0);
         use_prob_lru = false;
         const size_t base = size_t(layer) * size_t(experts);
         if (!missing.empty()) {
@@ -233,8 +230,11 @@ struct ExpertHeatPolicy {
             if (eff_prob > 0) {
                 mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
                 use_prob_lru = w_long[size_t(layer)] >= kProbLruThresh;
+            } else {
+                protected_slots.assign(slot_ids.size(), 0);
             }
         } else {
+            protected_slots.clear();
             decay_layer(layer, kShortDecay, kLongDecay);
         }
     }
