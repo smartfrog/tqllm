@@ -355,7 +355,8 @@ bool Ds41Cuda::spec_advance() {
     }
     std::vector<uint32_t> draft = max_draft > 0 ? copy_idx.propose(max_draft) : std::vector<uint32_t>{};
     if (!draft.empty()) {
-        const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), max_draft, spec_reject_streak);
+        const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), copy_idx.last_match_count(),
+                                                    copy_idx.last_consensus(), max_draft, spec_reject_streak);
         if (budget <= 0) draft.clear();
         else if (int(draft.size()) > budget) draft.resize(size_t(budget));
     }

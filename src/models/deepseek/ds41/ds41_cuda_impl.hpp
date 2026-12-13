@@ -263,7 +263,7 @@ struct Ds41Cuda final : Engine {
     int default_suffix_draft = kDs41DefaultSuffixDraft;
     int spec_draft_limit = 0;
     int spec_reject_streak = 0;
-    SuffixCopy copy_idx{SuffixCopyOptions{4, 5, 64, 64}};
+    SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
     struct VerifyPending {
         bool active = false;
         uint32_t pos = 0;

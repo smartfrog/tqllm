@@ -340,15 +340,21 @@ inline int ds41_parse_suffix_draft_env(const char *val) {
                                 "' (expected auto, off, or integer 0.." + std::to_string(kDs41VerifyMax - 1) + ")");
 }
 
-// Adaptive SuffixCopy draft budget from suffix match length and consecutive zero-accept streak.
-// Short matches (< 5) or repeated rejections on weak matches (< 8) skip verify to avoid
-// speculative MoE PCIe miss traffic; strong matches scale up to kDs41VerifyMax - 1.
-inline int ds41_suffix_draft_budget(int match_len, int max_draft, int reject_streak) {
-    if (max_draft <= 0 || match_len < 5) return 0;
+// Adaptive SuffixCopy draft budget from longest-match length, occurrence count, unanimous continuation
+// prefix length (consensus_len), and consecutive zero-accept streak.
+// - When multiple occurrences reach `match_len`, drafts stop right before the first branching token
+//   (consensus_len == 0 skips branch points entirely, avoiding wasted off-distribution MoE misses).
+// - When a single occurrence matches, depth scales smoothly with match length and backs off on weak streaks.
+inline int ds41_suffix_draft_budget(int match_len, int match_count, int consensus_len,
+                                    int max_draft, int reject_streak) {
+    if (max_draft <= 0 || match_len < 4 || consensus_len <= 0) return 0;
+    const int cap = std::min({max_draft, consensus_len, kDs41VerifyMax - 1});
+    if (match_count >= 2) return cap;
     if (reject_streak >= 2 && match_len < 8) return 0;
-    if (match_len < 8) return std::min(max_draft, 2);
-    if (match_len < 16) return std::min(max_draft, 4);
-    return std::min(max_draft, kDs41VerifyMax - 1);
+    if (match_len < 7) return std::min(cap, 2);
+    if (match_len < 12) return std::min(cap, 3);
+    if (match_len < 16) return std::min(cap, 5);
+    return cap;
 }
 
 // Static dedup map [groups][kDs41VerifyDedupStride] for batched grouped OA projection on n tokens (1..kDs41VerifyMax).

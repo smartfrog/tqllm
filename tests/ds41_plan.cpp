@@ -678,15 +678,17 @@ void test_adaptive_heat_policy() {
     }
     // 9j. SuffixCopy env parser, adaptive budget, verify Split-K splits, OA dmap, safe verify-token check, and dedup maps:
     check(kDs41DefaultSuffixDraft == 6, "default SuffixCopy max draft is 6");
-    check(ds41_suffix_draft_budget(4, 6, 0) == 0 &&
-          ds41_suffix_draft_budget(5, 6, 0) == 2 &&
-          ds41_suffix_draft_budget(7, 6, 1) == 2 &&
-          ds41_suffix_draft_budget(7, 6, 2) == 0 &&
-          ds41_suffix_draft_budget(8, 6, 2) == 4 &&
-          ds41_suffix_draft_budget(15, 6, 5) == 4 &&
-          ds41_suffix_draft_budget(16, 6, 5) == 6 &&
-          ds41_suffix_draft_budget(24, 3, 0) == 3,
-          "adaptive SuffixCopy draft budget scales with match length and backs off on weak streaks");
+    check(ds41_suffix_draft_budget(3, 1, 6, 6, 0) == 0 &&
+          ds41_suffix_draft_budget(6, 2, 0, 6, 0) == 0 &&
+          ds41_suffix_draft_budget(4, 2, 3, 6, 5) == 3 &&
+          ds41_suffix_draft_budget(4, 1, 6, 6, 0) == 2 &&
+          ds41_suffix_draft_budget(6, 1, 6, 6, 1) == 2 &&
+          ds41_suffix_draft_budget(7, 1, 6, 6, 2) == 0 &&
+          ds41_suffix_draft_budget(8, 1, 6, 6, 2) == 3 &&
+          ds41_suffix_draft_budget(12, 1, 6, 6, 5) == 5 &&
+          ds41_suffix_draft_budget(16, 1, 6, 6, 5) == 6 &&
+          ds41_suffix_draft_budget(24, 1, 6, 3, 0) == 3,
+          "adaptive SuffixCopy draft budget enforces unanimous consensus and backs off on weak streaks");
     check(ds41_verify_attn_splits(64, 82, 1, 32) == 0 &&
           ds41_verify_attn_splits(64, 82, 2, 32) == 16 &&
           ds41_verify_attn_splits(64, 82, 5, 32) == 6 &&
