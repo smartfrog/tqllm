@@ -77,7 +77,15 @@ void Ds41Cuda::validate(const uint32_t *ids, uint32_t pos, size_t n) const {
 
 uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) {
     validate(&id, pos, 1);
-    if (host_tier && !host_tier_fitted_once) fit_host_tier(0);
+    if (host_tier && !host_tier_fitted_once) {
+        try {
+            fit_host_tier_for_request(0);
+        } catch (...) {
+            Ds41PrefillBorrow empty{};
+            fail_prefill_setup(empty);
+            throw;
+        }
+    }
     first_logits_ready = false;
     if (!prof.on) return forward(&id, int(pos), 1, sample, capture, false, true);
     prof.begin_chunk(cache_stats());
@@ -88,10 +96,14 @@ uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) 
 
 bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     validate(ids.data(), pos, ids.size());
-    {
+    try {
         const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
         const size_t win = use_layer_major(ids.size()) ? std::min<size_t>(ids.size(), size_t(pf_window)) : size_t(chunk);
-        fit_host_tier(win * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
+        fit_host_tier_for_request(win * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
+    } catch (...) {
+        Ds41PrefillBorrow empty{};
+        fail_prefill_setup(empty);
+        throw;
     }
     first_logits_ready = false;
     prof.begin_request();
@@ -204,7 +216,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         pf_session.start = Clock::now();
         {
             const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
-            fit_host_tier(size_t(pf_session.win_cap) * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
+            fit_host_tier_for_request(size_t(pf_session.win_cap) * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
         }
         if (pf_session.layer_major) {
             pf_session.borrow = acquire_prefill_work(pf_session.win_cap, pf_session.cand_stride);
@@ -331,9 +343,14 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
     if (disable_decode_graphs || !compact_ckv || !reference_quant || w.float_experts[0].p ||
         prof.on || route_trace.on || !has_mma_m16n8() || !bank || !d_pos || !pinned_pos)
         return false;
-    if (!attn_split_buf || attn_splits < 2 || attn_splits > 32 || cfg.head_dim != 512 || cfg.n_heads < 16)
+    if (!attn_split_buf || attn_splits < 2 || attn_splits > 32 || cfg.head_dim != 512 || cfg.n_heads < 16 ||
+        cfg.sliding_window <= 0 || ring_rows < cfg.sliding_window || ring_rows > INT_MAX / 2)
         return false;
     const int source = cfg.kv_src_of[layer];
+    const void *ring = swa.row_raw(layer - lo, true, 0);
+    const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
+    if ((reinterpret_cast<uintptr_t>(ring) & 15) != 0 || (comp && (reinterpret_cast<uintptr_t>(comp) & 15) != 0))
+        return false;
     const int max_rows = std::min(pos + 1, cfg.sliding_window) + (source >= 0 ? cfg.indexer_top_k : 0);
     if (max_rows < 128) return false;
     if (cfg.is_topk_source(layer)) {
@@ -347,12 +364,17 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
     if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
         return false;
     if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;
-    if (cfg.o_groups > 1 && !(o_group_ids && w.oa.mat.fmt &&
-                              w.oa.mat.cols == cfg.n_heads * cfg.head_dim / cfg.o_groups &&
-                              size_t(cfg.n_heads) * size_t(cfg.head_dim) <= input_half_elems &&
-                              w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, cfg.o_groups, cfg.o_lora_rank,
-                                                                         input_half, o_mid, o_group_ids)))
-        return false;
+    if (cfg.o_groups > 1) {
+        const bool grouped_ok = o_group_ids && w.oa.mat.fmt &&
+                                w.oa.mat.cols == cfg.n_heads * cfg.head_dim / cfg.o_groups &&
+                                size_t(cfg.n_heads) * size_t(cfg.head_dim) <= input_half_elems &&
+                                w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, cfg.o_groups, cfg.o_lora_rank,
+                                                                           input_half, o_mid, o_group_ids);
+        if (!grouped_ok) {
+            for (int g = 0; g < cfg.o_groups; ++g)
+                if (!mv_ok(w.oa.groups[size_t(g)])) return false;
+        }
+    }
     if (cfg.is_kv_source(layer)) {
         if (!mv_ok(w.compressor.mat) || !mv_ok(w.ik.mat)) return false;
         if (cfg.compress_ratios[layer] == 2 && !mv_ok(w.compressor_gate.mat)) return false;
@@ -379,19 +401,23 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
     const uint64_t pre_key = (uint64_t(idx_cap) << 1) | 1ull;
     auto &dg = decode_graphs[size_t(local_layer)];
 
+    auto drain_or_fail = [&](const char *where) {
+        if (!drain_streams()) {
+            unusable = true;
+            if (tp) tp->shutdown();
+            throw std::runtime_error(std::string("deepseek41: CUDA stream drain failed ") + where);
+        }
+    };
+
     auto run_or_capture = [&](GraphExec &slot, bool need_capture, const auto &on_captured,
-                              const auto &body, bool drain_before_capture = false) {
+                              const auto &body, const auto &eager_fallback, bool drain_before_capture = false) {
         if (disable_decode_graphs) {
-            body();
+            eager_fallback();
             return;
         }
         if (need_capture) {
-            if (drain_before_capture) drain_streams();
+            if (drain_before_capture) drain_or_fail("before decode graph capture");
             try {
-                if (fail_next_graph_capture) {
-                    fail_next_graph_capture = false;
-                    throw std::runtime_error("injected decode graph capture failure");
-                }
                 cudaGraph_t raw = capture_graph(s(), body);
                 slot.reset(instantiate_graph(raw));
                 on_captured();
@@ -407,19 +433,23 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
                 (void)cudaGetLastError();
                 std::fprintf(stderr, "deepseek41: decode CUDA graph disabled after capture error: %s\n", e.what());
                 disable_decode_graphs = true;
-                drain_streams();
+                drain_or_fail("during decode graph fallback");
                 clear_decode_graphs();
-                body();
+                eager_fallback();
                 return;
             }
         }
         ds41_check(cudaGraphLaunch(slot.exec, s()), "launching decode CUDA graph");
     };
 
-    auto pre_body = [&] {
+    auto run_pre = [&](const int *pos_ptr, int cap_override, bool allow_inject) {
         const bool attn_ov = w.attn.raw_f32();
         prepare_into(w.attn, h, pre, x, mix, post, comb, 1, attn_ov, expert_input);
-        attention(w, layer, pos, 1, expert_input, d_pos, idx_cap);
+        if (allow_inject && fail_next_graph_capture) {
+            fail_next_graph_capture = false;
+            throw std::runtime_error("injected decode graph capture failure");
+        }
+        attention(w, layer, pos, 1, expert_input, pos_ptr, cap_override);
         if (attn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
         ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
         const bool ffn_ov = w.ffn.raw_f32();
@@ -432,8 +462,10 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
                                   cudaMemcpyDeviceToHost, s()), "reading routed experts");
         if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
     };
+    auto pre_body = [&] { run_pre(d_pos, idx_cap, /*allow_inject=*/true); };
+    auto pre_eager = [&] { run_pre(nullptr, 0, /*allow_inject=*/false); };
     run_or_capture(dg.pre[parity], !dg.pre[parity].exec || dg.pre_key[parity] != pre_key,
-                   [&] { dg.pre_key[parity] = pre_key; }, pre_body, /*drain_before_capture=*/true);
+                   [&] { dg.pre_key[parity] = pre_key; }, pre_body, pre_eager, /*drain_before_capture=*/true);
     ds41_check(cudaEventRecord(route_ev.get(), s()), "recording router event");
 
     const float *shared_output = nullptr;
@@ -450,7 +482,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
                 project(w.shared_down.mat, act_f, shared, 1);
             }
         };
-        run_or_capture(dg.shared, !dg.shared.exec, [] {}, shared_body);
+        run_or_capture(dg.shared, !dg.shared.exec, [] {}, shared_body, shared_body);
         shared_output = shared;
     }
 
@@ -521,7 +553,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
         };
-        run_or_capture(dg.moe_hit, need_moe, [&] { dg.moe_sig = sig; std::copy_n(ptrs, 6, dg.moe_ptrs); }, moe_body);
+        run_or_capture(dg.moe_hit, need_moe, [&] { dg.moe_sig = sig; std::copy_n(ptrs, 6, dg.moe_ptrs); }, moe_body, moe_body);
     }
 }
 

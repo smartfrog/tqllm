@@ -167,41 +167,44 @@ Ds41Cuda::~Ds41Cuda() {
             try { bank->set_host_tier(nullptr); } catch (...) {}
             host_tier_enabled_in_bank = false;
         }
-        if (miss_stream) bank->release_miss_stream(miss_stream.get());
+        if (miss_stream) {
+            try { bank->release_miss_stream(miss_stream.get()); } catch (...) {}
+        }
     }
     if (host_tier) {
         (void) cudaDeviceSynchronize();
-        for (int k = host_tier->chunks() - 1; k >= 0; --k)
-            if (host_tier->attached(k)) (void) cudaFreeHost(host_tier->detach(k));
+        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
+            if (char *m = host_tier->release_chunk_noexcept(k)) (void) cudaFreeHost(m);
+        }
     }
 }
 
-void Ds41Cuda::TiledExpertsGuard::set(bool on) {
-    if (!active) {
-        prev = tqllm_cuda::is_tiled_experts();
-        active = true;
+void Ds41Cuda::TiledExpertsGuard::set(bool v) {
+    if (active && on == v) return;
+    if (active) {
+        tqllm_cuda::release_tiled_experts(on);
+        active = false;
     }
-    tqllm_cuda::set_tiled_experts(on);
+    tqllm_cuda::acquire_tiled_experts(v);
+    on = v;
+    active = true;
 }
 
 Ds41Cuda::TiledExpertsGuard::~TiledExpertsGuard() {
-    if (active) tqllm_cuda::set_tiled_experts(prev);
+    if (active) tqllm_cuda::release_tiled_experts(on);
 }
 
 void Ds41Cuda::ExpertMtGuard::enable() {
-    if (!active) {
-        prev_iq2 = tqllm_cuda::get_expert_mt(8);
-        prev_iq1 = tqllm_cuda::get_expert_mt(11);
-        active = true;
-    }
-    tqllm_cuda::set_expert_mt(8, 2);
-    tqllm_cuda::set_expert_mt(11, 2);
+    if (active) return;
+    tqllm_cuda::acquire_expert_mt(8, 2);
+    tqllm_cuda::acquire_expert_mt(11, 2);
+    active = true;
 }
 
 Ds41Cuda::ExpertMtGuard::~ExpertMtGuard() {
     if (active) {
-        tqllm_cuda::set_expert_mt(8, prev_iq2);
-        tqllm_cuda::set_expert_mt(11, prev_iq1);
+        tqllm_cuda::release_expert_mt(8, 2);
+        tqllm_cuda::release_expert_mt(11, 2);
     }
 }
 
@@ -478,7 +481,12 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     // lent banks come back with their hottest experts; the rest drip in while the ranks wait on each other or idle
     bank->set_loader_drip(true);
     bank->set_adaptive_heat(true);
-    if (any_partial && host_tier_plan.elastic_chunks > 0) {
+    const size_t min_class_blocks = size_t(std::max(32, 4 * cfg.n_experts_used));
+    const size_t total_blocks_per_chunk = tier_ok ? size_t(HostExpertTier::blocks_for(layer_slot_bytes, host_tier_plan.chunk_bytes)) : 0;
+    host_tier_min_viable_chunks = tier_ok
+        ? ds41_host_tier_min_chunks(host_tier_min_blocks, total_blocks_per_chunk, layer_slot_bytes, class_per_chunk, min_class_blocks)
+        : std::numeric_limits<int>::max();
+    if (any_partial && host_tier_plan.elastic_chunks >= host_tier_min_viable_chunks && host_tier_plan.elastic_chunks > 0) {
         const int readers = std::max(1, std::min(4, int(std::max(1u, std::thread::hardware_concurrency()) / (2 * size_t(local_ranks)))));
         auto load_fn = [projs = std::move(tier_projs), tiled = tiled_experts,
                         discard = host_tier_discard_pages](int l, int expert, char *dst) {
@@ -517,8 +525,22 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                  lo, hi - 1, max_slots, cfg.n_experts, double(plan.bytes) / (size_t(1) << 30));
 }
 
-void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
-    if (!host_tier || !bank || !host_tier->chunks()) return;
+int Ds41Cuda::host_tier_layer_max_miss(int local_layer) const {
+    if (!host_tier_enabled_in_bank || !host_tier || size_t(local_layer) >= layer_tier_per_chunk.size() ||
+        layer_tier_per_chunk[size_t(local_layer)] <= 0)
+        return 0;
+    const size_t cls_blocks = size_t(host_tier->attached_chunks()) * size_t(layer_tier_per_chunk[size_t(local_layer)]);
+    return int(std::max<size_t>(size_t(cfg.n_experts_used), cls_blocks / (host_tier_plan.copy_back ? 2u : 1u)));
+}
+
+void Ds41Cuda::fit_host_tier_for_request(size_t extra_host_need) {
+    // Allow initial attach on first request; afterwards only detach under pressure on request paths
+    // (re-attaching happens from drain_idle() to avoid synchronous cudaMallocHost spikes per request).
+    fit_host_tier(extra_host_need, /*allow_reattach=*/!host_tier_fitted_once);
+}
+
+void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach) {
+    if (!host_tier || !bank || !host_tier->chunks() || host_tier_min_viable_chunks > host_tier->chunks()) return;
     const uint64_t chunk_b = uint64_t(host_tier->chunk_bytes());
     // Normal prefill scratch (< 512 MiB) is already covered by reserve_bytes; only charge large multi-GB host buffers.
     const uint64_t extra = extra_host_need > chunk_b ? uint64_t(extra_host_need) : 0;
@@ -529,14 +551,22 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
     const uint64_t cur_avail = avail_now();
     // Apply per-rank hysteresis on re-attach after initial fit so concurrent multi-rank fits
     // and small OS page-cache fluctuations never oscillate or thrash cudaMallocHost/cudaFreeHost.
-    const uint64_t attach_margin = host_tier_fitted_once ? (4 * local_ranks * chunk_b) : (2 * chunk_b);
-    const bool want_detach = before > 0 && cur_avail < need;
-    const bool want_attach = !want_detach && before < host_tier->chunks() && cur_avail >= need + attach_margin;
-    if (host_tier_fitted_once && !want_detach && !want_attach) return;
     const bool first_fit = !host_tier_fitted_once;
+    const uint64_t attach_margin = first_fit ? (2 * chunk_b) : (4 * local_ranks * chunk_b);
+    const uint64_t fit_need = first_fit ? (need + 2 * chunk_b) : (need + attach_margin - chunk_b);
+    const bool want_detach = before > 0 && cur_avail < need;
+    const int target_add = (!want_detach && (first_fit || allow_reattach) && cur_avail >= need + attach_margin)
+        ? ds41_host_tier_attach_chunks(before, host_tier->chunks(), host_tier_min_viable_chunks,
+                                       cur_avail, fit_need, chunk_b)
+        : 0;
+    const bool want_attach = target_add > 0;
     host_tier_fitted_once = true;
     if (!want_detach && !want_attach) return;
-    drain_streams();
+    if (!drain_streams()) {
+        unusable = true;
+        if (tp) tp->shutdown();
+        throw std::runtime_error("deepseek41: CUDA stream drain failed before fitting host expert tier");
+    }
     if (host_tier_enabled_in_bank) {
         bank->set_host_tier(nullptr);
         host_tier_enabled_in_bank = false;
@@ -551,7 +581,6 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
             if (host_tier->attached(k)) (void) cudaFreeHost(host_tier->detach(k));
         now = host_tier->attached_chunks();
     } else {
-        const uint64_t fit_need = first_fit ? (need + 2 * chunk_b) : (need + attach_margin - chunk_b);
         for (int k = 0; k < host_tier->chunks(); ++k) {
             if (host_tier->attached(k)) continue;
             if (avail_now() < fit_need + chunk_b) break;
@@ -565,7 +594,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need) {
         now = host_tier->attached_chunks();
     }
     const size_t min_class_blocks = size_t(std::max(32, 4 * cfg.n_experts_used));
-    bool class_ok = size_t(host_tier->blocks()) >= host_tier_min_blocks;
+    bool class_ok = now >= host_tier_min_viable_chunks && size_t(host_tier->blocks()) >= host_tier_min_blocks;
     for (size_t ll = 0; ll < layer_tier_per_chunk.size() && class_ok; ++ll) {
         if (!layer_slot_bytes[ll]) continue;
         if (size_t(now) * size_t(layer_tier_per_chunk[ll]) < min_class_blocks) class_ok = false;

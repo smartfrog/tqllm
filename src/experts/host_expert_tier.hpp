@@ -224,6 +224,13 @@ public:
         for (auto & c : classes_) c->index.retire(chunk_blocks(*c, chunk));
         chunk_mem_[size_t(chunk)] = nullptr; return m;
     }
+    // Non-allocating teardown helper for destructors after cudaDeviceSynchronize(): returns and clears chunk pointer.
+    char * release_chunk_noexcept(int chunk) noexcept {
+        if (chunk < 0 || size_t(chunk) >= chunk_mem_.size()) return nullptr;
+        char * m = chunk_mem_[size_t(chunk)];
+        chunk_mem_[size_t(chunk)] = nullptr;
+        return m;
+    }
     // how many blocks `bytes` gives these layer sizes (what the constructor will make)
     static int blocks_for(const std::vector<size_t> & layer_bytes, size_t bytes) {
         std::vector<size_t> sizes, counts;

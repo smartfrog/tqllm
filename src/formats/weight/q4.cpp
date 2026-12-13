@@ -1072,6 +1072,7 @@ struct Udq final : WeightFormat {
     int expert_kernel_id() const override { return fmt; }  // expert_matvec / expert_gemm below run fmt
     int gemm_f32_id() const override { return fmt; }
     bool has_expert_matvec() const override { return true; }  // every UD format (grouped kernels cover u4h fmt 0..15)
+    bool has_expert_matvec2() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                        const int * ids, int n, int topk, bool per_expert_input, cudaStream_t stream) const override {
         tqllm_cuda::k_expert_matvec(fmt, static_cast<const uint8_t *>(m.p), m.aux, x, y,

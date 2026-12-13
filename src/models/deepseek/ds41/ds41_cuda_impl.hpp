@@ -265,13 +265,12 @@ struct Ds41Cuda final : Engine {
     struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
     struct TiledExpertsGuard {
-        bool active = false, prev = false;
-        void set(bool on);
+        bool active = false, on = false;
+        void set(bool v);
         ~TiledExpertsGuard();
     } tiled_experts_guard;
     struct ExpertMtGuard {
         bool active = false;
-        int prev_iq2 = 0, prev_iq1 = 0;
         void enable();
         ~ExpertMtGuard();
     } expert_mt_guard;
@@ -333,10 +332,12 @@ struct Ds41Cuda final : Engine {
     size_t host_tier_total_experts_b = 0;
     size_t host_tier_vram_bank_b = 0;
     std::vector<int> layer_tier_per_chunk;
+    int host_tier_min_viable_chunks = 0;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     std::unique_ptr<HostExpertTier> host_tier;
+    int host_tier_layer_max_miss(int local_layer) const;
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<Ds41PrefillWork> pf_work;
@@ -373,7 +374,8 @@ struct Ds41Cuda final : Engine {
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
-    void fit_host_tier(size_t extra_host_need = 0);
+    void fit_host_tier(size_t extra_host_need = 0, bool allow_reattach = true);
+    void fit_host_tier_for_request(size_t extra_host_need = 0);
     size_t current_peer_drip_budget() const;
     void shrink_host_rows();
     Ds41WorkShape work_shape() const;

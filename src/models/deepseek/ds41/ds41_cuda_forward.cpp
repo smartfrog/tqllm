@@ -488,7 +488,7 @@ void Ds41Cuda::attention_at(const Ds41Layer &w, int layer, int pos, int n,
     if (qb_half) project_half(w.qb.mat, qr, input_half, q);
     else project(w.qb.mat, qr, q, n);
     ds41_rope_tail(q, heads, D, rd, freq, pos, 1, false, n, s(), pos_dev, 0);
-    if (!xh) project(w.kv.mat, x, kv, n);
+    if (n != 1 || !xh) project(w.kv.mat, x, kv, n);
     common::rmsnorm(kv, w.kv_norm, kv, nullptr, D, cfg.rms_eps, s(), n);
     ds41_rope_tail(kv, 1, D, rd, freq, pos, 1, false, n, s(), pos_dev, 0);
     if (reference_quant) ds41_fp8_round(kv, n, D, s());
@@ -709,7 +709,9 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
     synchronize();
     lap(Ds41Prof::route);
     const int local_layer = layer - lo;
-    const auto waves = stacked_expert_waves(host_experts, K, bank->slots(local_layer));
+    const int tier_cap = host_tier_layer_max_miss(local_layer);
+    const int wave_slots = tier_cap > 0 ? std::min(bank->slots(local_layer), tier_cap) : bank->slots(local_layer);
+    const auto waves = stacked_expert_waves(host_experts, K, wave_slots);
     if (prof.on) {
         auto unique = host_experts;
         std::sort(unique.begin(), unique.end());
@@ -1613,13 +1615,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     std::vector<int> tail_cnt, total_cnt;
                     ds41_bucket_counts(buckets, tail_start, tail_cnt, total_cnt);
                     const auto proj = bank->begin_prefill_window(local_layer, tail_cnt, total_cnt, planned_slots, layer_borrowed);
-                    int max_miss_lot = 0;
-                    if (host_tier_enabled_in_bank && size_t(local_layer) < layer_tier_per_chunk.size() &&
-                        layer_tier_per_chunk[size_t(local_layer)] > 0) {
-                        const size_t cls_blocks =
-                            size_t(host_tier->attached_chunks()) * size_t(layer_tier_per_chunk[size_t(local_layer)]);
-                        max_miss_lot = int(std::max<size_t>(size_t(K), cls_blocks / (host_tier_plan.copy_back ? 2u : 1u)));
-                    }
+                    const int max_miss_lot = host_tier_layer_max_miss(local_layer);
                     const auto planned = ds41_plan_prefill_lots(
                         buckets, tail_start, res_mask, planned_slots, pf.batch_cap, layer_borrowed, temp_slots,
                         proj.empty() ? nullptr : &proj, ExpertHeatPolicy::scan_slots_for(planned_slots),
@@ -1652,9 +1648,31 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     const auto before = route_trace.prefill ? cache_stats() : ExpertCacheStats{};
                     size_t slice_seq = 0;
                     for (size_t li = 0; li < planned.lots.size(); ++li) {
-                        gate.check();
-                        const auto &lot = planned.lots[li];
+                        const auto &planned_lot = planned.lots[li];
                         const bool protect_scan = !layer_borrowed && li < planned.is_cold_lot.size() && planned.is_cold_lot[li] != 0;
+                        // Guard against interleaved cold lots evicting later-scheduled resident experts beyond host-tier capacity:
+                        // split any lot whose live non-resident count exceeds max_miss_lot into tier-safe sub-lots.
+                        std::vector<std::vector<int>> live_lots;
+                        if (max_miss_lot > 0 && int(planned_lot.size()) > max_miss_lot) {
+                            int misses_in_cur = 0;
+                            std::vector<int> cur;
+                            cur.reserve(planned_lot.size());
+                            for (int e : planned_lot) {
+                                const bool is_miss = !bank->resident(local_layer, e);
+                                if (is_miss && misses_in_cur >= max_miss_lot && !cur.empty()) {
+                                    live_lots.push_back(std::move(cur));
+                                    cur.clear();
+                                    misses_in_cur = 0;
+                                }
+                                cur.push_back(e);
+                                if (is_miss) ++misses_in_cur;
+                            }
+                            if (!cur.empty()) live_lots.push_back(std::move(cur));
+                        }
+                        const size_t sub_count = live_lots.empty() ? 1 : live_lots.size();
+                        for (size_t sub_i = 0; sub_i < sub_count; ++sub_i) {
+                        gate.check();
+                        const auto &lot = live_lots.empty() ? planned_lot : live_lots[sub_i];
                         const auto phys = bank->prepare_prefill_lot(local_layer, lot, layer_borrowed ? temp_slots : 0, protect_scan);
 
                         auto run_lot_slice = [&](size_t slice_off, size_t slice_lim, bool first_slice) {
@@ -1750,6 +1768,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                 run_lot_slice(off, size_t(pf.batch_cap), off == 0);
                         } else {
                             run_lot_slice(0, SIZE_MAX, true);
+                        }
                         }
                     }
                     if (layer_borrowed) {

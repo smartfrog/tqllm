@@ -248,6 +248,12 @@ inline Ds41HostTierEnv ds41_parse_host_tier_env(const char *val) {
     Ds41HostTierEnv out{};
     if (!val || !*val) return out;
     std::string s(val);
+    const auto is_sp = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    size_t b = 0, e = s.size();
+    while (b < e && is_sp(s[b])) ++b;
+    while (e > b && is_sp(s[e - 1])) --e;
+    s = s.substr(b, e - b);
+    if (s.empty()) return out;
     for (char &c : s)
         if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
     if (s == "auto") return out;
@@ -257,13 +263,47 @@ inline Ds41HostTierEnv ds41_parse_host_tier_env(const char *val) {
     }
     char *end = nullptr;
     const double gib = std::strtod(s.c_str(), &end);
-    if (end != s.c_str() && std::isfinite(gib) && gib > 0.0) {
+    if (end != s.c_str() && *end == '\0' && std::isfinite(gib) && gib >= 0.0) {
+        if (gib == 0.0) {
+            out.mode = Ds41HostTierEnv::Off;
+            return out;
+        }
         out.mode = Ds41HostTierEnv::CapGiB;
         const double clamped = std::min(gib, 4096.0);
         out.cap_bytes = size_t(clamped * double(size_t(1) << 30));
         return out;
     }
-    return out;
+    throw std::invalid_argument("deepseek41: invalid TQLLM_HOST_TIER='" + std::string(val) +
+                                "' (expected auto, off, 0, or positive GiB)");
+}
+
+// Minimum number of attached elastic chunks required to satisfy both aggregate block count and
+// per-size-class minimums. Returns INT_MAX when any active layer has zero blocks per chunk.
+inline int ds41_host_tier_min_chunks(size_t min_total_blocks, size_t total_per_chunk,
+                                     const std::vector<size_t> &layer_slot_bytes,
+                                     const std::vector<int> &layer_per_chunk,
+                                     size_t min_class_blocks) {
+    if (!total_per_chunk) return std::numeric_limits<int>::max();
+    size_t need = (min_total_blocks + total_per_chunk - 1) / total_per_chunk;
+    for (size_t ll = 0; ll < layer_slot_bytes.size(); ++ll) {
+        if (!layer_slot_bytes[ll]) continue;
+        if (ll >= layer_per_chunk.size() || layer_per_chunk[ll] <= 0)
+            return std::numeric_limits<int>::max();
+        const size_t pc = size_t(layer_per_chunk[ll]);
+        need = std::max(need, (min_class_blocks + pc - 1) / pc);
+    }
+    return int(std::min<size_t>(need, size_t(std::numeric_limits<int>::max())));
+}
+
+// Number of additional chunks to attach given current available RAM and the minimum viable total chunks.
+// Returns 0 whenever RAM cannot reach min_viable_chunks, preventing repeated alloc/free thrashing.
+inline int ds41_host_tier_attach_chunks(int attached_now, int max_chunks, int min_viable_chunks,
+                                        uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes) {
+    if (!chunk_bytes || attached_now >= max_chunks || min_viable_chunks > max_chunks) return 0;
+    if (avail_bytes < fit_need + chunk_bytes) return 0;
+    const uint64_t room = (avail_bytes - fit_need) / chunk_bytes;
+    const int add = int(std::min<uint64_t>(room, uint64_t(max_chunks - attached_now)));
+    return (attached_now + add >= min_viable_chunks) ? add : 0;
 }
 
 struct Ds41HostTierPlan {

@@ -543,9 +543,28 @@ void test_adaptive_heat_policy() {
           ds41_parse_host_tier_env("auto").mode == Ds41HostTierEnv::Auto &&
           ds41_parse_host_tier_env("OFF").mode == Ds41HostTierEnv::Off &&
           ds41_parse_host_tier_env("0").mode == Ds41HostTierEnv::Off &&
-          ds41_parse_host_tier_env("24").mode == Ds41HostTierEnv::CapGiB &&
+          ds41_parse_host_tier_env("0.0").mode == Ds41HostTierEnv::Off &&
+          ds41_parse_host_tier_env(" 24 ").mode == Ds41HostTierEnv::CapGiB &&
           ds41_parse_host_tier_env("24").cap_bytes == 24 * GiB,
-          "TQLLM_HOST_TIER parser handles auto, off/0, and GiB cap");
+          "TQLLM_HOST_TIER parser handles auto, off/0/0.0, whitespace, and GiB cap");
+    for (const char *bad : {"24garbage", "-4", "abc"}) {
+        bool threw = false;
+        try { (void) ds41_parse_host_tier_env(bad); } catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "TQLLM_HOST_TIER parser rejects malformed/negative values");
+    }
+    // 9a0. Minimum viable chunks prevent alloc/free thrashing when RAM sits below class_ok:
+    {
+        const std::vector<size_t> mixed_slots = {5 * MiB, 5 * MiB, 7 * MiB};
+        const std::vector<int> per_chunk = {30, 30, 4};  // minority class gets 4 blocks/chunk -> needs 8 chunks for 32
+        const int min_ch = ds41_host_tier_min_chunks(256, 64, mixed_slots, per_chunk, 32);
+        check(min_ch == 8, "ds41_host_tier_min_chunks accounts for minority size class (8 chunks for 32 blocks)");
+        check(ds41_host_tier_attach_chunks(0, 12, min_ch, 10 * GiB, 7 * GiB, 512 * MiB) == 0,
+              "host tier attach returns 0 instead of thrashing when RAM only covers 6 < 8 min chunks");
+        check(ds41_host_tier_attach_chunks(0, 12, min_ch, 12 * GiB, 7 * GiB, 512 * MiB) == 10,
+              "host tier attach returns attachable chunks once RAM reaches >= min_viable_chunks");
+        check(ds41_host_tier_attach_chunks(0, 4, min_ch, 64 * GiB, 7 * GiB, 512 * MiB) == 0,
+              "structurally impossible max_chunks < min_viable_chunks attaches 0 chunks");
+    }
     // 9a. 128 GiB host: reserve=12 GiB, auto 60% cap=76.8 GiB -> usable=76.8 GiB, proportional 60/40 aligned to 512 MiB.
     const auto tp0 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 60 * GiB, 100 * GiB, 2, 2, 2 * GiB);
     const auto tp1 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 100 * GiB, 2, 2, 2 * GiB);

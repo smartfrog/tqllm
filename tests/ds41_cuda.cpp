@@ -1718,6 +1718,30 @@ void test_iq_vec_matvec() {
         if (!(std::sqrt(big_err / std::max(1e-20, big_ref)) < 5e-3))
             throw std::runtime_error("test_iq_vec_matvec: extreme magnitude fallback accuracy mismatch");
 
+        // Tiny activation check (2^-20): range-aware IQ2 prescale must not underflow small finite inputs to 0.
+        if (ggml_type == tqllm::GGML_IQ2_XXS) {
+            std::vector<__half> h_tiny(size_t(cols), __float2half_rn(9.53674316e-7f));  // 2^-20
+            check(cudaMemcpy(d_xbig, h_tiny.data(), size_t(cols) * sizeof(__half), cudaMemcpyHostToDevice));
+            {
+                TiledGuard untiled(false);
+                tqllm_cuda::k_expert_matvec(u4h_fmt, d_wa, d_auxa, d_xbig, d_ya1, rows, cols, d_ids, 1, 1, true, nullptr);
+                tqllm::Mat dense_a{d_wa + size_t(h_ids[0]) * w_stride, rt_type, rows, cols,
+                                   d_auxa + size_t(h_ids[0]) * aux_stride, rt_fmt};
+                rt_fmt->matvec(dense_a, d_xbig, d_ref, 1, nullptr);
+                check(cudaDeviceSynchronize());
+            }
+            check(cudaMemcpy(h_got.data(), d_ya1, size_t(rows) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(h_ref.data(), d_ref, size_t(rows) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            double t_err = 0.0, t_ref = 0.0;
+            for (int r = 0; r < rows; ++r) {
+                const float g = __bfloat162float(h_got[size_t(r)]), rf = __bfloat162float(h_ref[size_t(r)]);
+                t_err += double(g - rf) * double(g - rf);
+                t_ref += double(rf) * double(rf);
+            }
+            if (!(t_ref > 0.0 && std::sqrt(t_err / t_ref) < 5e-3))
+                throw std::runtime_error("test_iq_vec_matvec: tiny activation underflow regression");
+        }
+
         // Tiled vs untiled bitwise parity (16x4 tiled bank layout).
         if (test_tiled) {
             tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(d_wa), n_exp, rows, cols, bpb, nullptr);

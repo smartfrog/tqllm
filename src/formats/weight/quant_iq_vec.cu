@@ -62,20 +62,20 @@ __device__ __forceinline__ float iq1s_dot32(uint32_t qs, uint32_t qh, float d,
     const float dl = d * float(2 * ((qh >> 12) & 7u) + 1);
     const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
     const uint32_t * xp = reinterpret_cast<const uint32_t *>(x);
-    __half2 acc2 = __floats2half2_rn(0.0f, 0.0f);
+    float dot = 0.0f;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint32_t idx = ((qs >> (8 * l)) & 0xFFu) | (((qh >> (3 * l)) & 7u) << 8);
         const uint2 g2 = __ldg(grid64 + idx);
         const uint32_t h0 = ((g2.x & 0x01010101u) * 0x3Cu) | (g2.x & 0x80808080u);
         const uint32_t h1 = ((g2.y & 0x01010101u) * 0x3Cu) | (g2.y & 0x80808080u);
-        acc2 = __hfma2(iq_u2h2(__byte_perm(h0, 0u, 0x1404u)), iq_u2h2(xp[4 * l + 0]), acc2);
-        acc2 = __hfma2(iq_u2h2(__byte_perm(h0, 0u, 0x3424u)), iq_u2h2(xp[4 * l + 1]), acc2);
-        acc2 = __hfma2(iq_u2h2(__byte_perm(h1, 0u, 0x1404u)), iq_u2h2(xp[4 * l + 2]), acc2);
-        acc2 = __hfma2(iq_u2h2(__byte_perm(h1, 0u, 0x3424u)), iq_u2h2(xp[4 * l + 3]), acc2);
+        __half2 gacc = __hmul2(iq_u2h2(__byte_perm(h0, 0u, 0x1404u)), iq_u2h2(xp[4 * l + 0]));
+        gacc = __hfma2(iq_u2h2(__byte_perm(h0, 0u, 0x3424u)), iq_u2h2(xp[4 * l + 1]), gacc);
+        gacc = __hfma2(iq_u2h2(__byte_perm(h1, 0u, 0x1404u)), iq_u2h2(xp[4 * l + 2]), gacc);
+        gacc = __hfma2(iq_u2h2(__byte_perm(h1, 0u, 0x3424u)), iq_u2h2(xp[4 * l + 3]), gacc);
+        const float2 a2 = __half22float2(gacc);
+        dot += a2.x + a2.y;
     }
-    const float2 a2 = __half22float2(acc2);
-    float dot = a2.x + a2.y;
     if (__builtin_expect(!isfinite(dot), 0)) {
         dot = 0.0f;
 #pragma unroll
@@ -96,12 +96,13 @@ __device__ __forceinline__ float iq1s_dot32(uint32_t qs, uint32_t qh, float d,
 }
 
 // 32-weight IQ2_XXS dot product: w_j = d * (0.5 + sc) * 0.25 * (+-mag_j).
-// x is pre-scaled by 1/64 once per tile so mag * x stays well below FP16 max; fallback to FP32 on overflow.
-__device__ __forceinline__ float iq2xxs_dot32(uint2 w01, float d, const uint4 x_sc[4],
+// x is range-scaled once per tile (1.0 when max|x| <= 128 to prevent underflow on tiny activations,
+// 1/64 otherwise so mag * x stays below FP16 max); fallback to FP32 on non-finite overflow.
+__device__ __forceinline__ float iq2xxs_dot32(uint2 w01, float d, const uint4 x_sc[4], float scale_back,
                                               const __half * xg_block, const uint2 * grid64) {
     const float db = d * (0.5f + float(w01.y >> 28)) * 0.25f;
     const uint32_t * xp = reinterpret_cast<const uint32_t *>(x_sc);
-    __half2 acc2 = __floats2half2_rn(0.0f, 0.0f);
+    float dot = 0.0f;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint2 raw = __ldg(grid64 + ((w01.x >> (8 * l)) & 0xFFu));
@@ -113,13 +114,14 @@ __device__ __forceinline__ float iq2xxs_dot32(uint2 w01, float d, const uint4 x_
         const uint32_t m1 = (((sg & 0x0Fu) * ((1u << 13) + (1u << 28))) & 0x80008000u);
         const uint32_t m2 = (((sg & 0xF0u) * ((1u << 11) + (1u << 26))) & 0x80008000u);
         const uint32_t m3 = (((sg & 0xF0u) * ((1u <<  9) + (1u << 24))) & 0x80008000u);
-        acc2 = __hfma2(iq_u2h2(lo.x ^ m0), iq_u2h2(xp[4 * l + 0]), acc2);
-        acc2 = __hfma2(iq_u2h2(lo.y ^ m1), iq_u2h2(xp[4 * l + 1]), acc2);
-        acc2 = __hfma2(iq_u2h2(hi.x ^ m2), iq_u2h2(xp[4 * l + 2]), acc2);
-        acc2 = __hfma2(iq_u2h2(hi.y ^ m3), iq_u2h2(xp[4 * l + 3]), acc2);
+        __half2 gacc = __hmul2(iq_u2h2(lo.x ^ m0), iq_u2h2(xp[4 * l + 0]));
+        gacc = __hfma2(iq_u2h2(lo.y ^ m1), iq_u2h2(xp[4 * l + 1]), gacc);
+        gacc = __hfma2(iq_u2h2(hi.x ^ m2), iq_u2h2(xp[4 * l + 2]), gacc);
+        gacc = __hfma2(iq_u2h2(hi.y ^ m3), iq_u2h2(xp[4 * l + 3]), gacc);
+        const float2 a2 = __half22float2(gacc);
+        dot += a2.x + a2.y;
     }
-    const float2 a2 = __half22float2(acc2);
-    float dot = (a2.x + a2.y) * 64.0f;
+    dot *= scale_back;
     if (__builtin_expect(!isfinite(dot), 0)) {
         dot = 0.0f;
 #pragma unroll
@@ -291,13 +293,26 @@ iq2xxs_vec_k(const uint8_t * __restrict__ wa, const void * __restrict__ auxa,
         const __half * xg_blk = xg + int64_t(s) * 32;
         const uint4 * xp4 = reinterpret_cast<const uint4 *>(xg_blk);
         uint4 x[4];
+        __half2 vmax2 = __floats2half2_rn(0.0f, 0.0f);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             x[i] = __ldg(xp4 + i);
-            x[i].x = iq_h2u2(__hmul2(iq_u2h2(x[i].x), sc64));
-            x[i].y = iq_h2u2(__hmul2(iq_u2h2(x[i].y), sc64));
-            x[i].z = iq_h2u2(__hmul2(iq_u2h2(x[i].z), sc64));
-            x[i].w = iq_h2u2(__hmul2(iq_u2h2(x[i].w), sc64));
+            vmax2 = __hmax2(vmax2, __habs2(iq_u2h2(x[i].x)));
+            vmax2 = __hmax2(vmax2, __habs2(iq_u2h2(x[i].y)));
+            vmax2 = __hmax2(vmax2, __habs2(iq_u2h2(x[i].z)));
+            vmax2 = __hmax2(vmax2, __habs2(iq_u2h2(x[i].w)));
+        }
+        const float2 vm = __half22float2(vmax2);
+        const bool need_scale = fmaxf(vm.x, vm.y) > 256.0f;
+        const float scale_back = need_scale ? 64.0f : 1.0f;
+        if (__builtin_expect(need_scale, 0)) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                x[i].x = iq_h2u2(__hmul2(iq_u2h2(x[i].x), sc64));
+                x[i].y = iq_h2u2(__hmul2(iq_u2h2(x[i].y), sc64));
+                x[i].z = iq_h2u2(__hmul2(iq_u2h2(x[i].z), sc64));
+                x[i].w = iq_h2u2(__hmul2(iq_u2h2(x[i].w), sc64));
+            }
         }
         const int sb = s >> 3;
 
@@ -309,16 +324,16 @@ iq2xxs_vec_k(const uint8_t * __restrict__ wa, const void * __restrict__ auxa,
             const uint2 w01b = __ldg(reinterpret_cast<const uint2 *>(wa + iq_block_off(rb, s, nb, 8, tiled)));
             const float da = __half2float(__ldg(reinterpret_cast<const __half *>(aux + (int64_t(ra) * nsb + sb) * 4)));
             const float db = __half2float(__ldg(reinterpret_cast<const __half *>(aux + (int64_t(rb) * nsb + sb) * 4)));
-            acc_a[m][0] += iq2xxs_dot32(w01a, da, x, xg_blk, grid64);
-            acc_a[m][1] += iq2xxs_dot32(w01b, db, x, xg_blk, grid64);
+            acc_a[m][0] += iq2xxs_dot32(w01a, da, x, scale_back, xg_blk, grid64);
+            acc_a[m][1] += iq2xxs_dot32(w01b, db, x, scale_back, xg_blk, grid64);
 
             if constexpr (PAIR_FUSED) {
                 const uint2 w01a2 = __ldg(reinterpret_cast<const uint2 *>(wb + iq_block_off(ra, s, nb, 8, tiled)));
                 const uint2 w01b2 = __ldg(reinterpret_cast<const uint2 *>(wb + iq_block_off(rb, s, nb, 8, tiled)));
                 const float da2 = __half2float(__ldg(reinterpret_cast<const __half *>(aux2 + (int64_t(ra) * nsb + sb) * 4)));
                 const float db2 = __half2float(__ldg(reinterpret_cast<const __half *>(aux2 + (int64_t(rb) * nsb + sb) * 4)));
-                acc_b[m][0] += iq2xxs_dot32(w01a2, da2, x, xg_blk, grid64);
-                acc_b[m][1] += iq2xxs_dot32(w01b2, db2, x, xg_blk, grid64);
+                acc_b[m][0] += iq2xxs_dot32(w01a2, da2, x, scale_back, xg_blk, grid64);
+                acc_b[m][1] += iq2xxs_dot32(w01b2, db2, x, scale_back, xg_blk, grid64);
             }
         }
     }

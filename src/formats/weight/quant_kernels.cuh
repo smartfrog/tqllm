@@ -39,6 +39,8 @@ void set_dedup_mt(int fmt, int paired_mt, int single_mt);
 // row tiles per CTA (and optional T=1 vector-dot kernel) for k_expert_matvec / k_expert_matvec2 (1 or 2; 0 keeps default 1). Opt-in per engine.
 void set_expert_mt(int fmt, int mt);
 int get_expert_mt(int fmt);
+void acquire_expert_mt(int fmt, int mt);
+void release_expert_mt(int fmt, int mt) noexcept;
 // Layer-major prefill experts (src/experts/mmq_experts.cu): llama.cpp's MMQ on our expert banks. gate / act on the up
 // projection fuse the SwiGLU into its epilogue (act = half silu(gate) * up, nothing stored in y). Activations quantised to q8_1 tiles once per
 // input row (mmq_quantize_act: rows 0..rows-1; _rows: a pass's groups only); the GEMM reads slot z's columns
@@ -64,6 +66,8 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
 // TQFN_TILED: grouped expert kernels read lane-contiguous tiles (16 rows x 4 blocks); tile_expert_rows writes them.
 void set_tiled_experts(bool on);
 bool is_tiled_experts();
+void acquire_tiled_experts(bool on);
+void release_tiled_experts(bool on) noexcept;
 // dense K6 / K5 matrices stored as 16-row x 4-block tiles (quant_u4h.inc dense_tiled_bpb): code bytes per 32 weights or 0
 int dense_tiled_block_bytes(int fmt);
 void u4h_dense_tile(void * w, int fmt, int rows, int k, cudaStream_t);  // in place; rows % 16 == 0, (k / 32) % 4 == 0

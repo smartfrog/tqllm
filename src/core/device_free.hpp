@@ -55,7 +55,7 @@ inline size_t host_ram_bytes() {
 // a 64 GB scope on a 125 GB box saw 110 GB "available" and sized its pinned host buffers from that.
 inline size_t cgroup_available(const std::string & limit_text, const std::string & stat_text) {
     const size_t limit = host_ram_limit(SIZE_MAX, limit_text);
-    if (limit == SIZE_MAX) return SIZE_MAX;
+    if (limit == SIZE_MAX || limit >= (size_t(1) << 62)) return SIZE_MAX;
     size_t held = 0;
     for (const char * key : {"anon ", "shmem ", "kernel ", "sock "}) {
         for (size_t at = 0; (at = stat_text.find(key, at)) != std::string::npos; at += 1) {
@@ -64,7 +64,37 @@ inline size_t cgroup_available(const std::string & limit_text, const std::string
     }
     return held < limit ? limit - held : 0;
 }
-// host RAM this process can still take: MemAvailable, capped by every limited cgroup on its path (cgroup_available)
+// cgroup v1 remaining headroom: limit_in_bytes minus non-reclaimable memory (total_rss + total_shmem from memory.stat,
+// else usage_in_bytes minus total_inactive_file). Returns SIZE_MAX when no finite v1 limit is active.
+inline size_t cgroup_v1_available(const std::string & limit_text, const std::string & usage_text,
+                                  const std::string & stat_text) {
+    const size_t limit = host_ram_limit(SIZE_MAX, limit_text);
+    if (limit == SIZE_MAX || limit >= (size_t(1) << 62)) return SIZE_MAX;
+    auto find_stat = [&](const char * key, size_t & out) -> bool {
+        for (size_t at = 0; (at = stat_text.find(key, at)) != std::string::npos; at += 1) {
+            if (at == 0 || stat_text[at - 1] == '\n') {
+                try { out = size_t(std::stoull(stat_text.substr(at + std::char_traits<char>::length(key)))); return true; }
+                catch (...) { return false; }
+            }
+        }
+        return false;
+    };
+    size_t rss = 0, shmem = 0;
+    if (find_stat("total_rss ", rss) || find_stat("rss ", rss)) {
+        if (!find_stat("total_shmem ", shmem)) (void) find_stat("shmem ", shmem);
+        const size_t held = rss + shmem;
+        return held < limit ? limit - held : 0;
+    }
+    const size_t usage = host_ram_limit(SIZE_MAX, usage_text);
+    if (usage != SIZE_MAX) {
+        size_t inact = 0;
+        if (!find_stat("total_inactive_file ", inact)) (void) find_stat("inactive_file ", inact);
+        const size_t held = usage > inact ? usage - inact : 0;
+        return held < limit ? limit - held : 0;
+    }
+    return limit;
+}
+// host RAM this process can still take: MemAvailable, capped by every limited cgroup on its path (cgroup_available / v1)
 inline size_t host_available_bytes(const std::string & meminfo_text) {
     const auto read = [](const std::string & f) { std::ifstream in(f); return in ? std::string(std::istreambuf_iterator<char>(in), {}) : std::string(); };
     size_t avail = meminfo_available(meminfo_text);
@@ -75,6 +105,9 @@ inline size_t host_available_bytes(const std::string & meminfo_text) {
         if (path.empty() || path == "/") break;
         const auto slash = path.rfind('/'); path = slash == 0 ? "/" : path.substr(0, slash);
     }
+    avail = std::min(avail, cgroup_v1_available(read("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+                                                read("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+                                                read("/sys/fs/cgroup/memory/memory.stat")));
     return avail;
 }
 // Cross-platform available host RAM capped by the process RAM limit (Linux /proc/meminfo + cgroup, Windows GlobalMemoryStatusEx).

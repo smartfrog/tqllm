@@ -109,7 +109,10 @@ __global__ void __launch_bounds__(128, 4) k_idx_score_tc_fp4(
         const size_t row = size_t(first) + (k_loc < left ? size_t(k_loc) : 0u);
         const uint8_t * row_p = static_cast<const uint8_t *>(ik_cache) + row * kIkFp4RowBytes;
         const uint4 nib4 = reinterpret_cast<const uint4 *>(row_p)[blk];
-        const __half2 sc = __half2half2(decode_e8m0_pos_h(row_p[(kIdxTcDim / 2) + blk]));
+        const uint8_t eb = row_p[(kIdxTcDim / 2) + blk];
+        const bool normal_e = (eb >= 103u && eb <= 140u);
+        const __half2 sc = normal_e ? __half2half2(decode_e8m0_pos_h(eb)) : __floats2half2_rn(0.0f, 0.0f);
+        const float sc_f = normal_e ? 0.0f : ds41_decode_e8m0_f32(eb);
         const uint32_t words[4] = {nib4.x, nib4.y, nib4.z, nib4.w};
         __half2 * dst = reinterpret_cast<__half2 *>(&ik_s[warp][k_loc][blk * 32]);
         #pragma unroll
@@ -121,7 +124,13 @@ __global__ void __launch_bounds__(128, 4) k_idx_score_tc_fp4(
                 const uint32_t h0_b = __shfl_sync(0xffffffffu, e2m1_lut, int(byte & 0xfu), 16);
                 const uint32_t h1_b = __shfl_sync(0xffffffffu, e2m1_lut, int((byte >> 4) & 0xfu), 16);
                 const uint32_t packed = h0_b | (h1_b << 16);
-                dst[w * 4 + j] = __hmul2(*reinterpret_cast<const __half2 *>(&packed), sc);
+                const __half2 h2 = *reinterpret_cast<const __half2 *>(&packed);
+                if (__builtin_expect(normal_e, 1)) {
+                    dst[w * 4 + j] = __hmul2(h2, sc);
+                } else {
+                    const float2 f2 = __half22float2(h2);
+                    dst[w * 4 + j] = __floats2half2_rn(idx_clamp_h16(f2.x * sc_f), idx_clamp_h16(f2.y * sc_f));
+                }
             }
         }
         __syncwarp();

@@ -739,6 +739,50 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
     check(t_fail == t_eager, "decode after injected graph capture failure matches eager tokens");
     check(std::memcmp(l_fail.data(), l_eager.data(), size_t(V) * sizeof(float)) == 0,
           "decode after injected graph capture failure matches eager logits bitwise");
+
+    // Short context (context < sliding_window -> ring_rows < sliding_window): must cleanly skip TC graphs.
+    {
+        auto short_cfg = cfg;
+        short_cfg.sliding_window = 256;
+        const uint32_t short_ctx = 160;
+        check(short_ctx < uint32_t(short_cfg.sliding_window), "short-context fixture has ctx < sliding_window");
+        auto eng = make_ds41_engine(g, short_cfg, short_ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        eng->set_ignore_eos(true);
+        auto &ds = static_cast<Ds41Cuda &>(*eng);
+        ds.spec_begin(prompt, 1, 0);
+        uint32_t cur = ds.spec_tokens(0).at(0);
+        cur = ds.step(cur, uint32_t(prompt.size()), true, nullptr);
+        check(!ds.disable_decode_graphs, "short context skips graphs cleanly without triggering capture error");
+        check(!ds.decode_graphs.at(0).pre[0].exec && !ds.decode_graphs.at(0).pre[1].exec,
+              "short context leaves decode graphs uncaptured");
+    }
+
+    // Non-LIFO dual-engine lifetime: destroying engine A before engine B keeps tiled/mt settings intact for B,
+    // and destroying B restores globals cleanly.
+    {
+        const int mt8_0 = tqllm_cuda::get_expert_mt(8), mt11_0 = tqllm_cuda::get_expert_mt(11);
+        const bool tiled_0 = tqllm_cuda::is_tiled_experts();
+        auto eng_a = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        auto eng_b = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        eng_a.reset();  // non-LIFO: destroy older engine first
+        check(tqllm_cuda::get_expert_mt(8) == 2 && tqllm_cuda::get_expert_mt(11) == 2,
+              "non-LIFO destruction preserves expert_mt for surviving DS41 engine");
+        check(tqllm_cuda::is_tiled_experts(), "non-LIFO destruction preserves tiled_experts for surviving DS41 engine");
+        eng_b->set_ignore_eos(true);
+        auto &ds_b = static_cast<Ds41Cuda &>(*eng_b);
+        ds_b.spec_begin(prompt, 1, 0);
+        uint32_t cur = ds_b.spec_tokens(0).at(0);
+        std::vector<uint32_t> toks = {cur};
+        for (int s = 0; s < 6; ++s) {
+            cur = ds_b.step(cur, uint32_t(prompt.size()) + uint32_t(s), true, nullptr);
+            toks.push_back(cur);
+        }
+        check(toks == t_eager, "surviving DS41 engine after non-LIFO peer destruction decodes identically");
+        eng_b.reset();
+        check(tqllm_cuda::get_expert_mt(8) == mt8_0 && tqllm_cuda::get_expert_mt(11) == mt11_0,
+              "destroying final DS41 engine restores expert_mt");
+        check(tqllm_cuda::is_tiled_experts() == tiled_0, "destroying final DS41 engine restores tiled_experts");
+    }
 }
 
 int ds41_cuda_serve_tests(const std::string &iq_path) {
