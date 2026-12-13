@@ -96,7 +96,7 @@ __device__ __forceinline__ float iq1s_dot32(uint32_t qs, uint32_t qh, float d,
 }
 
 // 32-weight IQ2_XXS dot product: w_j = d * (0.5 + sc) * 0.25 * (+-mag_j).
-// x is range-scaled once per tile (1.0 when max|x| <= 128 to prevent underflow on tiny activations,
+// x is range-scaled once per tile (1.0 when max|x| <= 256 to prevent underflow on tiny activations,
 // 1/64 otherwise so mag * x stays below FP16 max); fallback to FP32 on non-finite overflow.
 __device__ __forceinline__ float iq2xxs_dot32(uint2 w01, float d, const uint4 x_sc[4], float scale_back,
                                               const __half * xg_block, const uint2 * grid64) {

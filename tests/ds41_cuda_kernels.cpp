@@ -52,7 +52,7 @@ void test_mqa_tc_512() {
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < max_topk; ++i) h_ids[size_t(t) * max_topk + i] = (t * 11 + i * 7) % ckv_rows;
 
-        float *d_q = nullptr, *d_s = nullptr, *d_r = nullptr, *d_c = nullptr, *d_o32 = nullptr, *d_o4 = nullptr;
+        float *d_q = nullptr, *d_s = nullptr, *d_r = nullptr, *d_c = nullptr, *d_o4 = nullptr;
         uint8_t *d_c4 = nullptr;
         int *d_ids = nullptr, *d_cnt = nullptr;
         check(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
@@ -60,7 +60,6 @@ void test_mqa_tc_512() {
         check(cudaMalloc(&d_r, h_ring.size() * sizeof(float)));
         check(cudaMalloc(&d_c, h_ckv.size() * sizeof(float)));
         check(cudaMalloc(&d_c4, size_t(ckv_rows) * ckv_rb));
-        check(cudaMalloc(&d_o32, h_q.size() * sizeof(float)));
         check(cudaMalloc(&d_o4, h_q.size() * sizeof(float)));
         check(cudaMalloc(&d_ids, h_ids.size() * sizeof(int)));
         check(cudaMalloc(&d_cnt, counts.size() * sizeof(int)));
@@ -78,13 +77,13 @@ void test_mqa_tc_512() {
         check(cudaMemcpy(h_ckv.data(), d_c, h_ckv.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
         const bool ok32 = tqllm_cuda::ds41_sparse_attn_mqa_tc(
-            d_q, d_s, d_r, has_ckv ? d_c : nullptr, d_ids, d_cnt, d_o32,
+            d_q, d_s, d_r, has_ckv ? d_c : nullptr, d_ids, d_cnt, d_o4,
             nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, nullptr, false);
         const bool ok4 = tqllm_cuda::ds41_sparse_attn_mqa_tc(
             d_q, d_s, d_r, has_ckv ? d_c4 : nullptr, d_ids, d_cnt, d_o4,
             nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, nullptr, true);
-        if (!ok32 || !ok4)
-            throw std::runtime_error("ds41_sparse_attn_mqa_tc did not dispatch on sm_80+");
+        if (ok32 || !ok4)
+            throw std::runtime_error("ds41_sparse_attn_mqa_tc: FP4 CKV must dispatch, FP32 CKV must refuse");
 
         // Dispatch guards: reject small nh, T=1, wrong D, misaligned ring/ckv.
         if (tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_r, d_c4, d_ids, d_cnt, d_o4,
@@ -100,12 +99,8 @@ void test_mqa_tc_512() {
             throw std::runtime_error("ds41_sparse_attn_mqa_tc failed to reject unsupported geometry/alignment");
 
         check(cudaDeviceSynchronize());
-        std::vector<float> o32(h_q.size()), o4(h_q.size());
-        check(cudaMemcpy(o32.data(), d_o32, o32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<float> o4(h_q.size());
         check(cudaMemcpy(o4.data(), d_o4, o4.size() * sizeof(float), cudaMemcpyDeviceToHost));
-
-        if (std::memcmp(o32.data(), o4.data(), o32.size() * sizeof(float)) != 0)
-            throw std::runtime_error("mqa_tc ckv_fp4 differs bitwise from rounded FP32");
 
         double max_abs = 0.0, sq_err = 0.0, sq_ref = 0.0;
         for (int t = 0; t < T; ++t) {
@@ -160,7 +155,7 @@ void test_mqa_tc_512() {
                                      " rel_l2=" + std::to_string(rel_l2));
 
         check(cudaFree(d_q)); check(cudaFree(d_s)); check(cudaFree(d_r)); check(cudaFree(d_c));
-        check(cudaFree(d_c4)); check(cudaFree(d_o32)); check(cudaFree(d_o4));
+        check(cudaFree(d_c4)); check(cudaFree(d_o4));
         check(cudaFree(d_ids)); check(cudaFree(d_cnt));
     };
 

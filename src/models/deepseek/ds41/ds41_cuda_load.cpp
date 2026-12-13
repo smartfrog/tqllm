@@ -127,6 +127,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     make_stream(miss_stream, "creating expert miss CUDA stream");
     make_event(route_ev, "creating router CUDA event");
     make_event(pos_ev, "creating decode position CUDA event");
+    make_event(rows_done, "creating prefill row upload event");
     cublasHandle_t new_blas = nullptr;
     if (cublasCreate(&new_blas) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("deepseek41: creating cuBLAS handle failed");

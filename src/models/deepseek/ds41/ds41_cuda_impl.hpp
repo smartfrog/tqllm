@@ -91,9 +91,6 @@ struct Ds41PrefillWork {
     cudaEvent_t meta_ev[2]{};
     cudaEvent_t meta_done[2]{};
     int *pinned_all_ids = nullptr;
-    float *pinned_rows = nullptr;
-    size_t pinned_rows_cap = 0;
-    cudaEvent_t rows_done = nullptr;
 
     float *h = nullptr, *pre = nullptr, *post = nullptr, *comb = nullptr, *y = nullptr, *weights = nullptr;
     float *qr = nullptr, *kv = nullptr, *mix = nullptr, *route_scores = nullptr, *iw = nullptr;
@@ -141,23 +138,9 @@ struct Ds41PrefillWork {
         }
         return h_meta[buf];
     }
-    float *ensure_pinned_rows(size_t need) {
-        if (rows_done) ds41_check(cudaEventSynchronize(rows_done), "waiting for prefill row upload");
-        if (need > pinned_rows_cap) {
-            if (pinned_rows) cudaFreeHost(pinned_rows);
-            pinned_rows = nullptr;
-            pinned_rows_cap = 0;
-            ds41_check(cudaMallocHost(reinterpret_cast<void **>(&pinned_rows), need * sizeof(float)),
-                       "allocating pinned prefill row buffer");
-            pinned_rows_cap = need;
-        }
-        return pinned_rows;
-    }
     ~Ds41PrefillWork() {
         if (stream) cudaStreamSynchronize(stream);
         if (miss_stream) cudaStreamSynchronize(miss_stream);
-        if (rows_done) cudaEventDestroy(rows_done);
-        if (pinned_rows) cudaFreeHost(pinned_rows);
         if (pinned_all_ids) cudaFreeHost(pinned_all_ids);
         for (int b = 0; b < 2; ++b) {
             if (meta_done[b]) cudaEventDestroy(meta_done[b]);
@@ -295,7 +278,7 @@ struct Ds41Cuda final : Engine {
     } expert_mt_guard;
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, drip_t0, drip_t1;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, rows_done, drip_t0, drip_t1;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     struct DecodeLayerGraphs {
         GraphExec pre[2];
@@ -341,6 +324,20 @@ struct Ds41Cuda final : Engine {
     Ds41RowReader embedding, engram;
     std::vector<int32_t> history;
     std::vector<float> host_rows;
+    Ds41HostAllocation pinned_rows;
+    size_t pinned_rows_cap = 0;
+    float *ensure_pinned_rows(size_t need) {
+        if (rows_done) ds41_check(cudaEventSynchronize(rows_done.get()), "waiting for prefill row upload");
+        if (need > pinned_rows_cap) {
+            pinned_rows.reset();
+            pinned_rows_cap = 0;
+            void *p = nullptr;
+            ds41_check(cudaMallocHost(&p, need * sizeof(float)), "allocating pinned prefill row buffer");
+            pinned_rows.reset(p);
+            pinned_rows_cap = need;
+        }
+        return static_cast<float *>(pinned_rows.get());
+    }
     std::vector<int> host_experts;
     std::vector<int> host_slots;
     Ds41Prof prof;

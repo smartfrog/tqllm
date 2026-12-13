@@ -1059,7 +1059,6 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
         ds41_check(cudaEventCreateWithFlags(&w->meta_ev[b], cudaEventDisableTiming), "creating prefill metadata event");
         ds41_check(cudaEventCreateWithFlags(&w->meta_done[b], cudaEventDisableTiming), "creating prefill metadata done event");
     }
-    ds41_check(cudaEventCreateWithFlags(&w->rows_done, cudaEventDisableTiming), "creating prefill row upload event");
     ds41_check(cudaMallocHost(reinterpret_cast<void **>(&w->pinned_all_ids), size_t(win_cap) * K * sizeof(int)),
                "allocating pinned layer-major routed IDs");
     w->buckets.resize(static_cast<size_t>(E));
@@ -1268,11 +1267,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             std::vector<int64_t> rows(static_cast<size_t>(n));
             for (int t = 0; t < n; ++t) rows[size_t(t)] = int64_t(ids[t]);
             const size_t emb_elems = size_t(n) * H;
-            float *emb_buf = pf.ensure_pinned_rows(emb_elems);
+            float *emb_buf = ensure_pinned_rows(emb_elems);
             embedding.gather_f32(rows.data(), size_t(n), emb_buf, reference_quant);
             ds41_check(cudaMemcpyAsync(pf.y, emb_buf, emb_elems * sizeof(float),
                                       cudaMemcpyHostToDevice, s()), "uploading layer-major embeddings");
-            ds41_check(cudaEventRecord(pf.rows_done, s()), "recording layer-major embedding upload");
+            ds41_check(cudaEventRecord(rows_done.get(), s()), "recording layer-major embedding upload");
             ds41_broadcast_embed(pf.y, pf.h, hc, H, n, s());
             ds41_init_pre(pf.pre, hc, n, s());
             lap(Ds41Prof::embed);
@@ -1313,11 +1312,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
                 if (size_t(n) * engram_w <= eff_q && size_t(hc + 1) * H <= eff_q) {
                     const size_t eng_elems = size_t(n) * engram_w;
-                    float *eng_buf = pf.ensure_pinned_rows(eng_elems);
+                    float *eng_buf = ensure_pinned_rows(eng_elems);
                     engram.gather_f32(layer_hashes, size_t(n) * cols, eng_buf, reference_quant);
                     ds41_check(cudaMemcpyAsync(pf.q, eng_buf, eng_elems * sizeof(float),
                                               cudaMemcpyHostToDevice, s()), "uploading layer-major Engram rows");
-                    ds41_check(cudaEventRecord(pf.rows_done, s()), "recording layer-major Engram upload");
+                    ds41_check(cudaEventRecord(rows_done.get(), s()), "recording layer-major Engram upload");
                     const int eng_step = int(std::min<size_t>(size_t(n), eff_q / (size_t(hc + 1) * H)));
                     for (int d = 0; d < n; d += eng_step) {
                         const int nd = std::min(eng_step, n - d);
@@ -1328,11 +1327,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     for (int d = 0; d < n; d += chunk) {
                         const int nd = std::min(chunk, n - d), count = nd * cols;
                         const size_t elems = size_t(count) * size_t(cfg.engram_head_dim);
-                        float *eng_buf = pf.ensure_pinned_rows(elems);
+                        float *eng_buf = ensure_pinned_rows(elems);
                         engram.gather_f32(layer_hashes + size_t(d) * cols, count, eng_buf, reference_quant);
                         ds41_check(cudaMemcpyAsync(engram_input, eng_buf, elems * sizeof(float),
                                                   cudaMemcpyHostToDevice, s()), "uploading layer-major Engram rows");
-                        ds41_check(cudaEventRecord(pf.rows_done, s()), "recording layer-major Engram upload");
+                        ds41_check(cudaEventRecord(rows_done.get(), s()), "recording layer-major Engram upload");
                         project_with_dequant(w.engram.mat, engram_input, engram_output, nd, pre_dq);
                         ds41_engram_apply(pf.h + size_t(d) * hc * H, engram_output, w.engram_gate, hc, H, cfg.rms_eps, nd, s());
                     }
@@ -1662,29 +1661,18 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     for (size_t li = 0; li < planned.lots.size(); ++li) {
                         const auto &planned_lot = planned.lots[li];
                         const bool protect_scan = !layer_borrowed && li < planned.is_cold_lot.size() && planned.is_cold_lot[li] != 0;
-                        // Guard against interleaved cold lots evicting later-scheduled resident experts beyond host-tier capacity:
-                        // split any lot whose live non-resident count exceeds max_miss_lot into tier-safe sub-lots.
-                        std::vector<std::vector<int>> live_lots;
-                        if (max_miss_lot > 0 && int(planned_lot.size()) > max_miss_lot) {
-                            int misses_in_cur = 0;
-                            std::vector<int> cur;
-                            cur.reserve(planned_lot.size());
-                            for (int e : planned_lot) {
-                                const bool is_miss = !bank->resident(local_layer, e);
-                                if (is_miss && misses_in_cur >= max_miss_lot && !cur.empty()) {
-                                    live_lots.push_back(std::move(cur));
-                                    cur.clear();
-                                    misses_in_cur = 0;
-                                }
-                                cur.push_back(e);
-                                if (is_miss) ++misses_in_cur;
-                            }
-                            if (!cur.empty()) live_lots.push_back(std::move(cur));
-                        }
-                        const size_t sub_count = live_lots.empty() ? 1 : live_lots.size();
-                        for (size_t sub_i = 0; sub_i < sub_count; ++sub_i) {
+                        // Guard against interleaved cold lots (or prior sub-lots) evicting later-scheduled resident experts
+                        // beyond host-tier capacity: build each sub-lot right before prepare() using live residency.
+                        size_t lot_cursor = 0;
+                        while (lot_cursor < planned_lot.size()) {
                         gate.check();
-                        const auto &lot = live_lots.empty() ? planned_lot : live_lots[sub_i];
+                        std::vector<int> live_sub;
+                        const bool whole_lot = lot_cursor == 0 &&
+                            (max_miss_lot <= 0 || int(planned_lot.size()) <= max_miss_lot);
+                        const std::vector<int> &lot = whole_lot
+                            ? ((lot_cursor = planned_lot.size()), planned_lot)
+                            : (live_sub = ds41_take_live_sublot(planned_lot, lot_cursor, max_miss_lot,
+                                                                [&](int e) { return bank->resident(local_layer, e); }));
                         const auto phys = bank->prepare_prefill_lot(local_layer, lot, layer_borrowed ? temp_slots : 0, protect_scan);
 
                         auto run_lot_slice = [&](size_t slice_off, size_t slice_lim, bool first_slice) {

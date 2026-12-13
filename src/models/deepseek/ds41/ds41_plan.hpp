@@ -627,6 +627,31 @@ inline std::vector<double> ds41_slot_weights(const std::string &text, int layers
     return w;
 }
 
+// Slice the next tier-safe sub-lot from `planned_lot[cursor..]` using live residency right before prepare().
+// Guarantees the returned sub-lot contains at most `max_miss_lot` currently non-resident experts (when > 0),
+// even if earlier sub-lots evicted residents scheduled later in `planned_lot`.
+template <class IsResident>
+inline std::vector<int> ds41_take_live_sublot(const std::vector<int> &planned_lot, size_t &cursor,
+                                              int max_miss_lot, IsResident &&is_resident) {
+    std::vector<int> sub;
+    if (cursor >= planned_lot.size()) return sub;
+    if (max_miss_lot <= 0) {
+        sub.assign(planned_lot.begin() + ptrdiff_t(cursor), planned_lot.end());
+        cursor = planned_lot.size();
+        return sub;
+    }
+    int misses = 0;
+    while (cursor < planned_lot.size()) {
+        const int e = planned_lot[cursor];
+        const bool is_miss = !is_resident(e);
+        if (is_miss && misses >= max_miss_lot && !sub.empty()) break;
+        sub.push_back(e);
+        if (is_miss) ++misses;
+        ++cursor;
+    }
+    return sub;
+}
+
 // Prompt-tail ranking of a borrowed layer after one more window: a window shorter than the tail keeps the earlier
 // window's experts behind its own, so a short last window does not drop the rest of the prompt tail.
 inline std::vector<int> ds41_update_tail_hot(const std::vector<int> &prev, const std::vector<int> &window_hot,

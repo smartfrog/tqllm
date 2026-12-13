@@ -655,6 +655,27 @@ void test_adaptive_heat_policy() {
           "short peer wait floors at one expert slot");
     check(ds41_peer_drip_budget(100000.0, 20000.0, slot_b, true) == size_t(kDs41PeerDripExpertsTier) * slot_b,
           "long peer wait clamps to tier ceiling");
+    // 9i. Live sub-lot slicing re-checks residency before each prepare so evictions by sub-lot k cap sub-lot k+1:
+    {
+        const std::vector<int> lot = {0, 1, 2, 3, 4, 5, 6, 7};
+        // Initially {4,5,6,7} are resident, {0,1,2,3} miss; cap = 2 misses/sub-lot.
+        std::vector<uint8_t> res = {0, 0, 0, 0, 1, 1, 1, 1};
+        size_t cur = 0;
+        const auto s0 = ds41_take_live_sublot(lot, cur, 2, [&](int e) { return res[size_t(e)] != 0; });
+        check(s0 == (std::vector<int>{0, 1}) && cur == 2, "first live sub-lot stops at 2 misses");
+        // Preparing s0={0,1} evicts {4,5} from the bank before s1 is built:
+        res[0] = res[1] = 1;
+        res[4] = res[5] = 0;
+        const auto s1 = ds41_take_live_sublot(lot, cur, 2, [&](int e) { return res[size_t(e)] != 0; });
+        check(s1 == (std::vector<int>{2, 3}) && cur == 4, "second live sub-lot stops before newly evicted 4");
+        // Preparing s1={2,3} evicts {6,7} as well:
+        res[2] = res[3] = 1;
+        res[6] = res[7] = 0;
+        const auto s2 = ds41_take_live_sublot(lot, cur, 2, [&](int e) { return res[size_t(e)] != 0; });
+        const auto s3 = ds41_take_live_sublot(lot, cur, 2, [&](int e) { return res[size_t(e)] != 0; });
+        check(s2 == (std::vector<int>{4, 5}) && s3 == (std::vector<int>{6, 7}) && cur == lot.size(),
+              "subsequent live sub-lots re-check residency and stay within max_miss_lot=2");
+    }
 }
 }  // namespace
 
