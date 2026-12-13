@@ -8,6 +8,7 @@
 #include "../../core/split_bounds.hpp"
 #include "cuda_engines.hpp"
 #include "ds41_cuda.hpp"
+#include "ds41_dspark_config.hpp"
 #include "ds41_split.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
@@ -69,7 +70,8 @@ void check_ds41_split(TpComm &comm, const GgufFile &g, const Ds41Config &cfg, ui
     comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);
     for (int r = 0; r < comm.world(); ++r)
         if (!std::equal(mine.begin(), mine.end(), ranks.begin() + r * mine.size()))
-            throw std::invalid_argument("deepseek41: all layer-split ranks need the same context, fit settings, prompt cache and model layout");
+            throw std::invalid_argument(
+                "deepseek41: all layer-split ranks need the same context, fit settings, prompt cache, model layout, and drafter (-md)");
 }
 // --split layer: each rank loads its layers; the ranks first agree on the layer ranges (by each card's free memory, or
 // --split-at). With the memory fit (-fit, default on) all ranks load at the same context, gather their memory readings
@@ -81,7 +83,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
         throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer (rank 0's address)");
     auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
-                                          o_in.tp_port, ds ? "ds41-v3" : "");
+                                          o_in.tp_port, ds ? "ds41-v4" : "");
     try {
     EngineOptions o = o_in;
     const long reserve_mb = fit_slot_reserve_mb(o.slot_reserve_mb, !o.draft_model.empty() || o.native_mtp);
@@ -100,17 +102,21 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             check_ds41_split(*comm, *ds, ds_cfg, c, o, margin);
             const uint64_t base_fixed = std::max(uint64_t(2) << 30, margin);
             const uint64_t head_bytes = ds->tensors.at("output.weight").bytes;
-            const uint64_t dspark_bytes = o.draft_model.empty() ? 0 : uint64_t(ds41_dspark_estimate_bytes(o.draft_model));
+            const bool is_last = comm->rank() == comm->world() - 1;
+            const Ds41DsparkSplitInfo my_dspark =
+                (is_last && !o.draft_model.empty()) ? ds41_dspark_split_info(o.draft_model) : Ds41DsparkSplitInfo{};
             // output.weight and DSpark are allocated only on the last rank (hi == n_layer), not on every rank:
-            // charge both to cost.back() so agree_split balances VRAM and expert slots across all ranks.
+            // only the last rank opens the drafter header and broadcasts its footprint and lowest tap via SplitInit.
             fixed = base_fixed;
-            const uint64_t my_fixed = base_fixed + (comm->rank() == comm->world() - 1 ? (head_bytes + dspark_bytes) : 0);
+            const uint64_t my_fixed = base_fixed + (is_last ? (head_bytes + uint64_t(my_dspark.vram_bytes)) : 0);
             const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0;
             const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
-            struct SplitInit { uint64_t vram_budget, host_avail; };
-            const SplitInit mine{my_budget, my_host_avail};
+            struct SplitInit { uint64_t vram_budget, host_avail, dspark_bytes; int64_t min_tap; };
+            const SplitInit mine{my_budget, my_host_avail, uint64_t(my_dspark.vram_bytes), int64_t(my_dspark.min_target_layer)};
             std::vector<SplitInit> all_init(static_cast<size_t>(comm->world()));
             comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
+            const uint64_t dspark_bytes = all_init.back().dspark_bytes;
+            const int min_tap = int(all_init.back().min_tap);
             uint64_t total_budget = 0;
             uint64_t min_host_avail = my_host_avail;
             for (const auto &r : all_init) {
@@ -120,7 +126,9 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
             cost = ds41_split_costs(*ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
             if (!cost.empty()) cost.back() += head_bytes + dspark_bytes;
-            clean_cut = [&](uint32_t cut) { return ds41_cut(ds_cfg, int(cut)).clean(); };
+            clean_cut = [&](uint32_t cut) {
+                return ds41_cut(ds_cfg, int(cut)).clean() && (min_tap < 0 || int(cut) <= min_tap);
+            };
         } else {
             qwen35_split_costs(m, c, slots, o, cost, fixed);
         }

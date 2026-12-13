@@ -192,7 +192,8 @@ struct Ds41Cuda final : Engine {
     void verify(const uint32_t *tokens, int n, uint32_t pos, uint32_t *next) override;
     void commit(int k) override;
     bool prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) override;
-    bool has_drafter() const override { return has_dspark_any; }
+    bool has_dspark() const { return dspark_max_slots > 0; }
+    bool has_drafter() const override { return has_dspark(); }
     bool incremental() const override { return true; }
     bool has_chunked_prefill() const override { return !tp; }
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
@@ -266,14 +267,13 @@ struct Ds41Cuda final : Engine {
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
     int default_suffix_draft = kDs41DefaultSuffixDraft;
     int spec_draft_limit = 0;
+    int spec_suffix_limit = 0;
     int spec_reject_streak = 0;
-    bool has_dspark_any = false;
     bool any_partial_experts = false;
     int dspark_max_slots = 0;
     float dspark_conf_env = -1.0f;
     float dspark_conf_thresh = 0.0f;
     bool dspark_probe_log = false;
-    std::unique_ptr<Ds41Dspark> dspark;
     SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
     struct VerifyPending {
         bool active = false;
@@ -352,6 +352,8 @@ struct Ds41Cuda final : Engine {
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<Ds41PrefillWork> pf_work;
     Ds41RowReader embedding, engram;
+    // Destroyed before embedding, kv_memory, and stream (holds references to embedding and kv_memory).
+    std::unique_ptr<Ds41Dspark> dspark;
     std::vector<int32_t> history;
     std::vector<float> host_rows;
     Ds41HostAllocation pinned_rows;

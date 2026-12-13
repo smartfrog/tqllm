@@ -46,7 +46,7 @@ flags:
   - name: TQLLM_DS41_DSPARK_CONF
     kind: user
     default: "auto"
-    doc: "DeepSeek-V4.1: DSpark neural drafter confidence threshold (auto: 0.65 on partial-VRAM expert banks, 0.25 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit threshold; owner: ds41, review: 2027-06)"
+    doc: "DeepSeek-V4.1: DSpark neural drafter confidence threshold (auto: 0.65 on partial-VRAM expert banks, 0.25 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit threshold)"
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

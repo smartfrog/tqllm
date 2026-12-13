@@ -49,7 +49,7 @@ const void * Ds41Dspark::upload(const void * src, size_t bytes) {
 }
 
 Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Config & target_cfg,
-                       Ds41RowReader & embed_reader, bool reference_quant, cudaStream_t stream,
+                       Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream,
                        float conf_thresh)
     : cfg_(std::move(dcfg)), embed_reader_(embed_reader), reference_quant_(reference_quant),
       stream_(stream), conf_thresh_(conf_thresh) {
@@ -169,16 +169,16 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         w.exp_gate = load_exp_stack(p + "ffn_gate_exps.weight");
         w.exp_up = load_exp_stack(p + "ffn_up_exps.weight");
         w.exp_down = load_exp_stack(p + "ffn_down_exps.weight");
-        // MXFP4 supports device dedup maps; X3 deduplicates internally in expert_matvec / expert_matvec2.
-        w.exp_use_dedup = (w.exp_gate.type == GGML_MXFP4 && w.exp_up.type == GGML_MXFP4 && w.exp_down.type == GGML_MXFP4);
+        // Dispatch dedup through WeightFormat capability (MXFP4 supports dedup; X3 deduplicates internally).
+        w.exp_use_dedup = w.exp_gate.fmt->has_expert_dedup() &&
+                          w.exp_gate.fmt == w.exp_up.fmt && w.exp_up.fmt == w.exp_down.fmt;
     }
 
-    // Context KV ring matches the target SWA ring retention so prefix reuse stays valid.
+    // Context KV ring matches the target SWA ring retention so prefix reuse stays valid (allocated through KvMemory).
     ring_cap_ = std::max(cfg_.sliding_window + kDs41VerifyMax + 16, cfg_.sliding_window + kDs41PrefixSlack);
     max_ctx_batch_ = ring_cap_;
-    ctx_ring_.resize(size_t(cfg_.n_layer), nullptr);
-    for (int l = 0; l < cfg_.n_layer; ++l)
-        ctx_ring_[size_t(l)] = static_cast<float *>(alloc(size_t(ring_cap_) * size_t(cfg_.head_dim) * sizeof(float)));
+    ctx_kv_.init(kv_memory, cfg_.n_layer, ring_cap_, size_t(cfg_.head_dim) * sizeof(float), 0);
+    total_device_bytes_ += ctx_kv_.pool->bytes(KvTier::device);
 
     const int B = cfg_.block_size;
     const int H = cfg_.hidden, F = cfg_.ff_exp, D = cfg_.head_dim, nh = cfg_.n_heads;
@@ -343,7 +343,7 @@ void Ds41Dspark::ingest_context(int pos, int n) {
         project(w.kv.mat, fused_, nullptr, kv_tmp_, n);
         common::rmsnorm(kv_tmp_, w.kv_norm, kv_tmp_, nullptr, D, cfg_.rms_eps, stream_, n);
         ds41_rope_tail(kv_tmp_, 1, D, rd, rope_freqs_, pos, 1, false, n, stream_);
-        ds41_swa_write_ring(kv_tmp_, ctx_ring_[size_t(l)], D, ring_cap_, pos, n, stream_);
+        ds41_swa_write_ring(kv_tmp_, ctx_kv_.row(l, true, 0), D, ring_cap_, pos, n, stream_);
     }
     if (pos == 0 || pos > ctx_pos_) ctx_valid_from_ = pos;
     ctx_pos_ = pos + n;
@@ -390,7 +390,7 @@ std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max
         common::rmsnorm(kv_blk_, w.kv_norm, kv_blk_, nullptr, D, cfg_.rms_eps, stream_, B);
         ds41_rope_tail(kv_blk_, 1, D, rd, rope_freqs_, anchor_pos, 1, false, B, stream_);
 
-        ds41_dspark_swa_attn(q_, w.sinks, ctx_ring_[size_t(l)], kv_blk_, att_,
+        ds41_dspark_swa_attn(q_, w.sinks, ctx_kv_.row(l, true, 0), kv_blk_, att_,
                              nh, D, cfg_.sliding_window, ring_cap_, anchor_pos, B, attn_scale, stream_);
         ds41_rope_tail(att_, nh, D, rd, rope_freqs_, anchor_pos, 1, true, B, stream_);
 

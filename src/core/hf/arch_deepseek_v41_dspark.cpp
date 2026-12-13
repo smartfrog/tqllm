@@ -67,7 +67,11 @@ void hf_map_ds41_dspark(const HfFolder & h, GgufFile & f) {
         throw std::runtime_error("hf: DeepSeek-V4.1 DSpark config has no dspark_target_layer_ids");
     auto & tarr = f.kv[A + "target_layers"].arr;
     tarr.clear();
-    for (const auto & v : tl->arr) tarr.push_back(v.num);
+    for (const auto & v : tl->arr) {
+        if (v.kind != Json::Number)
+            throw std::runtime_error("hf: DeepSeek-V4.1 DSpark dspark_target_layer_ids must be numbers");
+        tarr.push_back(v.num);
+    }
 
     auto & T = f.tensors;
     T["fc.weight"] = h.matrix("mtp.0.main_proj");

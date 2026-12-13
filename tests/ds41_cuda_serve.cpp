@@ -1,10 +1,12 @@
 // DeepSeek-V4.1 CUDA engine as the server drives it: chunked prefill, client sampling, idle drain, and layer-major
 // prefill on lent expert banks with a cancel at every prefill check. Part of test-ds41-cuda-parity (fixture from
 // ds41_ref.cpp).
+#include "dequant.hpp"
 #include "device_caps.hpp"
 #include "ds41_config.hpp"
 #include "ds41_cpu_ref.hpp"
 #include "ds41_cuda_impl.hpp"
+#include "ds41_dspark.hpp"
 #include "ds41_fp4_kv.cuh"
 #include "engine.hpp"
 #include "gguf.hpp"
@@ -944,14 +946,6 @@ std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cf
         for (float &x : v) x = bias + next_f();
         b.add_f32(name, std::move(ne), v);
     };
-    auto add_bf16_rand = [&](const std::string &name, std::vector<uint64_t> ne) {
-        uint64_t n = 1;
-        for (uint64_t d : ne) n *= d;
-        std::vector<uint8_t> raw(size_t(n) * 2);
-        auto *p = reinterpret_cast<__nv_bfloat16 *>(raw.data());
-        for (uint64_t i = 0; i < n; ++i) p[i] = __float2bfloat16(next_f());
-        b.add_raw(name, GGML_BF16, std::move(ne), std::move(raw));
-    };
     auto add_f16_rand = [&](const std::string &name, std::vector<uint64_t> ne) {
         uint64_t n = 1;
         for (uint64_t d : ne) n *= d;
@@ -977,10 +971,23 @@ std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cf
     add_f32_rand("fc.weight", {n_taps * H, H});
     add_f32_rand("enc.output_norm.weight", {H}, 1.0f);
     add_f32_rand("output_norm.weight", {H}, 1.0f);
-    add_bf16_rand("markov_w1.weight", {R, V});
+    // Put +4.0f in column 0 of markov_w1 and +2.0f in conf_proj[H + 0] so sigmoid(8.0) == 0.9997
+    // exceeds both auto/full-VRAM (0.25) and auto/partial-VRAM (0.65) thresholds on every GPU.
+    {
+        std::vector<uint8_t> raw(size_t(R * V) * 2);
+        auto *p = reinterpret_cast<__nv_bfloat16 *>(raw.data());
+        for (uint64_t row = 0; row < V; ++row) {
+            p[row * R + 0] = __float2bfloat16(4.0f);
+            for (uint64_t col = 1; col < R; ++col) p[row * R + col] = __float2bfloat16(next_f());
+        }
+        b.add_raw("markov_w1.weight", GGML_BF16, {R, V}, std::move(raw));
+    }
     add_f16_rand("markov_w2.weight", {R, V});
-    // Zero confidence weights -> sigmoid(0) == 0.5 so default threshold (0.0) always emits all drafts.
-    b.add_f32("conf_proj.weight", {H + R, 1}, std::vector<float>(size_t(H + R), 0.0f));
+    {
+        std::vector<float> cw(size_t(H + R), 0.0f);
+        cw[size_t(H)] = 2.0f;
+        b.add_f32("conf_proj.weight", {H + R, 1}, cw);
+    }
 
     for (uint32_t l = 0; l < L; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -1025,6 +1032,88 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
     // Non-repeating prompt so SuffixCopy never fires and every draft comes from DSpark.
     std::vector<uint32_t> prompt(260);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 7 + (i / 11) * 3 + 1) % V);
+
+    // 0) Explicit --draft-max 7 raises SuffixCopy above default_suffix_draft (6) cleanly (M1).
+    {
+        const uint32_t A = 1 % V, B = 2 % V, C = 3 % V, D = 4 % V;
+        std::vector<uint32_t> rep;
+        rep.reserve(size_t(V) * 24 + 4);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint32_t t = 0; t < V; ++t) {
+                rep.push_back(A); rep.push_back(B); rep.push_back(C); rep.push_back(D); rep.push_back(t);
+                for (uint32_t k = 1; k <= 7; ++k) rep.push_back((t + k) % V);
+            }
+        }
+        rep.push_back(A); rep.push_back(B); rep.push_back(C); rep.push_back(D);
+        const uint32_t rep_ctx = std::max<uint32_t>(ctx, uint32_t(rep.size() + 16));
+        auto eng = make_ds41_engine(g, cfg, rep_ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true, 0, "");
+        eng->set_ignore_eos(true);
+        uint64_t st_off[5] = {}, st_7[5] = {};
+        const auto t_off = eng->generate_spec(rep, 8, -1, st_off);
+        eng->spec_abort(0);
+        const auto t_7 = eng->generate_spec(rep, 8, 7, st_7);
+        check(st_7[1] >= 7 && t_7 == t_off, "SuffixCopy honours explicit --draft-max 7 above default 6");
+    }
+
+    // 0b) Direct Ds41Dspark determinism & rollback invariance (H1b): draft after ingest+rewind == cold prefill draft.
+    {
+        const GgufFile dg = ds41_open_dspark(dspark_path);
+        const Ds41DsparkConfig dcfg = ds41_parse_dspark_config(dg, cfg);
+        Ds41RowReader embed;
+        embed.open(g, "token_embd.weight");
+        cudaStream_t st = nullptr;
+        if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess)
+            throw std::runtime_error("test_dspark: cudaStreamCreateWithFlags failed");
+        auto kv_mem = make_cuda_kv_memory(st);
+        const auto & head_t = g.tensors.at("output.weight");
+        const auto head_raw = g.read(head_t);
+        std::vector<float> head_f32(size_t(cfg.vocab) * size_t(cfg.hidden));
+        dequantize_host(head_t.type, head_raw.data(), head_f32.data(), head_f32.size());
+        void * d_head = nullptr;
+        if (cudaMalloc(&d_head, head_f32.size() * sizeof(float)) != cudaSuccess)
+            throw std::runtime_error("test_dspark: cudaMalloc lm_head failed");
+        if (cudaMemcpy(d_head, head_f32.data(), head_f32.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+            throw std::runtime_error("test_dspark: cudaMemcpy lm_head failed");
+        const Mat lm_head{d_head, GGML_F32, cfg.vocab, cfg.hidden, nullptr, nullptr};
+
+        {
+            Ds41Dspark sp(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st, 0.0f);
+            const int n_ctx = 20, n_extra = 5, hc = cfg.hc_mult, H = cfg.hidden;
+            std::vector<float> h_ctx(size_t(n_ctx + n_extra) * size_t(hc) * size_t(H));
+            for (size_t i = 0; i < h_ctx.size(); ++i) h_ctx[i] = float(int(i % 29) - 14) * 0.03f;
+            void * d_h = nullptr;
+            if (cudaMalloc(&d_h, h_ctx.size() * sizeof(float)) != cudaSuccess)
+                throw std::runtime_error("test_dspark: cudaMalloc h_ctx failed");
+            if (cudaMemcpy(d_h, h_ctx.data(), h_ctx.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                throw std::runtime_error("test_dspark: cudaMemcpy h_ctx failed");
+            const auto * p_h = static_cast<const float *>(d_h);
+
+            auto feed = [&](int pos, int off, int n) {
+                for (int tl : dcfg.target_layers) sp.capture_tap(tl, p_h, nullptr, off, n);
+                sp.ingest_context(pos, n);
+            };
+            const uint32_t anchor = 7u % V;
+            feed(0, 0, n_ctx);
+            const auto d_cold = sp.draft(anchor, n_ctx, 4, lm_head);
+            // Simulate a rejected verify writing 5 speculative rows at [n_ctx..n_ctx+4], then rewinding to n_ctx.
+            feed(n_ctx, n_ctx, n_extra);
+            sp.rewind(n_ctx);
+            const auto d_rewound = sp.draft(anchor, n_ctx, 4, lm_head);
+            // Gap guard: drafting past ctx_pos_ must return empty.
+            const auto d_gap = sp.draft(anchor, n_ctx + 3, 4, lm_head);
+            // Reset + identical cold prefill must produce identical drafts.
+            sp.reset();
+            feed(0, 0, n_ctx);
+            const auto d_reset = sp.draft(anchor, n_ctx, 4, lm_head);
+
+            check(d_cold.size() == 4 && d_rewound == d_cold && d_reset == d_cold && d_gap.empty(),
+                  "Ds41Dspark drafts are deterministic and invariant across verify+rewind rollback");
+            cudaFree(d_h);
+        }
+        kv_mem.reset();
+        cudaFree(d_head);
+        cudaStreamDestroy(st);
+    }
 
     // 1) 1-GPU DSpark parity (greedy, sampled+penalties, chunked prefill, turn-2 prefix reuse, spec_abort).
     auto run_1gpu = [&](bool sampled) {

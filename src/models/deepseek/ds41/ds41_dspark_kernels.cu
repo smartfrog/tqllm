@@ -202,9 +202,9 @@ __global__ void k_dspark_f32_to_half_rowscale(const float * __restrict__ x, __ha
     }
     __syncthreads();
     const float m = smax[0];
-    // Keep values inside [-64, 64] so FP16 matvec inputs never overflow (e.g. BOS attention-sink outliers > 65504).
-    const float scale = (m > 64.0f) ? (m * (1.0f / 64.0f)) : 1.0f;
-    const float inv_scale = (m > 64.0f) ? (64.0f / m) : 1.0f;
+    // Keep values inside [-64, 64] with an exact power-of-two scale (zero extra mantissa rounding).
+    const float scale = (m > 64.0f) ? exp2f(ceilf(log2f(m * (1.0f / 64.0f)))) : 1.0f;
+    const float inv_scale = 1.0f / scale;
     if (threadIdx.x == 0) row_scales[row] = scale;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) yr[i] = __float2half_rn(xr[i] * inv_scale);
 }

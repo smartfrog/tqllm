@@ -44,6 +44,13 @@ struct Ds41DsparkConfig {
     std::vector<int> target_layers;
     bool sample_from_anchor = true;
     bool has_confidence_head = false;
+
+    int max_slots() const { return sample_from_anchor ? block_size : (block_size - 1); }
+};
+
+struct Ds41DsparkSplitInfo {
+    size_t vram_bytes = 0;
+    int min_target_layer = -1;
 };
 
 // Open a DSpark drafter from either a standalone GGUF ("dflash") or an EXL3 HF folder (`mtp.0..2`).
@@ -53,7 +60,8 @@ GgufFile ds41_open_dspark(const std::string & path);
 Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config & target);
 void ds41_validate_dspark_schema(const GgufFile & g, const Ds41DsparkConfig & cfg);
 
-// Cheap header-only VRAM footprint estimate (bytes) used by agree_split() before loading weights.
+// Cheap header-only VRAM footprint estimate and lowest tapped layer for agree_split() before loading weights.
+Ds41DsparkSplitInfo ds41_dspark_split_info(const std::string & path);
 size_t ds41_dspark_estimate_bytes(const std::string & path);
 
 }  // namespace tqllm

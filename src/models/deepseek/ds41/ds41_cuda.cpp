@@ -224,8 +224,11 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
     spec_draft_limit = drafts < 0 ? 0
                      : drafts == 0 ? default_limit
                      : std::min(drafts, kDs41VerifyMax - 1);
+    spec_suffix_limit = drafts < 0 ? 0
+                      : drafts > 0 ? spec_draft_limit
+                      : default_suffix_draft;
     copy_idx.reset();
-    if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
+    if (spec_suffix_limit > 0) copy_idx.append(ids.data(), ids.size());
     if (pf_session.active) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
         pf_session = Ds41PrefillSession{};
@@ -323,7 +326,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     first_logits_ready = scores != nullptr;
     if (generation_limit && (ignore_eos || pending_token != eos())) {
         generated.push_back(pending_token);
-        if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(pending_token);
+        if (spec_suffix_limit > 0) copy_idx.append(pending_token);
     }
     Ds41PrefillSession done = std::move(pf_session);
     pf_session = Ds41PrefillSession{};
@@ -364,7 +367,7 @@ bool Ds41Cuda::spec_advance() {
     std::vector<float> dspark_confs;
     double dspark_draft_ms = 0.0;
     bool used_dspark = false;
-    const int suffix_cap = std::min(max_draft, default_suffix_draft);
+    const int suffix_cap = std::min(max_draft, spec_suffix_limit);
     if (suffix_cap > 0) {
         draft = copy_idx.propose(suffix_cap);
         if (!draft.empty()) {
@@ -374,7 +377,7 @@ bool Ds41Cuda::spec_advance() {
             else if (int(draft.size()) > budget) draft.resize(size_t(budget));
         }
     }
-    if (draft.empty() && has_dspark_any && max_draft > 0) {
+    if (draft.empty() && has_dspark() && max_draft > 0) {
         const int dspark_cap = std::min(max_draft, dspark_max_slots);
         if (dspark) {
             try {
@@ -447,13 +450,13 @@ bool Ds41Cuda::spec_advance() {
         }
         for (int i = 0; i < accepted; ++i) {
             generated.push_back(draft[size_t(i)]);
-            if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(draft[size_t(i)]);
+            if (spec_suffix_limit > 0) copy_idx.append(draft[size_t(i)]);
         }
         const uint32_t bonus = next_out[accepted];
         pending_token = bonus;
         if (!ignore_eos && bonus == eos()) return accepted > 0;
         generated.push_back(bonus);
-        if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(bonus);
+        if (spec_suffix_limit > 0) copy_idx.append(bonus);
         return true;
     }
     validate(&pending_token, position, 1);
@@ -470,7 +473,7 @@ bool Ds41Cuda::spec_advance() {
     }
     if (!ignore_eos && pending_token == eos()) return false;
     generated.push_back(pending_token);
-    if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(pending_token);
+    if (spec_suffix_limit > 0) copy_idx.append(pending_token);
     return true;
 }
 

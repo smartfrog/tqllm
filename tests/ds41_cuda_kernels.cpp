@@ -1,4 +1,5 @@
 #include "common_kernels.cuh"
+#include "dequant.hpp"
 #include "device_caps.hpp"
 #include "ds41_fp4_kv.cuh"
 #include "ds41_kernels.cuh"
@@ -6,6 +7,7 @@
 #include "gguf.hpp"
 #include "graph_capture.hpp"
 #include "moe_common.cuh"
+#include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
 #include "u4h_grouped_f32.hpp"
 #include "weight_format.hpp"
@@ -1440,9 +1442,9 @@ void test_dspark_kernels() {
         ds.download(gs);
         dy.download(gy);
         if (gs[0] != 1.0f) throw std::runtime_error("rowscale: small row must keep scale 1.0");
-        if (!std::isfinite(gs[1]) || std::fabs(gs[1] - 351700.0f / 64.0f) > 1e-2f)
-            throw std::runtime_error("rowscale: BOS outlier scale mismatch");
-        if (std::fabs(gs[2] - 4.0f) > 1e-4f) throw std::runtime_error("rowscale: moderate row scale mismatch");
+        // Power-of-two scales: ceil(log2(351700/64)) = 13 -> 8192.0f; ceil(log2(256/64)) = 2 -> 4.0f.
+        if (gs[1] != 8192.0f) throw std::runtime_error("rowscale: BOS outlier scale must be exact power of two (8192)");
+        if (gs[2] != 4.0f) throw std::runtime_error("rowscale: moderate row scale must be exact power of two (4)");
         for (int r = 0; r < rows; ++r) {
             for (int c = 0; c < cols; ++c) {
                 const float v = __half2float(gh[size_t(r) * cols + c]);
@@ -1459,6 +1461,213 @@ void test_dspark_kernels() {
                 if (std::fabs(gy[size_t(r) * out_cols + c] - ref_y) > 1e-3f)
                     throw std::runtime_error("scale_rows: output scale mismatch");
             }
+        }
+    }
+
+    // 5) MXFP4 grouped expert_matvec{,2} and expert_matvec_dedup{,2} vs CPU dequantize_host_rows + double reference.
+    {
+        const auto * fmt = tqllm::weight_format(tqllm::GGML_MXFP4);
+        if (!fmt) throw std::runtime_error("MXFP4 weight_format missing");
+        if (tqllm::expert_weight_format(tqllm::GGML_MXFP4) != nullptr)
+            throw std::runtime_error("MXFP4 expert_weight_format must be null outside DS41/DSpark");
+        if (!fmt->has_expert_matvec() || !fmt->has_expert_matvec2() || !fmt->has_expert_dedup())
+            throw std::runtime_error("MXFP4 capability flags mismatch");
+
+        constexpr int E = 8, rows = 37, cols = 256, n_tok = 5, topk = 3;
+        const int total_rows = E * rows;
+        const size_t raw_bytes = size_t(total_rows) * size_t(cols / 32) * 17u;
+        auto make_raw = [&]() {
+            std::vector<char> raw(raw_bytes);
+            std::uniform_int_distribution<int> byte_d(0, 255);
+            std::uniform_int_distribution<int> exp_d(122, 127);
+            for (size_t b = 0; b < raw_bytes / 17u; ++b) {
+                raw[b * 17u] = char(uint8_t(exp_d(rng)));
+                for (size_t j = 1; j < 17u; ++j) raw[b * 17u + j] = char(uint8_t(byte_d(rng)));
+            }
+            return raw;
+        };
+        const auto raw_a = make_raw();
+        const auto raw_b = make_raw();
+        std::vector<float> ref_wa(size_t(total_rows) * cols), ref_wb(size_t(total_rows) * cols);
+        tqllm::dequantize_host_rows(tqllm::GGML_MXFP4, raw_a.data(), raw_a.size(), ref_wa.data(), total_rows, cols);
+        tqllm::dequantize_host_rows(tqllm::GGML_MXFP4, raw_b.data(), raw_b.size(), ref_wb.data(), total_rows, cols);
+
+        std::vector<void *> dev_owned;
+        auto cleanup = [&]() { for (void * p : dev_owned) cudaFree(p); dev_owned.clear(); };
+        auto upload_fn = [&](const void * src, size_t bytes) -> const void * {
+            void * p = nullptr;
+            check(cudaMalloc(&p, bytes));
+            dev_owned.push_back(p);
+            check(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice));
+            return p;
+        };
+        try {
+            const tqllm::Mat ma = fmt->load(raw_a, total_rows, cols, upload_fn, nullptr);
+            const tqllm::Mat mb = fmt->load(raw_b, total_rows, cols, upload_fn, nullptr);
+
+            // Guard checks: matvec_ld rejects ldy < rows; expert_matvec{,2} rejects n * topk > 65535.
+            {
+                DevBuf dx_g, dy_g, did_g;
+                auto * px = dx_g.alloc<__half>(cols);
+                auto * py = dy_g.alloc<__nv_bfloat16>(total_rows);
+                auto * pid = did_g.alloc<int>(1);
+                if (fmt->matvec_ld(ma, px, py, 1, total_rows - 1, nullptr))
+                    throw std::runtime_error("MXFP4 matvec_ld must reject ldy < rows");
+                bool threw1 = false, threw2 = false;
+                try { tqllm_cuda::mxfp4_expert_matvec(ma.p, ma.aux, px, py, rows, cols, pid, 20000, 4, false, nullptr); }
+                catch (const std::invalid_argument &) { threw1 = true; }
+                try { tqllm_cuda::mxfp4_expert_matvec2(ma.p, ma.aux, mb.p, mb.aux, px, py, py, rows, cols, pid, 20000, 4, nullptr); }
+                catch (const std::invalid_argument &) { threw2 = true; }
+                if (!threw1 || !threw2) throw std::runtime_error("MXFP4 expert_matvec{,2} must reject n * topk > 65535");
+            }
+
+            // Inputs for per_expert_input=false (n_tok) and per_expert_input=true (n_tok * topk).
+            constexpr int n_asg = n_tok * topk;
+            std::vector<__half> hx_shared(size_t(n_tok) * cols), hx_per(size_t(n_asg) * cols);
+            for (auto & v : hx_shared) v = __float2half(dist(rng));
+            for (auto & v : hx_per) v = __float2half(dist(rng));
+            // Exercises duplicate experts across tokens (groups of 1..4) and -1 skipped slot.
+            const std::vector<int> h_ids = {2, 5, 0,  2, 7, 5,  2, 3, -1,  5, 2, 1,  7, 0, 5};
+            DevBuf dxs, dxp, dids, dya, dyb, dya2, dyb2, dyp;
+            auto * p_xs = dxs.upload(hx_shared);
+            auto * p_xp = dxp.upload(hx_per);
+            auto * p_ids = dids.upload(h_ids);
+            auto * p_ya = dya.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+            auto * p_yb = dyb.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+            auto * p_ya2 = dya2.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+            auto * p_yb2 = dyb2.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+            auto * p_yp = dyp.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+            check(cudaMemset(p_ya, 0, size_t(n_asg) * rows * sizeof(__nv_bfloat16)));
+            check(cudaMemset(p_yb, 0, size_t(n_asg) * rows * sizeof(__nv_bfloat16)));
+            check(cudaMemset(p_ya2, 0, size_t(n_asg) * rows * sizeof(__nv_bfloat16)));
+            check(cudaMemset(p_yb2, 0, size_t(n_asg) * rows * sizeof(__nv_bfloat16)));
+            check(cudaMemset(p_yp, 0, size_t(n_asg) * rows * sizeof(__nv_bfloat16)));
+
+            fmt->expert_matvec(ma, p_xs, p_ya, rows, p_ids, n_tok, topk, false, nullptr);
+            fmt->expert_matvec(mb, p_xs, p_yb, rows, p_ids, n_tok, topk, false, nullptr);
+            fmt->expert_matvec2(ma, mb, p_xs, p_ya2, p_yb2, rows, p_ids, n_tok, topk, nullptr);
+            fmt->expert_matvec(ma, p_xp, p_yp, rows, p_ids, n_tok, topk, true, nullptr);
+            check(cudaDeviceSynchronize());
+
+            std::vector<uint16_t> hya(size_t(n_asg) * rows), hyb(hya.size()), hya2(hya.size()), hyb2(hya.size()), hyp(hya.size());
+            check(cudaMemcpy(hya.data(), p_ya, hya.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(hyb.data(), p_yb, hyb.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(hya2.data(), p_ya2, hya2.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(hyb2.data(), p_yb2, hyb2.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(hyp.data(), p_yp, hyp.size() * 2, cudaMemcpyDeviceToHost));
+            if (hya != hya2 || hyb != hyb2) throw std::runtime_error("MXFP4 expert_matvec2 != expert_matvec");
+
+            auto check_bf16_ref = [&](const std::vector<uint16_t> & got, const std::vector<float> & W,
+                                      const std::vector<__half> & X, bool per_exp, const char * tag) {
+                for (int a = 0; a < n_asg; ++a) {
+                    const int e = h_ids[size_t(a)];
+                    for (int r = 0; r < rows; ++r) {
+                        const uint16_t bits = got[size_t(a) * rows + r];
+                        if (e < 0) {
+                            if (bits != 0) throw std::runtime_error(std::string(tag) + ": skipped -1 slot was written");
+                            continue;
+                        }
+                        const int xrow = per_exp ? a : (a / topk);
+                        double acc = 0.0;
+                        const float * wr = W.data() + (size_t(e) * rows + r) * cols;
+                        const __half * xr = X.data() + size_t(xrow) * cols;
+                        for (int c = 0; c < cols; ++c) acc += double(wr[c]) * double(__half2float(xr[c]));
+                        __nv_bfloat16 gb;
+                        std::memcpy(&gb, &bits, 2);
+                        const float gf = __bfloat162float(gb);
+                        const float rf = __bfloat162float(__float2bfloat16(float(acc)));
+                        const float tol = std::max(1e-3f, std::fabs(rf) * 1.5e-2f);
+                        if (!std::isfinite(gf) || std::fabs(gf - rf) > tol)
+                            throw std::runtime_error(std::string(tag) + ": reference mismatch");
+                    }
+                }
+            };
+            check_bf16_ref(hya, ref_wa, hx_shared, false, "MXFP4 expert_matvec(A, shared)");
+            check_bf16_ref(hyb, ref_wb, hx_shared, false, "MXFP4 expert_matvec(B, shared)");
+            check_bf16_ref(hyp, ref_wa, hx_per, true, "MXFP4 expert_matvec(A, per_expert)");
+
+            // Dedup maps via moe_dedup_maps (valid IDs only, groups of 1..4) -> bit-identical to expert_matvec{,2}.
+            std::vector<int> h_ids_ok = h_ids;
+            h_ids_ok[8] = 6;
+            std::vector<int> h_ident(E);
+            std::iota(h_ident.begin(), h_ident.end(), 0);
+            DevBuf dids_ok, dident, dslots, dgu, ddn, ddya, ddyb, ddya2, ddyb2, ddyp;
+            auto * p_ids_ok = dids_ok.upload(h_ids_ok);
+            auto * p_ident = dident.upload(h_ident);
+            auto * p_slots = dslots.alloc<int>(n_asg);
+            auto * p_dgu = dgu.alloc<int>(size_t(n_asg) * tqllm_cuda::kDedupStride);
+            auto * p_ddn = ddn.alloc<int>(size_t(n_asg) * tqllm_cuda::kDedupStride);
+            auto * p_dya = ddya.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+            auto * p_dyb = ddyb.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+            auto * p_dya2 = ddya2.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+            auto * p_dyb2 = ddyb2.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+            auto * p_dyp = ddyp.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+
+            tqllm_cuda::moe_dedup_maps(p_ids_ok, p_ident, n_asg, topk, p_slots, p_dgu, p_ddn, n_asg, nullptr);
+            fmt->expert_matvec(ma, p_xs, p_ya, rows, p_ids_ok, n_tok, topk, false, nullptr);
+            fmt->expert_matvec(mb, p_xs, p_yb, rows, p_ids_ok, n_tok, topk, false, nullptr);
+            fmt->expert_matvec(ma, p_xp, p_yp, rows, p_ids_ok, n_tok, topk, true, nullptr);
+            fmt->expert_matvec_dedup(ma, p_xs, p_dya, rows, p_dgu, n_asg, nullptr);
+            fmt->expert_matvec_dedup(mb, p_xs, p_dyb, rows, p_dgu, n_asg, nullptr);
+            fmt->expert_matvec_dedup2(ma, mb, p_xs, p_dya2, p_dyb2, rows, p_dgu, n_asg, nullptr);
+            fmt->expert_matvec_dedup(ma, p_xp, p_dyp, rows, p_ddn, n_asg, nullptr);
+            check(cudaDeviceSynchronize());
+
+            std::vector<uint16_t> gdya(hya.size()), gdyb(hya.size()), gdya2(hya.size()), gdyb2(hya.size()), gdyp(hya.size());
+            check(cudaMemcpy(hya.data(), p_ya, hya.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(hyb.data(), p_yb, hyb.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(hyp.data(), p_yp, hyp.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(gdya.data(), p_dya, gdya.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(gdyb.data(), p_dyb, gdyb.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(gdya2.data(), p_dya2, gdya2.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(gdyb2.data(), p_dyb2, gdyb2.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(gdyp.data(), p_dyp, gdyp.size() * 2, cudaMemcpyDeviceToHost));
+            if (gdya != hya || gdyb != hyb || gdya2 != hya || gdyb2 != hyb || gdyp != hyp)
+                throw std::runtime_error("MXFP4 expert_matvec_dedup{,2} differs from expert_matvec");
+
+            // Explicit 8-column dedup group (full kDedupCols=8) + 1-column group + -1 terminator.
+            constexpr int kN8 = 9;
+            std::vector<__half> hx8(size_t(kN8) * cols);
+            for (auto & v : hx8) v = __float2half(dist(rng));
+            std::vector<int> h_dmap8(size_t(3) * tqllm_cuda::kDedupStride, -1);
+            // Group 0: expert 4, nc = 8, in_cols 0..7, out_rows 0..7
+            h_dmap8[0] = 4;
+            h_dmap8[1] = 8;
+            for (int c = 0; c < 8; ++c) {
+                h_dmap8[2 + c] = c;
+                h_dmap8[2 + tqllm_cuda::kDedupCols + c] = c;
+            }
+            // Group 1: expert 1, nc = 1, in_col 8, out_row 8
+            const size_t g1 = tqllm_cuda::kDedupStride;
+            h_dmap8[g1 + 0] = 1;
+            h_dmap8[g1 + 1] = 1;
+            h_dmap8[g1 + 2] = 8;
+            h_dmap8[g1 + 2 + tqllm_cuda::kDedupCols] = 8;
+            // Group 2: terminator e = -1 (already -1)
+            const std::vector<int> h_ids8 = {4, 4, 4, 4, 4, 4, 4, 4, 1};
+            DevBuf dx8, dd8, di8, dy8a, dy8b, dr8a, dr8b;
+            auto * p_x8 = dx8.upload(hx8);
+            auto * p_d8 = dd8.upload(h_dmap8);
+            auto * p_i8 = di8.upload(h_ids8);
+            auto * p_y8a = dy8a.alloc<__nv_bfloat16>(size_t(kN8) * rows);
+            auto * p_y8b = dy8b.alloc<__nv_bfloat16>(size_t(kN8) * rows);
+            auto * p_r8a = dr8a.alloc<__nv_bfloat16>(size_t(kN8) * rows);
+            auto * p_r8b = dr8b.alloc<__nv_bfloat16>(size_t(kN8) * rows);
+            fmt->expert_matvec_dedup2(ma, mb, p_x8, p_y8a, p_y8b, rows, p_d8, 3, nullptr);
+            fmt->expert_matvec(ma, p_x8, p_r8a, rows, p_i8, kN8, 1, true, nullptr);
+            fmt->expert_matvec(mb, p_x8, p_r8b, rows, p_i8, kN8, 1, true, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> y8a(size_t(kN8) * rows), y8b(y8a.size()), r8a(y8a.size()), r8b(y8a.size());
+            check(cudaMemcpy(y8a.data(), p_y8a, y8a.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(y8b.data(), p_y8b, y8b.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(r8a.data(), p_r8a, r8a.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(r8b.data(), p_r8b, r8b.size() * 2, cudaMemcpyDeviceToHost));
+            if (y8a != r8a || y8b != r8b)
+                throw std::runtime_error("MXFP4 8-col dedup2 differs from expert_matvec");
+            cleanup();
+        } catch (...) {
+            cleanup();
+            throw;
         }
     }
 }

@@ -145,15 +145,16 @@ int main(int argc, char ** argv) {
     {
         const GgufFile g = make_mock_dspark(target, /*sliced_oa=*/false, /*with_conf=*/true);
         const Ds41DsparkConfig c = ds41_parse_dspark_config(g, target);
-        check(c.n_layer == 2 && c.block_size == 5 && c.markov_rank == 16 && c.has_confidence_head &&
+        check(c.n_layer == 2 && c.block_size == 5 && c.max_slots() == 5 && c.markov_rank == 16 && c.has_confidence_head &&
               c.hc_single_pass && c.target_layers == std::vector<int>({37, 38, 39}),
               "parsed unified DSpark config matches metadata");
         ds41_validate_dspark_schema(g, c);
     }
     {
-        const GgufFile g = make_mock_dspark(target, /*sliced_oa=*/true, /*with_conf=*/false);
+        GgufFile g = make_mock_dspark(target, /*sliced_oa=*/true, /*with_conf=*/false);
+        g.kv["dflash.sample_from_anchor"].num = 0.0;
         const Ds41DsparkConfig c = ds41_parse_dspark_config(g, target);
-        check(!c.has_confidence_head, "disabled confidence head parsed cleanly");
+        check(!c.has_confidence_head && c.max_slots() == 4, "disabled confidence head and sample_from_anchor=false parsed cleanly");
         ds41_validate_dspark_schema(g, c);
     }
 
@@ -180,8 +181,23 @@ int main(int argc, char ** argv) {
     }
     {
         GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.target_layers"].arr = {37.0, 37.0, 39.0};
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects duplicate target_layers");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
         bad.kv["tokenizer.ggml.mask_token_id"].num = 128;
         expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects mask_token_id >= vocab");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["tokenizer.ggml.mask_token_id"].num = -1.0;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects negative mask_token_id");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["tokenizer.ggml.mask_token_id"].num = 12.5;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects non-integer mask_token_id");
     }
     {
         GgufFile bad = make_mock_dspark(target, false, true);

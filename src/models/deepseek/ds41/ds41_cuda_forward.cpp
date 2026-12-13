@@ -1887,7 +1887,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 void Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total) {
     const int win_cap = std::min(total, pf_window);
     const int cand_stride = request_cand_stride(size_t(pos) + size_t(total));
-    const uint32_t full_total = uint32_t(total);
+    const uint32_t full_total = uint32_t(pos) + uint32_t(total);
     Ds41PrefillBorrow borrow;
     Ds41PrefillWork *work = nullptr;
     try {

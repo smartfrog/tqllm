@@ -1,6 +1,6 @@
 // GGML_MXFP4 (type 39) CUDA kernels: 32-weight blocks with 16 bytes of E2M1 nibbles (low = 0..15, high = 16..31)
 // in `w` (16-byte aligned per block) and 1 byte of E8M0 scale (d = 2^(e - 128)) in `aux`.
-// Runs natively on every CUDA arch (including Volta, no MMA requirement).
+// No MMA requirement; not run on Volta.
 #include "quant_kernels.cuh"
 
 #include <cstdint>
@@ -278,6 +278,8 @@ void mxfp4_expert_matvec(const void * w, const void * aux, const __half * x, __n
                          int rows, int k, const int * ids, int n, int topk, bool per_expert_input, cudaStream_t s) {
     if (!w || !aux || !x || !y || !ids || rows <= 0 || k <= 0 || (k & 31) || n <= 0 || topk <= 0)
         throw std::invalid_argument("mxfp4_expert_matvec: invalid shape");
+    if (int64_t(n) * topk > 65535)
+        throw std::invalid_argument("mxfp4_expert_matvec: n * topk exceeds the grid limit");
     const dim3 grid(unsigned((rows + 3) / 4), unsigned(n * topk), 1u);
     mxfp4_expert_matvec_k<<<grid, 128, 0, s>>>(
         static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
@@ -289,6 +291,8 @@ void mxfp4_expert_matvec2(const void * wa, const void * auxa, const void * wb, c
                           int rows, int k, const int * ids, int n, int topk, cudaStream_t s) {
     if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || k <= 0 || (k & 31) || n <= 0 || topk <= 0)
         throw std::invalid_argument("mxfp4_expert_matvec2: invalid shape");
+    if (int64_t(n) * topk > 65535)
+        throw std::invalid_argument("mxfp4_expert_matvec2: n * topk exceeds the grid limit");
     const dim3 grid(unsigned((rows + 3) / 4), unsigned(n * topk), 2u);
     mxfp4_expert_matvec_k<<<grid, 128, 0, s>>>(
         static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),

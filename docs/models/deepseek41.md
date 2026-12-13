@@ -29,9 +29,10 @@ context-lookup speculative drafting is enabled by default (exact with respect to
 `TQLLM_DS41_SUFFIX_DRAFT`). Optional native DSpark neural drafting is enabled with `-md / --model-draft`, accepting
 either a standalone DSpark GGUF (`general.architecture = "dflash"`, e.g. `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`
 with native `MXFP4` experts) or an EXL3 checkpoint folder containing `mtp.0..2` (`GGML_X3` experts). DSpark runs on the
-last split rank alongside `output.weight` and layers 37–39; its VRAM footprint is accounted for automatically by
-`--split layer`, and confidence truncation is configured via `TQLLM_DS41_DSPARK_CONF` (`auto` = 0.65 on partial-VRAM
-expert banks / 0.25 on full-VRAM banks, `0` / `off` = accept all slots, or explicit `0..1`).
+last split rank alongside `output.weight` and layers 37-39; only the last rank opens the drafter file, though in
+`--split layer` mode all ranks must pass the same `-md` value. Its VRAM footprint and lowest tapped layer are accounted
+for automatically by `--split layer`, and confidence truncation is configured via `TQLLM_DS41_DSPARK_CONF` (`auto` =
+0.65 on partial-VRAM expert banks / 0.25 on full-VRAM banks, `0` / `off` = accept all slots, or explicit `0..1`).
 Routed experts of the target model are IQ1_S or IQ2_XXS (F32 or MXFP4 for a whole layer); another type is refused at
 load. They run int8-activation GEMMs, so `--exact on` logs that this engine has no exact path. Full EXL3 target-model
 loading and vision are outside this milestone.

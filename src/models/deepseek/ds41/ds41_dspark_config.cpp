@@ -3,6 +3,8 @@
 
 #include "hf_folder.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <stdexcept>
 
@@ -29,15 +31,27 @@ GgufFile ds41_open_dspark(const std::string & path) {
     return gguf_open(path);
 }
 
-size_t ds41_dspark_estimate_bytes(const std::string & path) {
+Ds41DsparkSplitInfo ds41_dspark_split_info(const std::string & path) {
     const GgufFile g = ds41_open_dspark(path);
+    Ds41DsparkSplitInfo info;
     size_t total = 0;
     for (const auto & [name, t] : g.tensors) {
         (void)name;
         total += size_t(t.bytes);
     }
     // Headroom for context KV rings, block scratch, and alignment padding.
-    return total + (size_t(192) << 20);
+    info.vram_bytes = total + (size_t(192) << 20);
+    const auto tl_it = g.kv.find("dflash.target_layers");
+    if (tl_it != g.kv.end() && !tl_it->second.arr.empty()) {
+        int mn = int(tl_it->second.arr.front());
+        for (double v : tl_it->second.arr) mn = std::min(mn, int(v));
+        info.min_target_layer = mn;
+    }
+    return info;
+}
+
+size_t ds41_dspark_estimate_bytes(const std::string & path) {
+    return ds41_dspark_split_info(path).vram_bytes;
 }
 
 Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config & target) {
@@ -80,7 +94,10 @@ Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config &
     c.expert_weights_norm = g.num("dflash.expert_weights_norm", 1.0) != 0.0;
 
     c.block_size = req_i("dflash.block_size");
-    c.noise_token_id = uint32_t(g.num("tokenizer.ggml.mask_token_id", 128799));
+    const double mask_d = g.num("tokenizer.ggml.mask_token_id", 128799);
+    if (!std::isfinite(mask_d) || mask_d < 0.0 || mask_d > double(UINT32_MAX) || std::floor(mask_d) != mask_d)
+        throw std::runtime_error("deepseek41 dspark: invalid mask_token_id");
+    c.noise_token_id = uint32_t(mask_d);
     c.sample_from_anchor = g.num("dflash.sample_from_anchor", 1.0) != 0.0;
     c.has_confidence_head = g.num("dflash.has_confidence_head", 0.0) != 0.0 && g.tensors.count("conf_proj.weight") != 0;
 
@@ -88,7 +105,11 @@ Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config &
     if (tl_it == g.kv.end() || tl_it->second.arr.empty())
         throw std::runtime_error("deepseek41 dspark: missing dflash.target_layers");
     c.target_layers.reserve(tl_it->second.arr.size());
-    for (double v : tl_it->second.arr) c.target_layers.push_back(int(v));
+    for (double v : tl_it->second.arr) {
+        if (!std::isfinite(v) || v < 0.0 || v > double(target.n_layer) || std::floor(v) != v)
+            throw std::runtime_error("deepseek41 dspark: invalid target_layer value");
+        c.target_layers.push_back(int(v));
+    }
 
     auto clamp_vec = [&](const char * k) {
         const auto it = g.kv.find(k);
@@ -122,6 +143,12 @@ Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config &
     for (int tl_id : c.target_layers) {
         if (tl_id < 0 || tl_id >= target.n_layer)
             throw std::runtime_error("deepseek41 dspark: target_layer out of range");
+    }
+    {
+        auto sorted_tl = c.target_layers;
+        std::sort(sorted_tl.begin(), sorted_tl.end());
+        if (std::adjacent_find(sorted_tl.begin(), sorted_tl.end()) != sorted_tl.end())
+            throw std::runtime_error("deepseek41 dspark: duplicate target_layers");
     }
     return c;
 }

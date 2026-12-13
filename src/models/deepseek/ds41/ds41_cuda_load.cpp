@@ -125,8 +125,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                 throw std::invalid_argument(
                     "deepseek41 dspark: all target_layers must reside on the last split rank (adjust --split-at)");
         }
-        has_dspark_any = true;
-        dspark_max_slots = dspark_cfg.sample_from_anchor ? dspark_cfg.block_size : (dspark_cfg.block_size - 1);
+        dspark_max_slots = dspark_cfg.max_slots();
     }
     if (tp && tp->world() > 1) {
         struct DraftSync { int32_t suffix_draft; int32_t conf_ppm; int32_t dspark_slots; };
@@ -143,7 +142,6 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                     "deepseek41: all layer-split ranks must use the same TQLLM_DS41_DSPARK_CONF");
         }
         dspark_max_slots = all[size_t(tp->world() - 1)].dspark_slots;
-        has_dspark_any = dspark_max_slots > 0;
     }
     initial_host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
     // Opt into DS41 T=1 vector-dot / MT=2 grouped matvec for IQ2_XXS (8) and IQ1_S (11); RAII restores on destruction.
@@ -179,7 +177,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     if (dspark_file) {
         if (!embedding.is_open()) embedding.open(g, "token_embd.weight");
         dspark = std::make_unique<Ds41Dspark>(*dspark_file, std::move(dspark_cfg), cfg, embedding,
-                                              reference_quant, s(), dspark_conf_thresh);
+                                              *kv_memory, reference_quant, s(), dspark_conf_thresh);
         dspark_file.reset();
     }
     decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
@@ -872,6 +870,7 @@ size_t Ds41Cuda::kv_device_bytes() const {
     size_t bytes = swa.pool->bytes(KvTier::device);
     for (const auto &cache : compressed)
         if (cache.pool) bytes += cache.pool->bytes(KvTier::device);
+    if (dspark) bytes += dspark->kv_device_bytes();
     return bytes;
 }
 

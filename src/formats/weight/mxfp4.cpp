@@ -33,6 +33,8 @@ void split_mxfp4_blocks(const char * raw, int rows, int cols, char * dst_w, char
 struct Mxfp4 final : WeightFormat {
     const char * name() const override { return "MXFP4"; }
     Basis basis() const override { return Basis::Plain; }
+    // Scoped to DSpark/direct weight_format() until non-DS41 MoE engines add MXFP4 expert_gemm + coherence gates.
+    const WeightFormat * expert_format() const override { return nullptr; }
     size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 32) == 0) ? size_t(cols) / 2 : 0; }
     size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 32) == 0) ? size_t(cols) / 32 : 0; }
     bool has_load_into() const override { return true; }
@@ -65,6 +67,7 @@ struct Mxfp4 final : WeightFormat {
     }
     bool has_matvec_ld() const override { return true; }
     bool matvec_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
+        if (ldy < m.rows) return false;
         tqllm_cuda::mxfp4_matvec(m.p, m.aux, x, y, false, m.rows, m.cols, n, s, ldy);
         return true;
     }
@@ -78,6 +81,7 @@ struct Mxfp4 final : WeightFormat {
     }
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec2() const override { return true; }
+    bool has_expert_dedup() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                        const int * ids, int n, int topk, bool per_expert_input, cudaStream_t s) const override {
         tqllm_cuda::mxfp4_expert_matvec(m.p, m.aux, x, y, rows, m.cols, ids, n, topk, per_expert_input, s);

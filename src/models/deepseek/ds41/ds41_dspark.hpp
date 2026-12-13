@@ -30,14 +30,15 @@ struct Ds41DsparkLayer {
 class Ds41Dspark {
 public:
     Ds41Dspark(const GgufFile & draft_g, Ds41DsparkConfig dcfg, const Ds41Config & target_cfg,
-               Ds41RowReader & embed_reader, bool reference_quant, cudaStream_t stream,
+               Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream,
                float conf_thresh = 0.0f);
 
     const Ds41DsparkConfig & config() const { return cfg_; }
     size_t device_bytes() const { return total_device_bytes_; }
+    size_t kv_device_bytes() const { return ctx_kv_.pool ? ctx_kv_.pool->bytes(KvTier::device) : 0; }
     int ring_cap() const { return ring_cap_; }
     int max_ctx_batch() const { return max_ctx_batch_; }
-    int max_draft_slots() const { return cfg_.sample_from_anchor ? cfg_.block_size : (cfg_.block_size - 1); }
+    int max_draft_slots() const { return cfg_.max_slots(); }
     int ctx_pos() const { return ctx_pos_; }
     void set_conf_thresh(float t) { conf_thresh_ = t; }
     float conf_thresh() const { return conf_thresh_; }
@@ -88,12 +89,12 @@ private:
     const float * noise_embed_ = nullptr;
     std::vector<Ds41DsparkLayer> layers_;
 
-    // Context KV rings: [n_layer][ring_cap * D] FP32
+    // Context KV rings managed through src/kv (AGENTS.md rule 4): [n_layer][ring_cap * D] FP32.
     int ring_cap_ = 0;
     int max_ctx_batch_ = 0;
     int ctx_pos_ = 0;
     int ctx_valid_from_ = 0;
-    std::vector<float *> ctx_ring_;
+    Ds41Kv ctx_kv_;
 
     // Reusable scratch (allocated once at construction)
     float * taps_ = nullptr;       // [max_ctx_batch, n_taps * H]
