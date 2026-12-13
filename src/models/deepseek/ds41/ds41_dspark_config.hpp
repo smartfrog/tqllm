@@ -50,7 +50,9 @@ struct Ds41DsparkConfig {
 
 struct Ds41DsparkSplitInfo {
     size_t vram_bytes = 0;
+    size_t routed_expert_bytes = 0;
     int min_target_layer = -1;
+    bool cpu_offload_supported = false;
 };
 
 // Open a DSpark drafter from either a standalone GGUF ("dflash") or an EXL3 HF folder (`mtp.0..2`).

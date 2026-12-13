@@ -89,7 +89,7 @@ const void *Ds41Cuda::upload(const void *src, size_t bytes) {
 
 Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRange range,
                    std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse,
-                   size_t shared_host_avail, const std::string &draft_model)
+                   size_t shared_host_avail, const std::string &draft_model, bool dspark_cpu_experts)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse),
       compact_ckv(quant && (cfg.head_dim % 32 == 0) && (cfg.indexer_head_dim % 32 == 0)),
@@ -175,8 +175,18 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     allocate_state();
     if (dspark_file) {
         if (!embedding.is_open()) embedding.open(g, "token_embd.weight");
+        bool cpu_exp = dspark_cpu_experts;
+        if (!cpu_exp && !tp) {
+            const Ds41DsparkSplitInfo sinfo = ds41_dspark_split_info(draft_model);
+            const size_t free_b = device_free_bytes();
+            const uint64_t avail_b = free_b > keep_free ? uint64_t(free_b - keep_free) : 0;
+            const uint64_t target_full = ds41_target_full_vram_bytes(g, cfg, ctx, reference_quant);
+            cpu_exp = sinfo.cpu_offload_supported && sinfo.routed_expert_bytes > 0 &&
+                      target_full > avail_b &&
+                      initial_host_avail > sinfo.routed_expert_bytes * 2 + (size_t(4) << 30);
+        }
         dspark = std::make_unique<Ds41Dspark>(*dspark_file, std::move(dspark_cfg), cfg, embedding,
-                                              *kv_memory, reference_quant, s());
+                                              *kv_memory, reference_quant, s(), cpu_exp);
         dspark_file.reset();
     }
     decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
@@ -303,8 +313,8 @@ void Ds41Cuda::apply_dspark_conf(bool any_partial, bool log_threshold) {
     dspark->set_conf_thresh(static_thresh);
     if (log_threshold) {
         if (dspark_conf_env < 0.0f) {
-            std::fprintf(stderr, "deepseek41 dspark: cumulative survival threshold = %.2f (%s)\n",
-                         double(dspark_policy.active_threshold()),
+            std::fprintf(stderr, "deepseek41 dspark: survival policy slot0>=%.2f cum>=%.2f (%s)\n",
+                         double(dspark_policy.slot0_threshold()), double(dspark_policy.active_threshold()),
                          any_partial ? "auto/partial-VRAM" : "auto/full-VRAM");
         } else {
             std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (explicit)\n",
@@ -892,8 +902,15 @@ size_t Ds41Cuda::kv_device_bytes() const {
     return bytes;
 }
 
-std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context,
-                                       uint64_t total_free_budget, bool reference_quant) {
+namespace {
+struct Ds41CostBreakdown {
+    std::vector<uint64_t> non_expert;
+    std::vector<uint64_t> exp_slot;
+    uint64_t head_bytes = 0;
+};
+
+Ds41CostBreakdown ds41_cost_breakdown(const GgufFile &g, const Ds41Config &cfg, uint32_t context,
+                                      bool reference_quant) {
     const uint64_t row = sizeof(float) * uint64_t(cfg.head_dim);
     const bool fp4_kv = reference_quant && (cfg.head_dim % 32) == 0 && (cfg.indexer_head_dim % 32) == 0;
     const uint64_t swa_row = fp4_kv ? sizeof(__half) * uint64_t(cfg.head_dim) : row;
@@ -902,32 +919,51 @@ std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg,
                                              tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32))
                                   : row + sizeof(float) * uint64_t(cfg.indexer_head_dim);
     const uint64_t swa_rows = std::min<uint64_t>(context, uint64_t(cfg.sliding_window) + std::max(kDs41Chunk - 1, kDs41PrefixSlack));
-    std::vector<uint64_t> costs(cfg.n_layer, swa_row * swa_rows);
-    std::vector<uint64_t> exp_slot(cfg.n_layer, 0);
+    Ds41CostBreakdown out;
+    out.non_expert.assign(cfg.n_layer, swa_row * swa_rows);
+    out.exp_slot.assign(cfg.n_layer, 0);
     for (const auto &[name, tensor] : g.tensors) {
+        if (name == "output.weight") {
+            out.head_bytes = tensor.bytes;
+            continue;
+        }
         if (name.compare(0, 4, "blk.") != 0 || name.find("_vl.") != std::string::npos) continue;
         const int layer = std::stoi(name.substr(4));
         if (layer >= 0 && layer < cfg.n_layer) {
             const auto slot = name.find("_exps.weight") != std::string::npos ? bank_slot_bytes(tensor) : 0;
-            if (slot) exp_slot[layer] += slot;
-            else costs[layer] += tensor.bytes;
+            if (slot) out.exp_slot[layer] += slot;
+            else out.non_expert[layer] += tensor.bytes;
         }
     }
     for (int l = 0; l < cfg.n_layer; ++l)
         if (cfg.is_kv_source(l))
-            costs[l] += uint64_t(context / cfg.compress_ratios[l]) * comp_row;
-    const uint64_t non_expert_bytes = std::accumulate(costs.begin(), costs.end(), uint64_t(0));
-    const uint64_t slot_bytes_sum = std::accumulate(exp_slot.begin(), exp_slot.end(), uint64_t(0));
+            out.non_expert[l] += uint64_t(context / cfg.compress_ratios[l]) * comp_row;
+    return out;
+}
+}  // namespace
+
+std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context,
+                                       uint64_t total_free_budget, bool reference_quant) {
+    auto bd = ds41_cost_breakdown(g, cfg, context, reference_quant);
+    const uint64_t non_expert_bytes = std::accumulate(bd.non_expert.begin(), bd.non_expert.end(), uint64_t(0));
+    const uint64_t slot_bytes_sum = std::accumulate(bd.exp_slot.begin(), bd.exp_slot.end(), uint64_t(0));
     const uint64_t bank_slots =
         ds41_estimate_split_slots(total_free_budget, non_expert_bytes, slot_bytes_sum, cfg.n_experts_used, cfg.n_experts);
-    for (int l = 0; l < cfg.n_layer; ++l) costs[l] += exp_slot[l] * bank_slots;
-    return costs;
+    for (int l = 0; l < cfg.n_layer; ++l) bd.non_expert[l] += bd.exp_slot[l] * bank_slots;
+    return bd.non_expert;
+}
+
+uint64_t ds41_target_full_vram_bytes(const GgufFile &g, const Ds41Config &cfg, uint32_t context, bool reference_quant) {
+    const auto bd = ds41_cost_breakdown(g, cfg, context, reference_quant);
+    const uint64_t non_expert_bytes = std::accumulate(bd.non_expert.begin(), bd.non_expert.end(), uint64_t(0));
+    const uint64_t slot_bytes_sum = std::accumulate(bd.exp_slot.begin(), bd.exp_slot.end(), uint64_t(0));
+    return non_expert_bytes + bd.head_bytes + slot_bytes_sum * uint64_t(cfg.n_experts);
 }
 
 std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context, LayerRange range,
                                         std::shared_ptr<TpComm> comm, size_t budget, bool quant,
                                         size_t keep_free, size_t *planned_experts, bool prompt_reuse,
-                                        size_t host_avail, const std::string &draft_model) {
+                                        size_t host_avail, const std::string &draft_model, bool dspark_cpu_experts) {
     require_mma("DeepSeek-V4.1 (CUDA engine)");
     ds41_validate_schema(g, cfg);
     const double limit = g.num("deepseek41.context_length", 1048576);
@@ -939,7 +975,7 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
     if (quant && (cfg.head_dim % 32 || cfg.indexer_head_dim % 32 || (cfg.n_heads / cfg.o_groups * cfg.head_dim) % 32))
         throw std::invalid_argument("deepseek41: CUDA activation quantization requires 32-element alignment");
     auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant,
-                                             keep_free, prompt_reuse, host_avail, draft_model);
+                                             keep_free, prompt_reuse, host_avail, draft_model, dspark_cpu_experts);
     if (planned_experts) *planned_experts = engine->expert_bytes;
     return engine;
 }

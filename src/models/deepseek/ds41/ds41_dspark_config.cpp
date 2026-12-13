@@ -37,6 +37,11 @@ void require_tensor_shape(const GgufFile & g, const std::string & name, std::ini
     }
 }
 
+bool is_cpu_offload_gguf_type(uint32_t type) {
+    return type == GGML_Q8_0 || type == GGML_Q2_K || type == GGML_Q3_K || type == GGML_Q4_K ||
+           type == GGML_Q5_K || type == GGML_Q6_K || type == GGML_MXFP4 || type == GGML_NVFP4;
+}
+
 }  // namespace
 
 GgufFile ds41_open_dspark(const std::string & path) {
@@ -49,15 +54,24 @@ Ds41DsparkSplitInfo ds41_dspark_split_info(const std::string & path) {
     const GgufFile g = ds41_open_dspark(path);
     Ds41DsparkSplitInfo info;
     size_t total = 0;
+    size_t routed = 0;
+    bool saw_exps = false;
+    bool all_cpu_ok = true;
     constexpr size_t kHeadroom = size_t(192) << 20;
     for (const auto & [name, t] : g.tensors) {
-        (void)name;
         if (t.bytes > std::numeric_limits<size_t>::max() - kHeadroom - total)
             throw std::runtime_error("deepseek41 dspark: tensor byte size overflow");
         total += size_t(t.bytes);
+        if (name.find("_exps.weight") != std::string::npos) {
+            saw_exps = true;
+            routed += size_t(t.bytes);
+            if (!is_cpu_offload_gguf_type(t.type)) all_cpu_ok = false;
+        }
     }
     // Headroom for context KV rings, block scratch, and alignment padding.
     info.vram_bytes = total + kHeadroom;
+    info.routed_expert_bytes = routed;
+    info.cpu_offload_supported = saw_exps && all_cpu_ok;
     const auto tl_it = g.kv.find("dflash.target_layers");
     if (tl_it != g.kv.end() && !tl_it->second.arr.empty()) {
         int mn = checked_int(tl_it->second.arr.front(), "dflash.target_layers", 0, INT_MAX);

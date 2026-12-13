@@ -135,11 +135,15 @@ int main(int argc, char ** argv) {
         const GgufFile dg = ds41_open_dspark(argv[3]);
         const Ds41DsparkConfig dc = ds41_parse_dspark_config(dg, tc);
         ds41_validate_dspark_schema(dg, dc);
-        const size_t est = ds41_dspark_split_info(argv[3]).vram_bytes;
-        check(est > (size_t(512) << 20), "estimated DSpark VRAM footprint is plausible");
-        std::printf("ds41_dspark_schema --real OK: layers=%d B=%d E=%d K=%d rank=%d conf=%d est=%.2f GiB (%s)\n",
+        const Ds41DsparkSplitInfo sinfo = ds41_dspark_split_info(argv[3]);
+        check(sinfo.vram_bytes > (size_t(512) << 20), "estimated DSpark VRAM footprint is plausible");
+        check(sinfo.routed_expert_bytes > (size_t(512) << 20) && sinfo.routed_expert_bytes < sinfo.vram_bytes,
+              "estimated DSpark routed_expert_bytes is plausible");
+        std::printf("ds41_dspark_schema --real OK: layers=%d B=%d E=%d K=%d rank=%d conf=%d est=%.2f GiB routed=%.2f GiB cpu_offload=%d (%s)\n",
                     dc.n_layer, dc.block_size, dc.n_experts, dc.n_experts_used, dc.markov_rank,
-                    int(dc.has_confidence_head), double(est) / double(size_t(1) << 30), argv[3]);
+                    int(dc.has_confidence_head), double(sinfo.vram_bytes) / double(size_t(1) << 30),
+                    double(sinfo.routed_expert_bytes) / double(size_t(1) << 30),
+                    int(sinfo.cpu_offload_supported), argv[3]);
         return 0;
     }
     const Ds41Config target = make_target_cfg();

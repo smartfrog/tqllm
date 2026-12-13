@@ -1860,7 +1860,19 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         // only spec_prefill_step samples here (prefill_state never asks for a token): the client's sampling
         if (do_sample) next_out = pick_next_token(uint32_t(wpos + n), /*need_logits_on_rank0=*/true, /*client=*/true);
         // Ingest retained prefill taps after pick_next_token so TTFT / Rank-0 broadcast is never delayed.
-        if (dspark_keep_n > 0) dspark->ingest_context(dspark_keep_start, dspark_keep_n);
+        if (dspark_keep_n > 0) {
+            Ds41DsparkIngestScratch isc{};
+            isc.blas = blas.get();
+            isc.w_buf = reinterpret_cast<__half *>(pf.down_b);
+            isc.w_halfs = pf.down_b ? size_t(pf.win_cap) * size_t(K) * size_t(H) : 0;
+            isc.x_buf = reinterpret_cast<__half *>(pf.batch_slab);
+            isc.x_halfs = pf.batch_slab_halfs;
+            isc.y_buf = pf.y;
+            isc.y_floats = size_t(pf.win_cap) * size_t(H);
+            isc.scales_buf = pf.weights;
+            isc.scales_floats = size_t(pf.win_cap) * size_t(K);
+            dspark->ingest_context(dspark_keep_start, dspark_keep_n, &isc);
+        }
         // On single-GPU or after rank 0 received the final sampled logits from the last rank,
         // every rank has completed up to wpos + n; on intermediate split windows keep layer-level progress.
         if (!tp || (tp->rank() == 0 && do_sample))

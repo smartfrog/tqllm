@@ -835,27 +835,28 @@ void test_adaptive_heat_policy() {
         try { clamp_last_bound(b_bad, 0); } catch (const std::invalid_argument &) { threw = true; }
         check(threw, "clamp_last_bound rejects impossible min_tap < world - 1");
     }
-    // 9m. DsparkSpecPolicy: deterministic cumulative-survival depth selection (partial vs full VRAM),
+    // 9m. DsparkSpecPolicy: deterministic slot-0 + cumulative-survival depth selection (partial vs full VRAM),
     // pre-LM-head slot-0 admission, NaN rejection, and explicit marginal override.
     {
-        // Partial-VRAM auto cumulative survival >= 0.60:
+        // Partial-VRAM auto: slot 0 >= 0.65, tail cumulative survival >= 0.48.
         DsparkSpecPolicy p_part(/*partial_vram=*/true, -1.0f);
-        check(p_part.is_auto() && std::fabs(p_part.active_threshold() - 0.60f) < 1e-6f,
-              "partial-VRAM auto policy uses 0.60 cumulative survival");
-        check(!p_part.admit_slot0(0.59f, 4) && p_part.admit_slot0(0.60f, 4) &&
+        check(p_part.is_auto() && std::fabs(p_part.slot0_threshold() - 0.65f) < 1e-6f &&
+              std::fabs(p_part.active_threshold() - 0.48f) < 1e-6f,
+              "partial-VRAM auto policy uses 0.65 slot0 + 0.48 cumulative survival");
+        check(!p_part.admit_slot0(0.64f, 4) && p_part.admit_slot0(0.65f, 4) &&
               !p_part.admit_slot0(std::numeric_limits<float>::quiet_NaN(), 4),
-              "partial-VRAM admit_slot0 enforces 0.60 and rejects NaN");
-        // [0.75, 0.80, 0.80, 0.90]: surv = [0.75, 0.60, 0.48, ...] -> prunes low-survival tail at L=2.
-        const float c_tail[4] = {0.75f, 0.801f, 0.80f, 0.90f};
+              "partial-VRAM admit_slot0 enforces 0.65 and rejects NaN");
+        // [0.75, 0.78, 0.75, 0.90]: surv = [0.75, 0.585, 0.439, ...] -> keeps strong slot-1, prunes weak slot-2 tail.
+        const float c_tail[4] = {0.75f, 0.78f, 0.75f, 0.90f};
         check(p_part.choose_depth(c_tail, 4) == 2,
-              "partial-VRAM cumulative survival prunes deep tail even when marginal conf >= 0.65");
+              "partial-VRAM cumulative survival keeps strong slot-1 and prunes weak slot-2 tail");
         const float c_high[4] = {0.95f, 0.95f, 0.95f, 0.95f};
         check(p_part.choose_depth(c_high, 4) == 4, "high-confidence chain keeps full depth");
 
-        // Full-VRAM auto cumulative survival >= 0.15: lets resident banks verify deeply.
+        // Full-VRAM auto: slot 0 >= 0.25, tail cumulative survival >= 0.15.
         DsparkSpecPolicy p_full(/*partial_vram=*/false, -1.0f);
-        check(p_full.admit_slot0(0.20f, 4) && !p_full.admit_slot0(0.14f, 4),
-              "full-VRAM auto policy uses 0.15 cumulative survival");
+        check(p_full.admit_slot0(0.25f, 4) && !p_full.admit_slot0(0.24f, 4),
+              "full-VRAM auto policy uses 0.25 slot0 + 0.15 cumulative survival");
         check(p_full.choose_depth(c_tail, 4) == 4, "full-VRAM keeps all 4 slots when survival >= 0.15");
 
         // Explicit threshold preserves per-slot marginal cutoff (and 0 disables pruning).

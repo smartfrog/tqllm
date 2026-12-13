@@ -190,7 +190,7 @@ Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int grou
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
-             size_t shared_host_avail = 0, const std::string &draft_model = "");
+             size_t shared_host_avail = 0, const std::string &draft_model = "", bool dspark_cpu_experts = false);
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;

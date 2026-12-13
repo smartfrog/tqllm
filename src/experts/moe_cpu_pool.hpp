@@ -40,6 +40,8 @@ public:
                    std::vector<uint8_t> up, std::vector<uint8_t> down, int experts);
     // layer l's CPU experts read in place: CPU expert c is stored expert at[c] of g / u / d (the memory outlives the pool)
     void set_layer_view(int l, MoeCpuProj g, MoeCpuProj u, MoeCpuProj d, std::vector<int> at);
+    // Optional per-layer SwiGLU activation clamp (limit > 1e-6f: gate <= limit, up in [-limit, limit]; 0 = unclamped).
+    void set_swiglu_limit(int l, float limit);
     // layer l's CPU experts in place inside its host-expert set: g / u / d the pinned Mats of the host experts (stacked in
     // expert order, device pointers of mapped host memory), cold[e] 0 VRAM, 1 host (PCIe), 2 host (CPU set). Returns the
     // CPU experts bound, in expert order; 0 when a format has no CPU kernel or a Mat is not in host memory.
@@ -71,6 +73,7 @@ private:
     struct Layer {
         MoeCpuProj g, u, d;
         int n = 0;
+        float swiglu_limit = 0.f;
         std::vector<int> at;        // CPU expert -> stored expert
         std::vector<uint8_t> own;   // set_layer's copy (g, u, d back to back)
     };

@@ -9,7 +9,7 @@
 
 namespace tqllm { namespace cpu {
 
-// x quantised per `block` values (256; 32 only for Q8_0 / NVFP4): q[k], d[k / block] (x = q * d), sums of q per 16 values
+// x quantised per `block` values (256; 32 only for Q8_0 / MXFP4 / NVFP4): q[k], d[k / block] (x = q * d), sums of q per 16 values
 // (the K-quant min terms); qk: q in the nibble order of the native K4 / K5 / K6 codes (per 64 values: the low nibbles' 32
 // values, then the high nibbles')
 struct Xq {
@@ -18,9 +18,10 @@ struct Xq {
     std::vector<float> d;
     std::vector<int16_t> sum16;
 };
-void quantize_x(const float * x, int cols, Xq & out, int block = 256);  // block 32 only for Q8_0/NVFP4
+void quantize_x(const float * x, int cols, Xq & out, int block = 256);  // block 32 only for Q8_0/MXFP4/NVFP4
 
-// GGML type ids: Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins).
+// GGML type ids: Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, MXFP4 39 (per 32: 1 B E8M0 + 16 B E2M1),
+// NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins).
 // Engine ids of the native layouts the Q4_K / Q5_K / Q6_K loaders produce (src/formats/weight/kpack.hpp): K4 1003, K5 1010,
 // K6 1011, codes in W and the per-256 header (K4 / K5: the GGUF block's 16 bytes; K6: 16 int8 scales + FP16 d + 2 pad) in
 // aux. They give bit-identical results to the GGUF block of the same values: the pinned host-expert set is read in place.

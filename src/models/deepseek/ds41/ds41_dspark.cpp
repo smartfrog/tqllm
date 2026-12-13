@@ -2,6 +2,7 @@
 #include "ds41_kernels.cuh"
 
 #include "common_kernels.cuh"
+#include "cpu_kquant.hpp"
 #include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 namespace tqllm {
 namespace {
@@ -46,10 +48,30 @@ const void * Ds41Dspark::upload(const void * src, size_t bytes) {
 }
 
 Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Config & target_cfg,
-                       Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream)
+                       Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream,
+                       bool cpu_offload_experts)
     : cfg_(std::move(dcfg)), embed_reader_(embed_reader), reference_quant_(reference_quant),
       stream_(stream) {
     ds41_validate_dspark_schema(g, cfg_);
+
+    // Verify requested CPU expert offload is supported for all layers and dimensions (fallback cleanly to GPU).
+    bool use_cpu_exp = cpu_offload_experts && (cfg_.hidden % 32 == 0) && (cfg_.ff_exp % 32 == 0) &&
+                       cfg_.hidden <= 8192 && cfg_.ff_exp <= 4096 &&
+                       cfg_.block_size * cfg_.n_experts_used <= MoeCpuReq::kMaxAssign;
+    if (use_cpu_exp) {
+        for (int l = 0; l < cfg_.n_layer; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            for (const char * suf : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                const auto & t = g.tensors.at(p + suf);
+                if (!cpu::kq_supported(t.type) || cpu::kq_aux_row_bytes(t.type, 256) != 0) {
+                    use_cpu_exp = false;
+                    break;
+                }
+            }
+            if (!use_cpu_exp) break;
+        }
+    }
+    if (use_cpu_exp) cpu_pool_ = std::make_unique<MoeCpuPool>(cfg_.hidden, cfg_.ff_exp, cfg_.n_layer);
 
     const auto put = [this](const void * data, size_t bytes) { return upload(data, bytes); };
     auto load_vec = [&](const std::string & name) { return ds41_load_vec_f32(g, name, put); };
@@ -67,6 +89,12 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         if (!m.fmt || !m.fmt->has_expert_matvec())
             throw std::runtime_error("deepseek41 dspark: format lacks expert_matvec for " + name);
         return m;
+    };
+    auto read_u8 = [&](const std::string & name) {
+        const auto raw = g.read(g.tensors.at(name));
+        std::vector<uint8_t> out(raw.size());
+        if (!raw.empty()) std::memcpy(out.data(), raw.data(), raw.size());
+        return out;
     };
 
     fc_ = load_mat("fc.weight");
@@ -124,12 +152,28 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
             w.shared_up = load_mat(p + "ffn_up_shexp.weight");
             w.shared_down = load_mat(p + "ffn_down_shexp.weight");
         }
-        w.exp_gate = load_exp_stack(p + "ffn_gate_exps.weight");
-        w.exp_up = load_exp_stack(p + "ffn_up_exps.weight");
-        w.exp_down = load_exp_stack(p + "ffn_down_exps.weight");
-        // Dispatch dedup through WeightFormat capability (MXFP4 supports dedup; X3 deduplicates internally).
-        w.exp_use_dedup = w.exp_gate.fmt->has_expert_dedup() &&
-                          w.exp_gate.fmt == w.exp_up.fmt && w.exp_up.fmt == w.exp_down.fmt;
+        if (cpu_pool_) {
+            const auto & tg = g.tensors.at(p + "ffn_gate_exps.weight");
+            const auto & tu = g.tensors.at(p + "ffn_up_exps.weight");
+            const auto & td = g.tensors.at(p + "ffn_down_exps.weight");
+            cpu_pool_->set_layer(l, tg.type, tu.type, td.type,
+                                 read_u8(p + "ffn_gate_exps.weight"),
+                                 read_u8(p + "ffn_up_exps.weight"),
+                                 read_u8(p + "ffn_down_exps.weight"),
+                                 cfg_.n_experts);
+            cpu_pool_->set_swiglu_limit(l, cfg_.swiglu_clamp_exp[size_t(l)]);
+            if (l == 0) {
+                const auto * fmt = weight_format(tg.type);
+                cpu_exp_fmt_name_ = fmt ? fmt->name() : ("type" + std::to_string(tg.type));
+            }
+        } else {
+            w.exp_gate = load_exp_stack(p + "ffn_gate_exps.weight");
+            w.exp_up = load_exp_stack(p + "ffn_up_exps.weight");
+            w.exp_down = load_exp_stack(p + "ffn_down_exps.weight");
+            // Dispatch dedup through WeightFormat capability (MXFP4 supports dedup; X3 deduplicates internally).
+            w.exp_use_dedup = w.exp_gate.fmt->has_expert_dedup() &&
+                              w.exp_gate.fmt == w.exp_up.fmt && w.exp_up.fmt == w.exp_down.fmt;
+        }
     }
 
     // Context KV ring matches the target SWA ring retention so prefix reuse stays valid (allocated through KvMemory).
@@ -222,10 +266,29 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         ds41_check(cudaMemcpyAsync(id_slot_of_, ident.data(), size_t(E) * sizeof(int),
                                    cudaMemcpyHostToDevice, stream_), "uploading DSpark identity slots");
     }
-    exp_slots_ = ibuf(size_t(B) * size_t(K));
-    dmap_gu_ = ibuf(size_t(B) * size_t(K) * size_t(kDedupStride));
-    dmap_dn_ = ibuf(size_t(B) * size_t(K) * size_t(kDedupStride));
-
+    if (cpu_pool_) {
+        const size_t link_ints = 3u + size_t(MoeCpuReq::kMaxAssign);
+        cpu_dev_ = ibuf(link_ints);
+        ds41_check(cudaMemsetAsync(cpu_dev_, 0, link_ints * sizeof(int), stream_), "clearing DSpark CPU MoE link");
+        cpu_link_ = {cpu_pool_->req_dev(), static_cast<__half *>(cpu_pool_->x_dev()),
+                     static_cast<const __nv_bfloat16 *>(cpu_pool_->out_dev()),
+                     reinterpret_cast<const unsigned *>(cpu_pool_->done_dev()),
+                     reinterpret_cast<unsigned *>(cpu_dev_),
+                     reinterpret_cast<unsigned *>(cpu_dev_ + 1),
+                     cpu_dev_ + 3, cpu_dev_ + 2};
+        const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
+        const int threads = debug_on("moe_cpu_threads") ? debug_int("moe_cpu_threads") : int(std::max(1u, hw / 2));
+        if (debug_on("moe_cpu_stats")) cpu_pool_->stats_every(1000);
+        cpu_pool_->start(threads);
+    } else {
+        exp_slots_ = ibuf(size_t(B) * size_t(K));
+        dmap_gu_ = ibuf(size_t(B) * size_t(K) * size_t(kDedupStride));
+        dmap_dn_ = ibuf(size_t(B) * size_t(K) * size_t(kDedupStride));
+        // Single contiguous gate+up allocation so yb > ya for X3Format::expert_matvec2.
+        exp_gate_b_ = static_cast<__nv_bfloat16 *>(alloc(size_t(2) * size_t(B) * size_t(K) * size_t(F) * sizeof(__nv_bfloat16)));
+        exp_up_b_ = exp_gate_b_ + size_t(B) * size_t(K) * size_t(F);
+        exp_act_h_ = static_cast<__half *>(alloc(size_t(B) * size_t(K) * size_t(F) * sizeof(__half)));
+    }
     if (cfg_.n_expert_shared) {
         const size_t sh_w = size_t(F) * size_t(cfg_.n_expert_shared);
         sh_gate_ = fbuf(size_t(B) * sh_w);
@@ -233,10 +296,6 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         sh_act_ = fbuf(size_t(B) * sh_w);
         sh_out_ = fbuf(size_t(B) * size_t(H));
     }
-    // Single contiguous gate+up allocation so yb > ya for X3Format::expert_matvec2.
-    exp_gate_b_ = static_cast<__nv_bfloat16 *>(alloc(size_t(2) * size_t(B) * size_t(K) * size_t(F) * sizeof(__nv_bfloat16)));
-    exp_up_b_ = exp_gate_b_ + size_t(B) * size_t(K) * size_t(F);
-    exp_act_h_ = static_cast<__half *>(alloc(size_t(B) * size_t(K) * size_t(F) * sizeof(__half)));
     exp_down_b_ = static_cast<__nv_bfloat16 *>(alloc(size_t(B) * size_t(K) * size_t(H) * sizeof(__nv_bfloat16)));
 
     h_final_ = fbuf(size_t(B) * size_t(H));
@@ -251,10 +310,28 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     d_pos_ = ibuf(1);
 
     ds41_check(cudaStreamSynchronize(stream_), "finishing DSpark initialization");
-    std::fprintf(stderr, "deepseek41: DSpark drafter loaded (%d layers, B=%d, %d experts K=%d, %.2f GiB VRAM, exp=%s)\n",
-                 cfg_.n_layer, cfg_.block_size, cfg_.n_experts, cfg_.n_experts_used,
-                 double(total_device_bytes_) / double(size_t(1) << 30),
-                 layers_.front().exp_gate.fmt->name());
+    if (cpu_pool_) {
+        std::fprintf(stderr,
+                     "deepseek41: DSpark drafter loaded (%d layers, B=%d, %d experts K=%d, %.2f GiB VRAM, exp=%s/CPU %.2f GiB, %d threads)\n",
+                     cfg_.n_layer, cfg_.block_size, cfg_.n_experts, cfg_.n_experts_used,
+                     double(total_device_bytes_) / double(size_t(1) << 30),
+                     cpu_exp_fmt_name_.c_str(), double(cpu_pool_->bytes()) / double(size_t(1) << 30),
+                     cpu_pool_->threads());
+    } else {
+        std::fprintf(stderr, "deepseek41: DSpark drafter loaded (%d layers, B=%d, %d experts K=%d, %.2f GiB VRAM, exp=%s)\n",
+                     cfg_.n_layer, cfg_.block_size, cfg_.n_experts, cfg_.n_experts_used,
+                     double(total_device_bytes_) / double(size_t(1) << 30),
+                     layers_.front().exp_gate.fmt->name());
+    }
+}
+
+Ds41Dspark::~Ds41Dspark() noexcept {
+    // Drain stream before destroying graphs and joining MoeCpuPool worker threads.
+    if (stream_) (void) cudaStreamSynchronize(stream_);
+    graph_heads_.clear();
+    graph_trunk_[0].exec.reset();
+    graph_trunk_[1].exec.reset();
+    cpu_pool_.reset();
 }
 
 void Ds41Dspark::reset() {
@@ -331,33 +408,86 @@ void Ds41Dspark::capture_tap(int layer, const float * h_hc, const float * pre, i
     ds41_hc_collapse_into(h_src, pre_src, taps_, k * H, stride, hc, H, keep_n, stream_);
 }
 
-void Ds41Dspark::ingest_context(int pos, int n) {
+void Ds41Dspark::ingest_context(int pos, int n, const Ds41DsparkIngestScratch * scratch) {
     if (n <= 0) return;
     const int H = cfg_.hidden, D = cfg_.head_dim, rd = cfg_.rope_dim;
     const int tap_w = int(cfg_.target_layers.size()) * H;
     if (n > ring_cap_)
         throw std::invalid_argument("deepseek41 dspark: ingest_context batch exceeds buffer");
 
-    // Process in ingest_tile_-row chunks (64 rows) so fused_/kv_tmp_/proj_half_ stay tiny (~3.3 MiB vs 58.5 MiB),
-    // fc_ runs at full max_exact_cols (64), and enc_norm produces proj_half_ once for all 3 w.kv projections.
-    for (int off = 0; off < n; off += ingest_tile_) {
-        const int nt = std::min(ingest_tile_, n - off);
-        const float * taps_tile = taps_ + size_t(off) * size_t(tap_w);
-        if (fc_.mat.fmt) {
-            ds41_dspark_f32_to_half_rowscale(taps_tile, proj_half_, tap_scales_, nt, tap_w, stream_);
-            project(fc_.mat, taps_tile, proj_half_, fused_, nt);
-            ds41_dspark_scale_rows(fused_, tap_scales_, nt, H, stream_);
-        } else {
-            project(fc_.mat, taps_tile, nullptr, fused_, nt);
+    // Bulk cuBLAS FP16 GEMM fast path for long-context prefill (reuses caller's dead prefill workspace:
+    // dequantizes fc_ and each layer's w.kv ONCE for all n rows instead of 18-72 repeated matvec passes).
+    bool used_bulk = false;
+    if (scratch && scratch->blas && scratch->w_buf && scratch->x_buf && scratch->y_buf && scratch->scales_buf &&
+        n > ingest_tile_ && fc_.mat.fmt &&
+        size_t(fc_.mat.rows) * size_t(fc_.mat.cols) <= scratch->w_halfs &&
+        size_t(n) * size_t(std::max(tap_w, H)) <= scratch->x_halfs &&
+        size_t(n) * size_t(std::max(H, D)) <= scratch->y_floats &&
+        size_t(n) <= scratch->scales_floats) {
+        bool kv_ok = true;
+        for (const auto & w : layers_) {
+            if (!w.kv.mat.fmt || size_t(w.kv.mat.rows) * size_t(w.kv.mat.cols) > scratch->w_halfs) {
+                kv_ok = false;
+                break;
+            }
         }
-        common::rmsnorm(fused_, enc_norm_, fused_, proj_half_, H, cfg_.rms_eps, stream_, nt);
+        if (kv_ok) {
+            const float one = 1.0f, zero = 0.0f;
+            auto run_gemm = [&](const Mat & w, const __half * xh, float * out) {
+                w.fmt->dequant_h(w, scratch->w_buf, stream_);
+                const cublasStatus_t st = cublasGemmEx(
+                    scratch->blas, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols, &one,
+                    scratch->w_buf, CUDA_R_16F, w.cols, xh, CUDA_R_16F, w.cols,
+                    &zero, out, CUDA_R_32F, w.rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                if (st != CUBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("deepseek41 dspark: ingest_context cuBLAS GEMM failed (" +
+                                             std::to_string(int(st)) + ")");
+            };
+            ds41_dspark_f32_to_half_rowscale(taps_, scratch->x_buf, scratch->scales_buf, n, tap_w, stream_);
+            run_gemm(fc_.mat, scratch->x_buf, scratch->y_buf);
+            ds41_dspark_scale_rows(scratch->y_buf, scratch->scales_buf, n, H, stream_);
+            common::rmsnorm(scratch->y_buf, enc_norm_, scratch->y_buf, scratch->x_buf, H, cfg_.rms_eps, stream_, n);
+            for (int l = 0; l < cfg_.n_layer; ++l) {
+                const auto & w = layers_[size_t(l)];
+                run_gemm(w.kv.mat, scratch->x_buf, scratch->y_buf);
+                common::rmsnorm(scratch->y_buf, w.kv_norm, scratch->y_buf, nullptr, D, cfg_.rms_eps, stream_, n);
+                ds41_rope_tail(scratch->y_buf, 1, D, rd, rope_freqs_, pos, 1, false, n, stream_);
+                ds41_swa_write_ring(scratch->y_buf, ctx_kv_.row(l, true, 0), D, ring_cap_, pos, n, stream_);
+            }
+            used_bulk = true;
+        }
+    }
 
-        for (int l = 0; l < cfg_.n_layer; ++l) {
-            const auto & w = layers_[size_t(l)];
-            project(w.kv.mat, fused_, proj_half_, kv_tmp_, nt);
-            common::rmsnorm(kv_tmp_, w.kv_norm, kv_tmp_, nullptr, D, cfg_.rms_eps, stream_, nt);
-            ds41_rope_tail(kv_tmp_, 1, D, rd, rope_freqs_, pos + off, 1, false, nt, stream_);
-            ds41_swa_write_ring(kv_tmp_, ctx_kv_.row(l, true, 0), D, ring_cap_, pos + off, nt, stream_);
+    if (!used_bulk) {
+        // Process in ingest_tile_-row chunks (64 rows) so fused_/kv_tmp_/proj_half_ stay tiny (~3.3 MiB vs 58.5 MiB),
+        // fc_ runs at full fused_gemm_cols / max_exact_cols, and enc_norm produces proj_half_ once for all 3 w.kv projections.
+        for (int off = 0; off < n; off += ingest_tile_) {
+            const int nt = std::min(ingest_tile_, n - off);
+            const float * taps_tile = taps_ + size_t(off) * size_t(tap_w);
+            if (fc_.mat.fmt) {
+                ds41_dspark_f32_to_half_rowscale(taps_tile, proj_half_, tap_scales_, nt, tap_w, stream_);
+                if (!(fc_.mat.cols % 64 == 0 && fc_.mat.fmt->has_gemm() &&
+                      nt > fc_.mat.fmt->max_matvec_cols() && nt <= fc_.mat.fmt->fused_gemm_cols() &&
+                      fc_.mat.fmt->gemm_f32(fc_.mat, proj_half_, fused_, nt, stream_))) {
+                    project(fc_.mat, taps_tile, proj_half_, fused_, nt);
+                }
+                ds41_dspark_scale_rows(fused_, tap_scales_, nt, H, stream_);
+            } else {
+                project(fc_.mat, taps_tile, nullptr, fused_, nt);
+            }
+            common::rmsnorm(fused_, enc_norm_, fused_, proj_half_, H, cfg_.rms_eps, stream_, nt);
+
+            for (int l = 0; l < cfg_.n_layer; ++l) {
+                const auto & w = layers_[size_t(l)];
+                if (!(w.kv.mat.fmt && w.kv.mat.cols % 64 == 0 && w.kv.mat.fmt->has_gemm() &&
+                      nt > w.kv.mat.fmt->max_matvec_cols() && nt <= w.kv.mat.fmt->fused_gemm_cols() &&
+                      w.kv.mat.fmt->gemm_f32(w.kv.mat, proj_half_, kv_tmp_, nt, stream_))) {
+                    project(w.kv.mat, fused_, proj_half_, kv_tmp_, nt);
+                }
+                common::rmsnorm(kv_tmp_, w.kv_norm, kv_tmp_, nullptr, D, cfg_.rms_eps, stream_, nt);
+                ds41_rope_tail(kv_tmp_, 1, D, rd, rope_freqs_, pos + off, 1, false, nt, stream_);
+                ds41_swa_write_ring(kv_tmp_, ctx_kv_.row(l, true, 0), D, ring_cap_, pos + off, nt, stream_);
+            }
         }
     }
     if (pos == 0 || pos > ctx_pos_) ctx_valid_from_ = pos;
@@ -438,8 +568,15 @@ void Ds41Dspark::run_trunk_ops(int anchor_pos, const int * pos_dev, bool need_co
         project(w.ob.mat, o_mid_, nullptr, y_, B);
         ds41_hc_post(y_, h_, post_, comb_, h_, hc, H, B, stream_);
 
-        // FFN sublayer (mHC -> paired shared expert + router + 128 resident experts K=3 -> moe_sum -> mHC post)
+        // FFN sublayer (mHC -> router -> [optional async CPU routed post] -> shared expert -> routed experts -> moe_sum -> mHC post)
         mhc_prepare(w.ffn);
+        project(w.router.mat, x_, x_in_half_, route_scores_, B);
+        moe_common::route_sqrt_softplus(route_scores_, w.router_bias, exp_ids_, route_w_, E, K,
+                                        cfg_.expert_weights_norm, cfg_.expert_weights_scale, stream_, B);
+        if (cpu_pool_) {
+            // Post CPU routed experts BEFORE GPU shared expert so both execute in parallel inside the CUDA graph.
+            moe_cpu_post(exp_ids_, B, K, K, id_slot_of_, l, x_in_half_, H, cpu_link_, stream_);
+        }
         const float * shared_ptr = nullptr;
         if (cfg_.n_expert_shared) {
             const int sh_w = F * cfg_.n_expert_shared;
@@ -454,11 +591,10 @@ void Ds41Dspark::run_trunk_ops(int anchor_pos, const int * pos_dev, bool need_co
             }
             shared_ptr = sh_out_;
         }
-        project(w.router.mat, x_, x_in_half_, route_scores_, B);
-        moe_common::route_sqrt_softplus(route_scores_, w.router_bias, exp_ids_, route_w_, E, K,
-                                        cfg_.expert_weights_norm, cfg_.expert_weights_scale, stream_, B);
         const int total_asg = B * K;
-        if (w.exp_use_dedup) {
+        if (cpu_pool_) {
+            moe_cpu_wait(cpu_link_, exp_down_b_, H, stream_);
+        } else if (w.exp_use_dedup) {
             moe_dedup_maps(exp_ids_, id_slot_of_, total_asg, K, exp_slots_, dmap_gu_, dmap_dn_, total_asg, stream_);
             w.exp_gate.fmt->expert_matvec_dedup2(w.exp_gate, w.exp_up, x_in_half_, exp_gate_b_, exp_up_b_,
                                                  F, dmap_gu_, total_asg, stream_);

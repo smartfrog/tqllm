@@ -375,8 +375,9 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         if (prefill_lot) {
             if (protect_scan) s.policy.mark_top_slots(layer, bank->ids, bank->ages, std::max(0, bank->cap - ExpertHeatPolicy::scan_slots_for(bank->cap)), protected_slots);
         } else if (defer_verify_heat) {
-            // Speculative verify: adapt w_long only from token-0 (guaranteed anchor) misses, and protect hot residents
-            // in probation mode so unaccepted draft misses never evict warm working-set experts.
+            // Speculative verify: adapt w_long only from token-0 (guaranteed anchor) misses without extra decay
+            // (commit_verify_heat applies the exact n_committed decays), and keep prepare_decode's warm-gated
+            // probation rule so cold/shifting banks do not thrash a tiny 6-slot probation window.
             policy_snap = s.policy.save_layer(layer);
             const size_t anchor_k = ids.size() / size_t(verify_tokens);
             std::vector<int> anchor_missing;
@@ -387,11 +388,13 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                     anchor_missing.push_back(e);
             }
             s.policy.prepare_decode(layer, bank->cap, bank->ids, bank->ages, anchor_missing, protected_slots, use_prob_lru,
-                                    int(std::max<size_t>(1, anchor_k)), 1);
-            const int eff_prob = ExpertHeatPolicy::probation_slots_for(bank->cap);
-            if (eff_prob > 0) {
-                s.policy.mark_top_slots(layer, bank->ids, bank->ages, bank->cap - eff_prob, protected_slots);
-                use_prob_lru = true;
+                                    int(std::max<size_t>(1, anchor_k)), 1, /*do_decay=*/false);
+            if (anchor_missing.empty()) {
+                const int eff_prob = ExpertHeatPolicy::probation_slots_for(bank->cap);
+                if (eff_prob > 0 && s.policy.w_long[size_t(layer)] >= ExpertHeatPolicy::kProbLruThresh) {
+                    s.policy.mark_top_slots(layer, bank->ids, bank->ages, bank->cap - eff_prob, protected_slots);
+                    use_prob_lru = true;
+                }
             }
         } else {
             policy_snap = s.policy.save_layer(layer);
@@ -705,11 +708,17 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     for (const auto & in : incoming) s.mark[in.id] = s.gen;
     s.counters.hits += needed.size() - incoming.size();
     if (defer_verify_heat) {
-        // Place newly loaded verify misses at age 0 (lowest LRU priority in probation); commit_verify_heat()
-        // promotes only the experts used by actually committed tokens 0..k-1.
+        // Place draft-only newly loaded verify misses at age 0 (lowest LRU priority in probation); anchor token-0
+        // misses keep their normal age and commit_verify_heat() promotes all experts used by committed tokens 0..k-1.
+        const size_t anchor_k = ids.size() / size_t(verify_tokens);
         for (const auto & in : incoming) {
+            bool is_anchor = false;
+            for (size_t a = 0; a < anchor_k; ++a) {
+                if (ids[a] == in.id) { is_anchor = true; break; }
+            }
             const int sl = s.where[in.id];
-            if (sl >= 0 && sl < int(bank->ages.size())) bank->ages[size_t(sl)] = 0;
+            if (sl >= 0 && sl < int(bank->ages.size()))
+                bank->ages[size_t(sl)] = is_anchor ? ++s.clock : 0;
         }
     } else {
         for (int id : ids) { ++s.frequency[size_t(layer) * s.experts + id]; bank->ages[s.where[id]] = ++s.clock; }

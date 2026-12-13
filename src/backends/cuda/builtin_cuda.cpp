@@ -92,6 +92,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     LayerRange ds_range{};
     size_t expert_bytes = 0;
     size_t shared_host_avail = 0;
+    bool dspark_cpu_experts = false;
     {
         std::vector<uint64_t> cost; uint64_t fixed = 0;
         std::function<bool(uint32_t)> clean_cut;
@@ -112,11 +113,19 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             const uint64_t my_fixed = base_fixed + (is_last ? (head_bytes + uint64_t(my_dspark.vram_bytes)) : 0);
             const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0;
             const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
-            struct SplitInit { uint64_t vram_budget, host_avail, dspark_bytes; int64_t min_tap; };
-            const SplitInit mine{my_budget, my_host_avail, uint64_t(my_dspark.vram_bytes), int64_t(my_dspark.min_target_layer)};
+            struct SplitInit {
+                uint64_t vram_budget, host_avail, dspark_bytes, dspark_routed_bytes;
+                int64_t min_tap;
+                uint64_t dspark_cpu_ok;
+            };
+            const SplitInit mine{my_budget, my_host_avail, uint64_t(my_dspark.vram_bytes),
+                                 uint64_t(my_dspark.routed_expert_bytes), int64_t(my_dspark.min_target_layer),
+                                 my_dspark.cpu_offload_supported ? 1ull : 0ull};
             std::vector<SplitInit> all_init(static_cast<size_t>(comm->world()));
             comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
-            const uint64_t dspark_bytes = all_init.back().dspark_bytes;
+            uint64_t dspark_bytes = all_init.back().dspark_bytes;
+            const uint64_t dspark_routed = all_init.back().dspark_routed_bytes;
+            const bool dspark_cpu_ok = all_init.back().dspark_cpu_ok != 0;
             const int min_tap = int(all_init.back().min_tap);
             max_last_cut = min_tap;
             uint64_t total_budget = 0;
@@ -126,6 +135,18 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
                 if (r.host_avail && (!min_host_avail || r.host_avail < min_host_avail)) min_host_avail = r.host_avail;
             }
             shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
+            // When the target DS41 model does not fit 100% of routed experts in cluster VRAM and the DSpark
+            // drafter has CPU-kernel-backed experts (e.g. GGUF MXFP4), offload DSpark's routed experts to
+            // pageable host RAM via MoeCpuPool so the target model reclaims ~6.7 GiB of VRAM expert slots.
+            const uint64_t target_full_vram = ds41_target_full_vram_bytes(*ds, ds_cfg, c, /*reference_quant=*/true);
+            const uint64_t last_host_avail = all_init.back().host_avail;
+            dspark_cpu_experts = dspark_cpu_ok && dspark_routed > 0 && dspark_routed < dspark_bytes &&
+                                 target_full_vram > total_budget &&
+                                 last_host_avail > dspark_routed * 2 + (uint64_t(4) << 30);
+            if (dspark_cpu_experts) {
+                dspark_bytes -= dspark_routed;
+                total_budget += dspark_routed;
+            }
             cost = ds41_split_costs(*ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
             if (!cost.empty()) cost.back() += head_bytes + dspark_bytes;
             clean_cut = [&ds_cfg, min_tap](uint32_t cut) {
@@ -140,7 +161,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     }
     auto load = [&](uint32_t ctx) {
         return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes,
-                                     ds41_prompt_reuse(o), shared_host_avail, o.draft_model)
+                                     ds41_prompt_reuse(o), shared_host_avail, o.draft_model, dspark_cpu_experts)
                   : make_qwen35_split_engine(m, t, ctx, slots, o, comm);
     };
     auto sync_ds41_window = [&](Engine &e) {

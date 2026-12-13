@@ -1151,6 +1151,28 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
             const auto d_evicted = sp.draft(anchor, evicted_pos, 4, lm_head);
             check(d_wrap.size() == 4 && d_wrap_rw == d_wrap && d_evicted.empty(),
                   "Ds41Dspark preserves wrapped-ring rewind invariance and refuses evicted-history drafts");
+
+            // 0c) CPU-offloaded MXFP4 routed experts (MoeCpuPool inside CUDA graph) + bulk cuBLAS ingest_context():
+            {
+                Ds41Dspark sp_cpu(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st,
+                                  /*cpu_offload_experts=*/true);
+                check(sp_cpu.cpu_experts_enabled(), "Ds41Dspark enables MoeCpuPool offload on MXFP4 GGUF");
+                auto feed_cpu = [&](int pos, int off, int n) {
+                    for (int tl : dcfg.target_layers) sp_cpu.capture_tap(tl, p_h, nullptr, off, n);
+                    sp_cpu.ingest_context(pos, n);
+                };
+                feed_cpu(0, 0, n_ctx);
+                std::vector<float> cc0, cc1, cc2;
+                const auto dc0 = sp_cpu.draft(anchor, n_ctx, 4, lm_head, &cc0);
+                const auto dc1 = sp_cpu.draft(anchor, n_ctx, 4, lm_head, &cc1);
+                const auto dc2 = sp_cpu.draft(anchor, n_ctx, 4, lm_head, &cc2);
+                check(dc0.size() == 4 && dc1 == dc0 && dc2 == dc0 && cc1 == cc0 && cc2 == cc0,
+                      "Ds41Dspark CPU-offloaded MXFP4 CUDA graph capture/replay is deterministic");
+                feed_cpu(n_ctx, n_ctx, n_extra);
+                sp_cpu.rewind(n_ctx);
+                const auto dc_rw = sp_cpu.draft(anchor, n_ctx, 4, lm_head);
+                check(dc_rw == dc0, "Ds41Dspark CPU-offloaded MXFP4 preserves verify+rewind invariance");
+            }
             cudaFree(d_h);
         }
         kv_mem.reset();

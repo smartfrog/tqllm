@@ -7,7 +7,10 @@
 //     -> target LM head + sequential Markov head (R=256) + optional confidence head truncation.
 #include "ds41_dspark_config.hpp"
 #include "ds41_cuda_impl.hpp"
+#include "moe_cpu_pool.hpp"
+#include "moe_kernels.cuh"
 
+#include <cublas_v2.h>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -29,12 +32,29 @@ struct Ds41DsparkLayer {
     bool oa_use_grouped = false;
 };
 
+// Optional caller-provided scratch buffers (e.g. dead prefill workspace) enabling bulk cuBLAS FP16 GEMM
+// during long-context DSpark ingest_context() with zero extra persistent VRAM.
+struct Ds41DsparkIngestScratch {
+    cublasHandle_t blas = nullptr;
+    __half * w_buf = nullptr;
+    size_t w_halfs = 0;
+    __half * x_buf = nullptr;
+    size_t x_halfs = 0;
+    float * y_buf = nullptr;
+    size_t y_floats = 0;
+    float * scales_buf = nullptr;
+    size_t scales_floats = 0;
+};
+
 class Ds41Dspark {
 public:
     Ds41Dspark(const GgufFile & draft_g, Ds41DsparkConfig dcfg, const Ds41Config & target_cfg,
-               Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream);
+               Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream,
+               bool cpu_offload_experts = false);
+    ~Ds41Dspark() noexcept;
 
     size_t kv_device_bytes() const { return ctx_kv_.pool ? ctx_kv_.pool->bytes(KvTier::device) : 0; }
+    bool cpu_experts_enabled() const { return cpu_pool_ != nullptr; }
     int ring_cap() const { return ring_cap_; }
     int max_draft_slots() const { return cfg_.max_slots(); }
     void set_conf_thresh(float t) { conf_thresh_ = t; }
@@ -48,7 +68,7 @@ public:
 
     // Project captured taps [n, n_taps * H] through fc -> enc_norm -> layer wkv + kv_norm + RoPE
     // and write into the SWA context rings at logical positions [pos, pos + n).
-    void ingest_context(int pos, int n);
+    void ingest_context(int pos, int n, const Ds41DsparkIngestScratch * scratch = nullptr);
 
     // Draft up to `max_draft` tokens (<= block_size) starting from `anchor` at `anchor_pos`.
     // Context rings must contain all positions < anchor_pos within the sliding window.
@@ -177,7 +197,13 @@ private:
     int * pinned_toks_ = nullptr;     // [B + 1]
     float * pinned_confs_ = nullptr;  // [B]
 
-    // Declared last so graph execs are destroyed before device memory_.
+    // Optional CPU-offloaded routed experts (pageable host RAM via MoeCpuPool, zero VRAM / zero pinned-RAM pressure).
+    std::unique_ptr<MoeCpuPool> cpu_pool_;
+    int * cpu_dev_ = nullptr;
+    tqllm_cuda::MoeCpuLink cpu_link_{};
+    std::string cpu_exp_fmt_name_;
+
+    // Declared last so graph execs are destroyed before device memory_ and cpu_pool_.
     GraphSlot graph_trunk_[2];        // indexed by need_conf (0 / 1)
     std::vector<HeadGraphSlot> graph_heads_;
 };
