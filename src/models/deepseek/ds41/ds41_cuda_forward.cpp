@@ -282,6 +282,17 @@ void Ds41Cuda::compress_into(const Ds41Layer &w, int layer, const float *freq, i
             project(w.compressor.mat, x_in, vals, n);
             project(w.compressor_gate.mat, x_in, gates, n);
         }
+        if (verify_recording && verify_pending_v[layer] && verify_pending_g[layer]) {
+            const size_t row_bytes = size_t(D) * sizeof(float);
+            ds41_check(cudaMemcpyAsync(verify_pending_snap_v[layer], pending_values[layer], row_bytes,
+                                      cudaMemcpyDeviceToDevice, s()), "saving verify compressor value snapshot");
+            ds41_check(cudaMemcpyAsync(verify_pending_snap_g[layer], pending_gates[layer], row_bytes,
+                                      cudaMemcpyDeviceToDevice, s()), "saving verify compressor gate snapshot");
+            ds41_check(cudaMemcpyAsync(verify_pending_v[layer], vals, size_t(n) * row_bytes,
+                                      cudaMemcpyDeviceToDevice, s()), "saving verify compressor values");
+            ds41_check(cudaMemcpyAsync(verify_pending_g[layer], gates, size_t(n) * row_bytes,
+                                      cudaMemcpyDeviceToDevice, s()), "saving verify compressor gates");
+        }
         ds41_compress_pairs(vals, gates, pending_values[layer], pending_gates[layer], pos % 2, lat, D, n, s());
         if ((pos + n) % 2) {
             const size_t last = size_t(n - 1) * D, bytes = size_t(D) * sizeof(float);
@@ -470,6 +481,8 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __
             xh = expert_input;
         }
         project_pair_half(w.qa.mat, w.kv.mat, x, xh, qr, kv);
+    } else if (xh) {
+        project_with_half_in(w.qa.mat, x, xh, qr, n);
     } else {
         project(w.qa.mat, x, qr, n);
     }
@@ -479,7 +492,10 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __
     if (qb_half) project_half(w.qb.mat, qr, input_half, q);
     else project(w.qb.mat, qr, q, n);
     ds41_rope_tail(q, heads, D, rd, freq, pos, 1, false, n, s(), pos_dev, 0);
-    if (n != 1 || !xh) project(w.kv.mat, x, kv, n);
+    if (n != 1 || !xh) {
+        if (xh) project_with_half_in(w.kv.mat, x, xh, kv, n);
+        else project(w.kv.mat, x, kv, n);
+    }
     common::rmsnorm(kv, w.kv_norm, kv, nullptr, D, cfg.rms_eps, s(), n);
     ds41_rope_tail(kv, 1, D, rd, freq, pos, 1, false, n, s(), pos_dev, 0);
     if (reference_quant) ds41_fp8_round(kv, n, D, s());
@@ -688,6 +704,11 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             lap(Ds41Prof::expert);
         }
+        return;
+    }
+
+    if (n >= 2 && n <= kDs41VerifyMax && !is_prefill && !w.float_experts[0].p) {
+        run_verify_moe(w, layer, pos, n, x_h);
         return;
     }
 

@@ -960,6 +960,7 @@ void test_swa_fp16_parity();
 void test_idx_score_tc_fp4();
 void test_dpos_graph_replay();
 void test_iq_vec_matvec();
+void test_iq_dedup_matvec();
 void test_fp16_swa_and_f32_math_parity();
 
 int main() {
@@ -992,6 +993,7 @@ int main() {
         test_idx_score_tc_fp4();
         test_dpos_graph_replay();
         test_iq_vec_matvec();
+        test_iq_dedup_matvec();
         test_fp16_swa_and_f32_math_parity();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());

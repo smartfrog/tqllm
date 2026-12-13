@@ -110,6 +110,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
       attn_splits(ds41_attn_splits(cfg.n_heads, sm_count, compact_ckv && has_mma_m16n8())) {
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
+    default_suffix_draft = ds41_parse_suffix_draft_env(std::getenv("TQLLM_DS41_SUFFIX_DRAFT"));
     initial_host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
     // Opt into DS41 T=1 vector-dot / MT=2 grouped matvec for IQ2_XXS (8) and IQ1_S (11); RAII restores on destruction.
     expert_mt_guard.enable();
@@ -712,6 +713,10 @@ void Ds41Cuda::allocate_state() {
     compressed.resize(cfg.n_layer);
     pending_values.resize(cfg.n_layer);
     pending_gates.resize(cfg.n_layer);
+    verify_pending_v.resize(cfg.n_layer, nullptr);
+    verify_pending_g.resize(cfg.n_layer, nullptr);
+    verify_pending_snap_v.resize(cfg.n_layer, nullptr);
+    verify_pending_snap_g.resize(cfg.n_layer, nullptr);
     for (int l = 0; l < hi; ++l) {
         const bool owner = l >= lo && cfg.is_kv_source(l);
         const bool keys = owner || has_layer(incoming.index_keys, l);
@@ -722,6 +727,10 @@ void Ds41Cuda::allocate_state() {
         if (owner && ratio == 2) {
             pending_values[l] = alloc(D);
             pending_gates[l] = alloc(D);
+            verify_pending_v[l] = alloc(size_t(kDs41VerifyMax) * D);
+            verify_pending_g[l] = alloc(size_t(kDs41VerifyMax) * D);
+            verify_pending_snap_v[l] = alloc(D);
+            verify_pending_snap_g[l] = alloc(D);
         }
     }
     const auto win = ds41_rope_freqs(cfg, false), comp = ds41_rope_freqs(cfg, true);
@@ -749,10 +758,11 @@ void Ds41Cuda::allocate_state() {
     if (engram_width) {
         engram_input = alloc(size_t(chunk) * engram_width);
         engram_output = alloc(size_t(chunk) * (hc + 1) * H);
-        pinned_engram = alloc_host<float>(std::max<size_t>(1, cfg.engram_layers.size()) * size_t(engram_width));
+        pinned_engram = alloc_host<float>(std::max<size_t>(1, cfg.engram_layers.size()) *
+                                          size_t(kDs41VerifyMax) * size_t(engram_width));
         history.reserve(cfg.engram_ngram_size - 1);
     }
-    if (lo == 0) pinned_embed = alloc_host<float>(size_t(hc) * H);
+    if (lo == 0) pinned_embed = alloc_host<float>(size_t(kDs41VerifyMax) * size_t(hc) * H);
     host_rows.resize(size_t(chunk) * std::max(hc * H, engram_width));
     latent = alloc(chunk * D); comp_values = alloc(chunk * D); comp_gates = alloc(chunk * D);
     ik = alloc(chunk * index_d); iq = alloc(size_t(chunk) * index_h * index_d); iw = alloc(chunk * index_h);
@@ -763,9 +773,12 @@ void Ds41Cuda::allocate_state() {
     route_scores = alloc(chunk * cfg.n_experts); route_weights = alloc(assign);
     expert_ids = alloc<int>(assign); host_experts.resize(assign);
     decode_asg_ids = alloc<int>(cfg.n_experts_used);
-    pinned_experts = alloc_host<int>(cfg.n_experts_used);
+    pinned_experts = alloc_host<int>(size_t(kDs41VerifyMax) * size_t(cfg.n_experts_used));
     pinned_slots = alloc_host<int>(std::max<size_t>(1, local.size()) * size_t(cfg.n_experts_used));
     pinned_asg = alloc_host<int>(std::max<size_t>(1, local.size()) * size_t(cfg.n_experts_used));
+    const size_t dmap_ints = 2u * size_t(kDs41VerifyMax) * size_t(cfg.n_experts_used) * size_t(kDs41VerifyDedupStride);
+    verify_dmap = alloc<int>(dmap_ints);
+    pinned_dmap = alloc_host<int>(dmap_ints);
     pinned_pos = alloc_host<int>(1);
     d_pos = alloc<int>(1);
     decode_graphs.resize(local.size());
@@ -792,8 +805,10 @@ void Ds41Cuda::allocate_state() {
             if (m->fmt) dequant = std::max(dequant, size_t(m->rows) * m->cols);
     }
     dequant_half = alloc<__half>(dequant);
-    if (lo == 0 || hi == cfg.n_layer) scores = alloc(cfg.vocab);
-    next_token = alloc<int>(1);
+    if (hi == cfg.n_layer) scores = alloc(size_t(kDs41VerifyMax) * size_t(cfg.vocab));
+    else if (lo == 0) scores = alloc(cfg.vocab);
+    next_token = alloc<int>(kDs41VerifyMax);
+    next_tokens_host = alloc_host<int>(kDs41VerifyMax);
 }
 
 size_t Ds41Cuda::kv_device_bytes() const {

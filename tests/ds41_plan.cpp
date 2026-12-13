@@ -676,6 +676,69 @@ void test_adaptive_heat_policy() {
         check(s2 == (std::vector<int>{4, 5}) && s3 == (std::vector<int>{6, 7}) && cur == lot.size(),
               "subsequent live sub-lots re-check residency and stay within max_miss_lot=2");
     }
+    // 9j. SuffixCopy env parser, safe verify-token check, and hit-first verify dedup map builder:
+    check(ds41_parse_suffix_draft_env(nullptr) == kDs41DefaultSuffixDraft &&
+          ds41_parse_suffix_draft_env("") == kDs41DefaultSuffixDraft &&
+          ds41_parse_suffix_draft_env("AUTO") == kDs41DefaultSuffixDraft &&
+          ds41_parse_suffix_draft_env("off") == 0 &&
+          ds41_parse_suffix_draft_env("0") == 0 &&
+          ds41_parse_suffix_draft_env("false") == 0 &&
+          ds41_parse_suffix_draft_env("no") == 0 &&
+          ds41_parse_suffix_draft_env("1") == 1 &&
+          ds41_parse_suffix_draft_env(" 7 ") == 7,
+          "TQLLM_DS41_SUFFIX_DRAFT parser handles auto, off/0/false/no, and 1..7");
+    for (const char *bad : {"8", "-1", "3x", "abc"}) {
+        bool threw = false;
+        try { (void) ds41_parse_suffix_draft_env(bad); } catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "TQLLM_DS41_SUFFIX_DRAFT parser rejects out-of-range/malformed values");
+    }
+    check(ds41_can_verify_tokens(1, 64, 512) &&
+          !ds41_can_verify_tokens(2, 512, 512) &&
+          !ds41_can_verify_tokens(5, 516, 512) &&
+          ds41_can_verify_tokens(5, 517, 512) &&
+          !ds41_can_verify_tokens(0, 1024, 512) &&
+          !ds41_can_verify_tokens(kDs41VerifyMax + 1, 1024, 512),
+          "ds41_can_verify_tokens enforces SWA ring rollback slack");
+    {
+        // n=4 tokens, K=3 -> 12 assignments with shared hit slots (2, 7) and shared miss slot (5):
+        const std::vector<int> slots = {2, 5, 7, 5, 2, 7, 7, 2, 5, 2, 9, 5};
+        const std::vector<uint8_t> missed = {0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 1};
+        const auto dp = ds41_build_verify_dedup_maps(slots, missed, 4, 3);
+        check(dp.hit_groups == 2 && dp.miss_groups == 2 && dp.hit_asgs == 7 && dp.miss_asgs == 5,
+              "verify dedup plan separates hit and miss groups with exact assignment counts");
+        check(dp.gu_map.size() == size_t(dp.hit_groups + dp.miss_groups) * size_t(kDs41VerifyDedupStride) &&
+              dp.dn_map.size() == dp.gu_map.size(),
+              "verify dedup maps have matching stride sizing");
+        std::vector<int> seen_asg(12, 0), seen_compact(12, 0);
+        for (int g = 0; g < dp.hit_groups + dp.miss_groups; ++g) {
+            const size_t base = size_t(g) * size_t(kDs41VerifyDedupStride);
+            const int sl = dp.gu_map[base + 0], cnt = dp.gu_map[base + 1];
+            check(dp.dn_map[base + 0] == sl && dp.dn_map[base + 1] == cnt && cnt >= 1 && cnt <= kDs41VerifyDedupCols,
+                  "gu_map and dn_map share slot and count");
+            for (int c = 0; c < cnt; ++c) {
+                const int tok = dp.gu_map[base + 2 + size_t(c)];
+                const int idx = dp.gu_map[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)];
+                const int dn_in = dp.dn_map[base + 2 + size_t(c)];
+                const int asg = dp.dn_map[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)];
+                check(idx == dn_in && tok == asg / 3 && slots[size_t(asg)] == sl,
+                      "verify dedup mapping preserves token->compact->assignment correspondence");
+                if (g < dp.hit_groups) check(idx < dp.hit_asgs && missed[size_t(asg)] == 0, "hit phase stays in [0..hit_asgs)");
+                else check(idx >= dp.hit_asgs && missed[size_t(asg)] == 1, "miss phase stays in [hit_asgs..total)");
+                ++seen_asg[size_t(asg)];
+                ++seen_compact[size_t(idx)];
+            }
+        }
+        check(std::all_of(seen_asg.begin(), seen_asg.end(), [](int v) { return v == 1; }) &&
+              std::all_of(seen_compact.begin(), seen_compact.end(), [](int v) { return v == 1; }),
+              "every assignment and compact slot appears exactly once");
+        // >8 assignments sharing one slot splits into chunks of at most kDs41VerifyDedupCols (8):
+        const std::vector<int> dup_slots(10, 3);
+        const std::vector<uint8_t> dup_missed(10, 0);
+        const auto dp2 = ds41_build_verify_dedup_maps(dup_slots, dup_missed, 5, 2);
+        check(dp2.hit_groups == 2 && dp2.miss_groups == 0 && dp2.hit_asgs == 10 &&
+              dp2.gu_map[1] == 8 && dp2.gu_map[size_t(kDs41VerifyDedupStride) + 1] == 2,
+              "verify dedup chunks >8 duplicate assignments into groups of <=8");
+    }
 }
 }  // namespace
 
