@@ -269,6 +269,12 @@ struct Ds41Cuda final : Engine {
         void set(bool on);
         ~TiledExpertsGuard();
     } tiled_experts_guard;
+    struct ExpertMtGuard {
+        bool active = false;
+        int prev_iq2 = 0, prev_iq1 = 0;
+        void enable();
+        ~ExpertMtGuard();
+    } expert_mt_guard;
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev;
@@ -298,8 +304,19 @@ struct Ds41Cuda final : Engine {
         const void *moe_ptrs[6] = {};
     };
     std::vector<DecodeLayerGraphs> decode_graphs;
-    bool disable_decode_graphs = false;  // tests: compare graphed vs eager decode
+    bool disable_decode_graphs = false;     // disabled on capture failure or by tests comparing graphed vs eager decode
+    bool fail_next_graph_capture = false;   // tests: inject one graph capture error to verify eager fallback
     bool pos_ev_pending = false;
+    void clear_decode_graphs() noexcept {
+        for (auto &dg : decode_graphs) {
+            dg.pre[0].reset(); dg.pre[1].reset();
+            dg.pre_key[0] = dg.pre_key[1] = 0;
+            dg.shared.reset();
+            dg.moe_hit.reset();
+            dg.moe_sig = 0;
+            std::fill_n(dg.moe_ptrs, 6, nullptr);
+        }
+    }
     cudaStream_t s() const { return stream.get(); }
     bool drain_streams() noexcept;
     std::vector<Ds41Allocation> memory;

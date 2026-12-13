@@ -1551,6 +1551,11 @@ void test_iq_vec_matvec() {
         explicit TiledGuard(bool on) : prev(tqllm_cuda::is_tiled_experts()) { tqllm_cuda::set_tiled_experts(on); }
         ~TiledGuard() { tqllm_cuda::set_tiled_experts(prev); }
     };
+    struct ExpertMtGuard {
+        int fmt, prev;
+        ExpertMtGuard(int f, int mt) : fmt(f), prev(tqllm_cuda::get_expert_mt(f)) { tqllm_cuda::set_expert_mt(f, mt); }
+        ~ExpertMtGuard() { tqllm_cuda::set_expert_mt(fmt, prev); }
+    };
 
     auto run_fmt = [](uint32_t ggml_type, int u4h_fmt, int bpb, int rows, int cols, int topk, bool test_tiled) {
         const auto *wf = tqllm::expert_weight_format(ggml_type);
@@ -1625,6 +1630,25 @@ void test_iq_vec_matvec() {
         check(cudaMemcpy(d_ya2, sentinel.data(), sentinel.size() * 2, cudaMemcpyHostToDevice));
         check(cudaMemcpy(d_yb2, sentinel.data(), sentinel.size() * 2, cudaMemcpyHostToDevice));
 
+        // First verify default non-DS41 path (expert_mt == 1) stays 100% bitwise identical to dense rt_fmt->matvec.
+        {
+            TiledGuard untiled(false);
+            ExpertMtGuard default_mt(u4h_fmt, 1);
+            tqllm_cuda::k_expert_matvec(u4h_fmt, d_wa, d_auxa, d_x, d_ya1, rows, cols, d_ids, 1, 1, true, nullptr);
+            tqllm::Mat dense_a{d_wa + size_t(h_ids[0]) * w_stride, rt_type, rows, cols,
+                               d_auxa + size_t(h_ids[0]) * aux_stride, rt_fmt};
+            rt_fmt->matvec(dense_a, d_x, d_ref, 1, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> def_got(static_cast<size_t>(rows)), def_ref(static_cast<size_t>(rows));
+            check(cudaMemcpy(def_got.data(), d_ya1, def_got.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(def_ref.data(), d_ref, def_ref.size() * 2, cudaMemcpyDeviceToHost));
+            if (def_got != def_ref)
+                throw std::runtime_error("test_iq_vec_matvec: default expert_mt==1 broke bitwise dense parity");
+        }
+
+        // Now opt into DS41 T=1 vector-dot path (expert_mt == 2) and test all invariants.
+        ExpertMtGuard ds41_mt(u4h_fmt, 2);
+        check(cudaMemcpy(d_ya1, sentinel.data(), sentinel.size() * 2, cudaMemcpyHostToDevice));
         {
             TiledGuard untiled(false);
             tqllm_cuda::k_expert_matvec(u4h_fmt, d_wa, d_auxa, d_x, d_ya1, rows, cols, d_ids, 1, topk, false, nullptr);

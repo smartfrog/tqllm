@@ -32,6 +32,19 @@ float round_e4m3fn(float x) {
     return std::copysign(best, x);
 }
 
+// Exact E8M0 power-of-2 ceiling scale 2^ceil(log2(q)) matching CUDA ceil_pow2_scale_inv.
+float ceil_pow2_f32(float q) {
+    uint32_t qu = 0;
+    std::memcpy(&qu, &q, sizeof(qu));
+    if (qu >= 0x00800000u && qu < 0x7E800000u) {
+        const uint32_t su = (qu + 0x007FFFFFu) & 0x7F800000u;
+        float s = 0.0f;
+        std::memcpy(&s, &su, sizeof(s));
+        return s;
+    }
+    return std::exp2(std::ceil(std::log2(q)));
+}
+
 // Round a [rows * width] buffer with block-32 E8M0 scales and E4M3fn values (DeepSeek act_quant).
 void fp8_round_rows(float * data, size_t rows, size_t width) {
     constexpr size_t kBlk = 32;
@@ -43,7 +56,7 @@ void fp8_round_rows(float * data, size_t rows, size_t width) {
         float amax = 0.0f;
         for (size_t i = 0; i < kBlk; ++i) amax = std::max(amax, std::fabs(p[i]));
         amax = std::max(amax, 1e-4f);
-        const float s = std::exp2(std::ceil(std::log2(amax / 448.0f)));
+        const float s = ceil_pow2_f32(amax / 448.0f);
         for (size_t i = 0; i < kBlk; ++i) {
             p[i] = round_e4m3fn(std::clamp(p[i] / s, -448.0f, 448.0f)) * s;
         }
@@ -77,7 +90,7 @@ void fp4_round_rows(float * data, size_t rows, size_t width, size_t blk, bool e4
         for (size_t i = 0; i < blk; ++i) amax = std::max(amax, std::fabs(p[i]));
         const float s = e4m3_scale
                             ? round_e4m3fn(std::max(amax, std::ldexp(6.0f, -9)) / 6.0f)
-                            : std::exp2(std::ceil(std::log2(std::max(amax, std::ldexp(6.0f, -126)) / 6.0f)));
+                            : ceil_pow2_f32(std::max(amax, std::ldexp(6.0f, -126)) / 6.0f);
         for (size_t i = 0; i < blk; ++i) {
             p[i] = round_e2m1(std::clamp(p[i] / s, -6.0f, 6.0f)) * s;
         }

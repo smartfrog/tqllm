@@ -582,10 +582,170 @@ void test_prefill_attn_chunk_and_hoist(const std::string &iq_path) {
     check(max_d <= 1e-4f, "960-chunk aliased-q prefill logits match 128-window reference");
 }
 
+void test_decode_graphs_and_fallback(const std::string &dir) {
+    if (!has_mma_m16n8()) return;
+    auto det = [](size_t n, uint32_t seed, float scale = 0.08f) {
+        std::vector<float> out(n);
+        uint64_t s = uint64_t(seed) * 6364136223846793005ull + 1442695040888963407ull;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            out[i] = float(int32_t((s >> 33) & 0xFFFFu) - 32768) / 32768.0f * scale;
+        }
+        return out;
+    };
+    auto make_iq1s = [](int rows, int cols, int E, uint32_t seed) {
+        const size_t nb = size_t(E) * size_t(rows) * size_t(cols / 256);
+        std::vector<uint8_t> raw(nb * 50u);
+        uint64_t s = uint64_t(seed) * 6364136223846793005ull + 1442695040888963407ull;
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t *p = raw.data() + b * 50u;
+            for (size_t i = 0; i < 50u; ++i) {
+                s = s * 6364136223846793005ull + 1442695040888963407ull;
+                p[i] = uint8_t(s >> 56);
+            }
+            const uint16_t d = uint16_t((10u << 10) | (uint32_t(b) & 0x1FFu));
+            std::memcpy(p, &d, 2);
+        }
+        return raw;
+    };
+
+    constexpr int L = 2, H = 256, F = 256, V = 32, nh = 16, D = 512, rd = 64, qr = 64, orank = 64;
+    constexpr int hc = 4, idx_h = 32, idx_d = 128, E = 4, K = 2, win = 128, topk = 16, cand_blk = 8;
+    OaGgufBuilder b;
+    b.kv_str("general.architecture", "deepseek41");
+    b.kv_u32("deepseek41.block_count", L);
+    b.kv_u32("deepseek41.embedding_length", H);
+    b.kv_u32("deepseek41.attention.head_count", nh);
+    b.kv_u32("deepseek41.attention.head_count_kv", 1);
+    b.kv_u32("deepseek41.attention.key_length", D);
+    b.kv_u32("deepseek41.attention.value_length", D);
+    b.kv_u32("deepseek41.rope.dimension_count", rd);
+    b.kv_f32("deepseek41.rope.freq_base", 10000.0f);
+    b.kv_f32("deepseek41.attention.compress_rope_freq_base", 160000.0f);
+    b.kv_f32("deepseek41.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.kv_u32("deepseek41.attention.q_lora_rank", qr);
+    b.kv_u32("deepseek41.attention.sliding_window", win);
+    b.kv_u32("deepseek41.attention.output_group_count", 1);
+    b.kv_u32("deepseek41.attention.output_lora_rank", orank);
+    b.kv_u32("deepseek41.hyper_connection.count", hc);
+    b.kv_u32("deepseek41.hyper_connection.sinkhorn_iterations", 4);
+    b.kv_f32("deepseek41.hyper_connection.epsilon", 1e-6f);
+    b.kv_u32("deepseek41.attention.indexer.head_count", idx_h);
+    b.kv_u32("deepseek41.attention.indexer.key_length", idx_d);
+    b.kv_u32("deepseek41.attention.indexer.top_k", topk);
+    b.kv_u32("deepseek41.attention.indexer.candidate_block_size", cand_blk);
+    b.kv_u32("deepseek41.attention.indexer.candidate_top_k_blocks", 8);
+    b.kv_arr<int32_t>("deepseek41.attention.compress_ratios", 5, {2, 2});
+    b.kv_arr<int32_t>("deepseek41.attention.kv_source_layers", 5, {0});
+    b.kv_arr<int32_t>("deepseek41.attention.indexer.source_layers", 5, {0});
+    b.kv_u32("deepseek41.expert_count", E);
+    b.kv_u32("deepseek41.expert_used_count", K);
+    b.kv_u32("deepseek41.expert_shared_count", 1);
+    b.kv_u32("deepseek41.expert_feed_forward_length", F);
+    b.kv_u32("deepseek41.expert_gating_func", 4);
+    b.kv_f32("deepseek41.expert_weights_scale", 1.0f);
+    b.kv_bool("deepseek41.expert_weights_norm", true);
+
+    uint32_t seed = 8200;
+    b.add_f32("token_embd.weight", {H, V}, det(H * V, ++seed, 0.2f));
+    b.add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    b.add_f32("output.weight", {H, V}, det(H * V, ++seed, 0.2f));
+    for (int l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        b.add_f32(p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        b.add_f32(p + "attn_sinks.weight", {nh}, det(nh, ++seed, 0.1f));
+        b.add_f32(p + "attn_q_a.weight", {H, qr}, det(H * qr, ++seed));
+        b.add_f32(p + "attn_q_a_norm.weight", {qr}, std::vector<float>(qr, 1.0f));
+        b.add_f32(p + "attn_q_b.weight", {qr, nh * D}, det(qr * nh * D, ++seed, 0.04f));
+        b.add_f32(p + "attn_kv.weight", {H, D}, det(H * D, ++seed));
+        b.add_f32(p + "attn_kv_a_norm.weight", {D}, std::vector<float>(D, 1.0f));
+        b.add_f32(p + "attn_output_a.weight", {nh * D, orank}, det(size_t(nh) * D * orank, ++seed, 0.03f));
+        b.add_f32(p + "attn_output_b.weight", {orank, H}, det(size_t(orank) * H, ++seed));
+        if (l == 0) {
+            b.add_f32(p + "attn_compressor_kv.weight", {H, D}, det(H * D, ++seed));
+            b.add_f32(p + "attn_compressor_gate.weight", {H, D}, det(H * D, ++seed));
+            b.add_f32(p + "attn_compressor_norm.weight", {D}, std::vector<float>(D, 1.0f));
+            b.add_f32(p + "indexer.attn_k.weight", {D, idx_d}, det(D * idx_d, ++seed));
+            b.add_f32(p + "indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+            b.add_f32(p + "indexer.attn_q_b.weight", {qr, idx_h * idx_d}, det(qr * idx_h * idx_d, ++seed, 0.04f));
+            b.add_f32(p + "indexer.proj.weight", {H, idx_h}, det(H * idx_h, ++seed));
+        }
+        const uint64_t hc_dim = hc * H, hc_mix = (2 + hc) * hc;
+        b.add_f32(p + "hc_attn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++seed, 0.04f));
+        b.add_f32(p + "hc_attn_base.weight", {hc_mix}, det(hc_mix, ++seed, 0.1f));
+        b.add_f32(p + "hc_attn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+        b.add_f32(p + "hc_ffn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++seed, 0.04f));
+        b.add_f32(p + "hc_ffn_base.weight", {hc_mix}, det(hc_mix, ++seed, 0.1f));
+        b.add_f32(p + "hc_ffn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+        b.add_f32(p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        b.add_f32(p + "ffn_gate_inp.weight", {H, E}, det(H * E, ++seed, 0.15f));
+        b.add_f32(p + "exp_probs_b.bias", {E}, det(E, ++seed, 0.2f));
+        b.add_f32(p + "ffn_gate_shexp.weight", {H, F}, det(H * F, ++seed));
+        b.add_f32(p + "ffn_up_shexp.weight", {H, F}, det(H * F, ++seed));
+        b.add_f32(p + "ffn_down_shexp.weight", {F, H}, det(F * H, ++seed));
+        b.add_raw(p + "ffn_gate_exps.weight", GGML_IQ1_S, {H, F, E}, make_iq1s(F, H, E, ++seed));
+        b.add_raw(p + "ffn_up_exps.weight", GGML_IQ1_S, {H, F, E}, make_iq1s(F, H, E, ++seed));
+        b.add_raw(p + "ffn_down_exps.weight", GGML_IQ1_S, {F, H, E}, make_iq1s(H, F, E, ++seed));
+    }
+    const std::string path = dir + "/ds41_decode_graphs.gguf";
+    b.write(path);
+
+    const auto g = gguf_open(path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    constexpr uint32_t ctx = 256;
+    std::vector<uint32_t> prompt(136);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 7 + 3) % V);
+
+    auto run_decode = [&](bool disable_graphs, bool drop_bank_mid, bool inject_fail,
+                          std::vector<float> &final_logits) {
+        auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        eng->set_ignore_eos(true);
+        auto &ds = static_cast<Ds41Cuda &>(*eng);
+        ds.disable_decode_graphs = disable_graphs;
+        ds.spec_begin(prompt, 1, 0);
+        uint32_t cur = ds.spec_tokens(0).at(0);
+        std::vector<uint32_t> toks = {cur};
+        if (inject_fail) ds.fail_next_graph_capture = true;
+        for (int s = 0; s < 6; ++s) {
+            if (drop_bank_mid && s == 2) ds.bank->release_bank(0);
+            cur = ds.step(cur, uint32_t(prompt.size()) + uint32_t(s), true, nullptr);
+            toks.push_back(cur);
+            if (inject_fail && s == 0) {
+                check(ds.disable_decode_graphs, "graph capture failure disables decode graphs");
+                for (const auto &dg : ds.decode_graphs)
+                    check(!dg.pre[0].exec && !dg.pre[1].exec && !dg.shared.exec && !dg.moe_hit.exec,
+                          "graph capture failure clears all decode graphs");
+            }
+        }
+        if (!disable_graphs && !inject_fail) {
+            const auto &dg0 = ds.decode_graphs.at(0);
+            check(dg0.pre[0].exec && dg0.pre[1].exec && dg0.shared.exec && dg0.moe_hit.exec,
+                  "graphed decode captured pre[0], pre[1], shared, and moe_hit graphs");
+        }
+        final_logits.resize(size_t(V));
+        ds41_check(cudaMemcpy(final_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost),
+                   "reading decode graph test logits");
+        return toks;
+    };
+
+    std::vector<float> l_eager, l_graph, l_fail;
+    const auto t_eager = run_decode(/*disable_graphs=*/true, false, false, l_eager);
+    const auto t_graph = run_decode(/*disable_graphs=*/false, /*drop_bank_mid=*/true, false, l_graph);
+    const auto t_fail = run_decode(/*disable_graphs=*/false, false, /*inject_fail=*/true, l_fail);
+    check(t_graph == t_eager, "graphed decode tokens match eager across parity flip & bank drop");
+    check(std::memcmp(l_graph.data(), l_eager.data(), size_t(V) * sizeof(float)) == 0,
+          "graphed decode logits match eager bitwise");
+    check(t_fail == t_eager, "decode after injected graph capture failure matches eager tokens");
+    check(std::memcmp(l_fail.data(), l_eager.data(), size_t(V) * sizeof(float)) == 0,
+          "decode after injected graph capture failure matches eager logits bitwise");
+}
+
 int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_chunked_prefill_and_sampling(iq_path);
     test_cuda_borrow_and_cancel(iq_path);
     test_cuda_oa_grouped(std::filesystem::path(iq_path).parent_path().string());
+    test_decode_graphs_and_fallback(std::filesystem::path(iq_path).parent_path().string());
     test_prefill_attn_chunk_and_hoist(iq_path);
     {
         const auto g = gguf_open(iq_path);

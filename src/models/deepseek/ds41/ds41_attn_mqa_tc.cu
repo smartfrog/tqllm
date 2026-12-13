@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
             float tmax = sc;
             #pragma unroll
             for (int o = 8; o; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, o, 16));
-            const float old_m = m_s[h_loc];
+            const float old_m = __shfl_sync(0xffffffffu, (r_loc == 0) ? m_s[h_loc] : 0.0f, 0, 16);
             const float new_m = fmaxf(old_m, tmax);
             const float alpha = (old_m == new_m) ? 1.0f : expf(old_m - new_m);
             const float pw = (r_loc < count) ? expf(sc - new_m) : 0.0f;
@@ -523,7 +523,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
             float tmax = sc;
             #pragma unroll
             for (int o = 8; o; o >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, o, 16));
-            const float old_m = m_s[h_loc];
+            const float old_m = __shfl_sync(0xffffffffu, (r_loc == 0) ? m_s[h_loc] : 0.0f, 0, 16);
             const float new_m = fmaxf(old_m, tmax);
             const float alpha = (old_m == new_m) ? 1.0f : expf(old_m - new_m);
             const float pw = (r_loc < count) ? expf(sc - new_m) : 0.0f;

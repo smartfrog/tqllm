@@ -21,7 +21,8 @@ __device__ __forceinline__ float idx_clamp_h16(float v) {
     return fminf(fmaxf(v, -65504.0f), 65504.0f);
 }
 
-// Positive E8M0 power-of-two scale (2^(e - 127)) to exact FP16 (clamped finite for e > 142).
+// Positive E8M0 power-of-two scale (2^(e - 127)) to exact FP16 for normal ik ranges (clamped to 65504.0h for e > 142;
+// note 6 * 2^(e - 127) exceeds FP16 max above e = 140, far beyond normalized indexer keys).
 __device__ __forceinline__ __half decode_e8m0_pos_h(uint8_t e) {
     uint16_t bits = 0u;
     if (e >= 113u && e <= 142u) {

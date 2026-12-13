@@ -40,7 +40,7 @@ __device__ __forceinline__ int block_excl_scan_256(int flag, int * warp_totals, 
 
 // Exact 4x8-bit MSB radix threshold selection for top-K largest floats in arr[0..N-1] (blockDim.x == 256).
 // Uses warp-aggregated __match_any_sync histogramming, parallel 8-warp descending scan, and exact early-exit
-// when the chosen bin contains exactly the remaining K elements (bitwise identical to running all 4 passes).
+// when the chosen bin contains exactly the remaining K elements (same selected ID set as running all 4 passes).
 // Outputs thresh (sortable u32 of K-th largest) and eq_take (how many ties at thresh to take, lower index first).
 __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t * hist,
                                      uint32_t & thresh_out, int & eq_take_out) {
@@ -67,6 +67,8 @@ __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t *
         __syncthreads();
         const uint32_t pref = s_prefix;
         const uint32_t msk = s_mask;
+        const int rem = s_rem;
+        const int gt = s_gt;  // snapshot shared state before the chosen thread updates it below
         for (int base = 0; base < N; base += 256) {
             const int k = base + tid;
             bool active = false;
@@ -111,10 +113,9 @@ __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t *
         const uint32_t woff = warp > 0 ? s_warp[warp - 1] : 0u;
         const uint32_t incl = woff + scan;
         const uint32_t excl = incl - v;
-        const int rem = s_rem;
         if (excl < uint32_t(rem) && incl >= uint32_t(rem)) {
             const uint32_t pref_new = pref | (uint32_t(b) << shift);
-            const int new_gt = s_gt + int(excl);
+            const int new_gt = gt + int(excl);
             const int new_rem = rem - int(excl);
             s_prefix = pref_new;
             s_mask = msk | (0xFFu << shift);

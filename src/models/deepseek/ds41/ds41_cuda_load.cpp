@@ -111,9 +111,8 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
     initial_host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
-    // Opt into MT=2 grouped matvec for IQ2_XXS (8) and IQ1_S (11) without altering other engines' defaults.
-    tqllm_cuda::set_expert_mt(8, 2);
-    tqllm_cuda::set_expert_mt(11, 2);
+    // Opt into DS41 T=1 vector-dot / MT=2 grouped matvec for IQ2_XXS (8) and IQ1_S (11); RAII restores on destruction.
+    expert_mt_guard.enable();
     auto make_stream = [](auto &owner, const char *what) {
         cudaStream_t st = nullptr;
         ds41_check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), what);
@@ -187,6 +186,23 @@ void Ds41Cuda::TiledExpertsGuard::set(bool on) {
 
 Ds41Cuda::TiledExpertsGuard::~TiledExpertsGuard() {
     if (active) tqllm_cuda::set_tiled_experts(prev);
+}
+
+void Ds41Cuda::ExpertMtGuard::enable() {
+    if (!active) {
+        prev_iq2 = tqllm_cuda::get_expert_mt(8);
+        prev_iq1 = tqllm_cuda::get_expert_mt(11);
+        active = true;
+    }
+    tqllm_cuda::set_expert_mt(8, 2);
+    tqllm_cuda::set_expert_mt(11, 2);
+}
+
+Ds41Cuda::ExpertMtGuard::~ExpertMtGuard() {
+    if (active) {
+        tqllm_cuda::set_expert_mt(8, prev_iq2);
+        tqllm_cuda::set_expert_mt(11, prev_iq1);
+    }
 }
 
 void Ds41Cuda::load_weights(const GgufFile &g) {

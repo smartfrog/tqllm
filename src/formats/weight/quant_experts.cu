@@ -26,6 +26,7 @@ void set_expert_mt(int fmt, int mt) {
     if (mt != 0 && mt != 1 && mt != 2) throw std::invalid_argument("set_expert_mt: mt must be 0, 1, or 2");
     g_expert_mt[fmt] = mt;
 }
+int get_expert_mt(int fmt) { return (fmt >= 0 && fmt < 32) ? g_expert_mt[fmt] : 0; }
 
 // host copy of c_tiled_experts (defined early so k_expert_matvec / k_expert_matvec2 can forward it)
 static bool g_tiled_experts = false;
@@ -39,7 +40,8 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     if (!w || !aux || !x || !y || !ids || rows <= 0 || cols <= 0 ||
         cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec: invalid shape");
-    if (n == 1 && k_iq_vec_matvec(fmt, w, aux, x, y, rows, cols, ids, topk, per_expert_input, g_tiled_experts, stream))
+    if (n == 1 && expert_mt(fmt) == 2 &&
+        k_iq_vec_matvec(fmt, w, aux, x, y, rows, cols, ids, topk, per_expert_input, g_tiled_experts, stream))
         return;
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk));
     const auto * scales = static_cast<const __half2 *>(aux);
@@ -194,7 +196,8 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
     if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || cols <= 0 ||
         cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec2: invalid shape");
-    if (n == 1 && k_iq_vec_matvec2(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, topk, g_tiled_experts, stream))
+    if (n == 1 && expert_mt(fmt) == 2 &&
+        k_iq_vec_matvec2(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, topk, g_tiled_experts, stream))
         return;
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 2u);
     const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
