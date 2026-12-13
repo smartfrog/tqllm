@@ -1311,6 +1311,9 @@ static void run() {
         for (int l = 0; l < layers; ++l) if (s.slots(l) != slots) low += " layer " + std::to_string(l) + " at " + std::to_string(s.slots(l)) + ";";
         require(n == layers && low.empty(), ("regrow after shrink: " + std::to_string(n) + " of " + std::to_string(layers) + " back to the plan;" + low).c_str());
         selected = &s; limit = 2 * budget; compare(1, {2, 1}, true); selected = &cache; limit = budget;
+        const uint64_t gen0 = s.bank_gen(0), gen1 = s.bank_gen(1);
+        s.release_bank(0);
+        require(s.bank_gen(0) > gen0 && s.bank_gen(1) == gen1, "bank_gen increments per-layer without invalidating peer layers");
         std::puts("regrow after shrink_to_free: every bank back at the plan's target PASS");
     }
     {   // decode-time growth after a long prompt (10-28: 3.6 GB of VRAM stayed idle in a 128K decode at 133 slots / layer

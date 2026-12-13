@@ -499,8 +499,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
         ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
     } else {
         if (n_miss > 0) bank->wait_misses();
-        const auto st = bank->stats();
-        const uint64_t sig = (st.bank_builds ^ (st.bank_drops << 32)) | 1ull;
+        const uint64_t sig = bank->bank_gen(local_layer);
         const void *ptrs[6] = {g.p, g.aux, u.p, u.aux, d.p, d.aux};
         const bool need_moe = !dg.moe_hit || dg.moe_sig != sig || !std::equal(ptrs, ptrs + 6, dg.moe_ptrs);
         auto moe_body = [&] {

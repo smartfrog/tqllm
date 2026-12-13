@@ -1059,6 +1059,7 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
         ds41_check(cudaEventCreateWithFlags(&w->meta_ev[b], cudaEventDisableTiming), "creating prefill metadata event");
         ds41_check(cudaEventCreateWithFlags(&w->meta_done[b], cudaEventDisableTiming), "creating prefill metadata done event");
     }
+    ds41_check(cudaEventCreateWithFlags(&w->rows_done, cudaEventDisableTiming), "creating prefill row upload event");
     ds41_check(cudaMallocHost(reinterpret_cast<void **>(&w->pinned_all_ids), size_t(win_cap) * K * sizeof(int)),
                "allocating pinned layer-major routed IDs");
     w->buckets.resize(static_cast<size_t>(E));
@@ -1179,17 +1180,60 @@ void Ds41Cuda::fail_prefill_setup(Ds41PrefillBorrow &borrow) {
 // Refill of lent banks while this rank waits: a failure (out of memory, an unreadable shard) drops the rest of the queue
 // and leaves those experts to their misses; it never fails the token or the split.
 int Ds41Cuda::drip_refill_quietly(size_t budget) {
-    if (!bank || !bank->refill_queued() || !budget) return 0;
+    if (!bank) return 0;
+    if (drip_timing_pending && drip_t0 && drip_t1) {
+        const cudaError_t q = cudaEventQuery(drip_t1.get());
+        if (q == cudaSuccess) {
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, drip_t0.get(), drip_t1.get()) == cudaSuccess && ms > 0.01f && drip_pending_bytes > 0) {
+                const double rate = double(drip_pending_bytes) / (double(ms) * 1000.0);
+                drip_bw_bpus = drip_bw_bpus > 0.0 ? (0.75 * drip_bw_bpus + 0.25 * rate) : rate;
+            }
+            drip_timing_pending = false;
+            drip_pending_bytes = 0;
+        } else if (q != cudaErrorNotReady) {
+            (void)cudaGetLastError();
+            drip_timing_pending = false;
+            drip_pending_bytes = 0;
+        }
+    }
+    if (!bank->refill_queued() || !budget) return 0;
     try {
         const uint64_t bytes_before = bank->stats().pf_copy_bytes;
+        bool started_gpu_timer = false;
+        if (host_tier_enabled_in_bank && bank_miss_stream && !drip_timing_pending) {
+            if (!drip_t0) {
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreate(&ev) == cudaSuccess) drip_t0.reset(ev);
+                else (void)cudaGetLastError();
+            }
+            if (!drip_t1) {
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreate(&ev) == cudaSuccess) drip_t1.reset(ev);
+                else (void)cudaGetLastError();
+            }
+            if (drip_t0 && drip_t1) {
+                if (cudaEventRecord(drip_t0.get(), bank_miss_stream) == cudaSuccess) started_gpu_timer = true;
+                else (void)cudaGetLastError();
+            }
+        }
         const auto t0 = std::chrono::steady_clock::now();
         const int n = bank->drip_refill(budget);
-        if (!host_tier_enabled_in_bank && n > 0) {
-            const double dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-            const uint64_t moved = bank->stats().pf_copy_bytes - bytes_before;
-            if (moved > 0 && dt_us > 10.0) {
-                const double rate = double(moved) / dt_us;
-                drip_bw_bpus = drip_bw_bpus > 0.0 ? (0.75 * drip_bw_bpus + 0.25 * rate) : rate;
+        const uint64_t moved = bank->stats().pf_copy_bytes - bytes_before;
+        if (n > 0 && moved > 0) {
+            if (started_gpu_timer) {
+                if (cudaEventRecord(drip_t1.get(), bank_miss_stream) == cudaSuccess) {
+                    drip_pending_bytes = moved;
+                    drip_timing_pending = true;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            } else if (!host_tier_enabled_in_bank) {
+                const double dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                if (dt_us > 10.0) {
+                    const double rate = double(moved) / dt_us;
+                    drip_bw_bpus = drip_bw_bpus > 0.0 ? (0.75 * drip_bw_bpus + 0.25 * rate) : rate;
+                }
             }
         }
         return n;
@@ -1224,11 +1268,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             std::vector<int64_t> rows(static_cast<size_t>(n));
             for (int t = 0; t < n; ++t) rows[size_t(t)] = int64_t(ids[t]);
             const size_t emb_elems = size_t(n) * H;
-            if (host_rows.size() < emb_elems) host_rows.resize(emb_elems);
-            embedding.gather_f32(rows.data(), size_t(n), host_rows.data(), reference_quant);
-            ds41_check(cudaMemcpyAsync(pf.y, host_rows.data(), emb_elems * sizeof(float),
+            float *emb_buf = pf.ensure_pinned_rows(emb_elems);
+            embedding.gather_f32(rows.data(), size_t(n), emb_buf, reference_quant);
+            ds41_check(cudaMemcpyAsync(pf.y, emb_buf, emb_elems * sizeof(float),
                                       cudaMemcpyHostToDevice, s()), "uploading layer-major embeddings");
-            synchronize();
+            ds41_check(cudaEventRecord(pf.rows_done, s()), "recording layer-major embedding upload");
             ds41_broadcast_embed(pf.y, pf.h, hc, H, n, s());
             ds41_init_pre(pf.pre, hc, n, s());
             lap(Ds41Prof::embed);
@@ -1269,11 +1313,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
                 if (size_t(n) * engram_w <= eff_q && size_t(hc + 1) * H <= eff_q) {
                     const size_t eng_elems = size_t(n) * engram_w;
-                    if (host_rows.size() < eng_elems) host_rows.resize(eng_elems);
-                    engram.gather_f32(layer_hashes, size_t(n) * cols, host_rows.data(), reference_quant);
-                    ds41_check(cudaMemcpyAsync(pf.q, host_rows.data(), eng_elems * sizeof(float),
+                    float *eng_buf = pf.ensure_pinned_rows(eng_elems);
+                    engram.gather_f32(layer_hashes, size_t(n) * cols, eng_buf, reference_quant);
+                    ds41_check(cudaMemcpyAsync(pf.q, eng_buf, eng_elems * sizeof(float),
                                               cudaMemcpyHostToDevice, s()), "uploading layer-major Engram rows");
-                    synchronize();
+                    ds41_check(cudaEventRecord(pf.rows_done, s()), "recording layer-major Engram upload");
                     const int eng_step = int(std::min<size_t>(size_t(n), eff_q / (size_t(hc + 1) * H)));
                     for (int d = 0; d < n; d += eng_step) {
                         const int nd = std::min(eng_step, n - d);
@@ -1283,11 +1327,12 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 } else {
                     for (int d = 0; d < n; d += chunk) {
                         const int nd = std::min(chunk, n - d), count = nd * cols;
-                        engram.gather_f32(layer_hashes + size_t(d) * cols, count, host_rows.data(), reference_quant);
-                        ds41_check(cudaMemcpyAsync(engram_input, host_rows.data(),
-                                                  size_t(count) * cfg.engram_head_dim * sizeof(float),
+                        const size_t elems = size_t(count) * size_t(cfg.engram_head_dim);
+                        float *eng_buf = pf.ensure_pinned_rows(elems);
+                        engram.gather_f32(layer_hashes + size_t(d) * cols, count, eng_buf, reference_quant);
+                        ds41_check(cudaMemcpyAsync(engram_input, eng_buf, elems * sizeof(float),
                                                   cudaMemcpyHostToDevice, s()), "uploading layer-major Engram rows");
-                        synchronize();
+                        ds41_check(cudaEventRecord(pf.rows_done, s()), "recording layer-major Engram upload");
                         project_with_dequant(w.engram.mat, engram_input, engram_output, nd, pre_dq);
                         ds41_engram_apply(pf.h + size_t(d) * hc * H, engram_output, w.engram_gate, hc, H, cfg.rms_eps, nd, s());
                     }
@@ -1509,17 +1554,23 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                          mmq_needs_ds4(gfid) == mmq_needs_ds4(ufid);
                     const int tb_min = mmq_device_tiles_bound(int(total_asg), E, 8);
                     if (all_mmq && tb_min <= pf.tiles_cap) {
-                        const auto st = bank->stats();
-                        const uint64_t sig = st.bank_builds ^ (st.bank_drops << 32);
+                        const uint64_t sig = bank->bank_gen(local_layer);
                         auto &ent = res_slot_cache[size_t(local_layer)];
-                        if (!ent.dev || ent.count != E || ent.sig != sig) {
+                        if (!ent.dev || ent.count != E) {
                             void *p = nullptr;
                             ds41_check(cudaMalloc(&p, size_t(E) * sizeof(int)), "allocating full-bank slot map");
                             ent.dev.reset(p);
                             ent.count = E;
+                            ent.sig = 0;
+                            ent.host_slots.clear();
+                        }
+                        if (ent.sig != sig) {
                             ent.sig = sig;
-                            ds41_check(cudaMemcpyAsync(ent.dev.get(), full_slot_of.data(), size_t(E) * sizeof(int),
-                                                      cudaMemcpyHostToDevice, s()), "uploading full-bank slot map");
+                            if (ent.host_slots != full_slot_of) {
+                                ent.host_slots = full_slot_of;
+                                ds41_check(cudaMemcpyAsync(ent.dev.get(), ent.host_slots.data(), size_t(E) * sizeof(int),
+                                                          cudaMemcpyHostToDevice, s()), "uploading full-bank slot map");
+                            }
                         }
                         const size_t group_ints = size_t(E) * size_t(n);
                         pf.ensure_groups(0, group_ints);

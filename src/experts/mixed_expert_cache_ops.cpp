@@ -497,6 +497,10 @@ size_t MixedExpertCache::device_staging_bytes() const { return state_->device_st
 int MixedExpertCache::experts() const { return state_->experts; }
 int MixedExpertCache::layers() const { return state_->layers; }
 bool MixedExpertCache::bank_ready(int layer) const { return state_->banks.count(layer) != 0; }
+uint64_t MixedExpertCache::bank_gen(int layer) const {
+    const auto & s = *state_;
+    return (layer >= 0 && size_t(layer) < s.layer_gen.size()) ? s.layer_gen[size_t(layer)] : 0;
+}
 MixedExpertCache::BankLayout MixedExpertCache::bank_layout(int layer) const {
     auto & s = *state_;
     if (!s.banks.count(layer)) {  // evicted: the remembered layout, no device pointers
@@ -590,7 +594,9 @@ std::vector<int> MixedExpertCache::evict_until_free(size_t want, int protect) {
         if (victim == s.banks.end()) break;
         for (int id : victim->second->ids) if (id >= 0) ++s.counters.evictions;
         if (s.active == victim->first) s.active = -1;
-        out.push_back(victim->first); ++s.counters.bank_drops; s.banks.erase(victim);
+        out.push_back(victim->first); ++s.counters.bank_drops;
+        victim->second->synced = true;
+        s.banks.erase(victim);
     }
     return out;
 }
@@ -615,7 +621,9 @@ void MixedExpertCache::release_bank(int layer) {
     for (int id : it->second->ids) if (id >= 0) ++s.counters.evictions;
     s.refill_queue.erase(layer);
     if (s.active == layer) s.active = -1;
-    ++s.counters.bank_drops; s.banks.erase(it);
+    ++s.counters.bank_drops;
+    it->second->synced = true;
+    s.banks.erase(it);
 }
 void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); if (s.policy.layers) s.policy.reset(); }
 void MixedExpertCache::add_device_counters(uint64_t hits, uint64_t misses, uint64_t prefetched, uint64_t bytes) {

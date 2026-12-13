@@ -366,9 +366,10 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         repacked.resize(pipeline ? kLoaderLot : early_dma ? 1 : incoming.size());
         if (!pipeline && !early_dma) repack(0, incoming.size());
     }
-    const bool use_adaptive = demand_accounting && s.adaptive_heat && !host_coherent(), restore_policy_on_err = use_adaptive && !temporary_slots && !prefill_lot;
+    const bool use_adaptive = demand_accounting && s.adaptive_heat && !host_coherent();
+    const bool restore_policy_on_err = use_adaptive && !temporary_slots && !prefill_lot && !incoming.empty();
     std::vector<uint8_t> protected_slots; bool use_prob_lru = false; ExpertHeatPolicy::LayerSnapshot policy_snap;
-    if (use_adaptive && !temporary_slots) {
+    if (use_adaptive && !temporary_slots && !incoming.empty()) {
         if (prefill_lot) { if (protect_scan) s.policy.mark_top_slots(layer, bank->ids, bank->ages, std::max(0, bank->cap - ExpertHeatPolicy::scan_slots_for(bank->cap)), protected_slots); }
         else { policy_snap = s.policy.save_layer(layer); s.policy.prepare_decode(layer, bank->cap, bank->ids, bank->ages, missing, protected_slots, use_prob_lru, int(needed.size())); }
     }
@@ -683,7 +684,13 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         const size_t k = size_t(layer) * s.experts + id;
         s.heat[k] = s.heat_of(layer, id) + 1.f; s.heat_at[k] = s.layer_uses[size_t(layer)];
     }
-    if (use_adaptive && !temporary_slots) { if (prefill_lot) s.policy.credit_prefill_lot(layer, needed); else s.policy.credit_decode(layer, needed); }
+    if (use_adaptive && !temporary_slots) {
+        if (prefill_lot) s.policy.credit_prefill_lot(layer, needed);
+        else {
+            if (incoming.empty()) s.policy.decay_layer(layer, ExpertHeatPolicy::kShortDecay, ExpertHeatPolicy::kLongDecay);
+            s.policy.credit_decode(layer, needed);
+        }
+    }
     if (!same_layer_hit) std::fill(bank->in_use.begin(), bank->in_use.end(), 0);
     for (int id : needed) bank->in_use[size_t(s.where[id])] = 1;
     bank->touched = ++s.clock; s.active = layer; return physical;

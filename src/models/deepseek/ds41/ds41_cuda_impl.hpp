@@ -91,6 +91,9 @@ struct Ds41PrefillWork {
     cudaEvent_t meta_ev[2]{};
     cudaEvent_t meta_done[2]{};
     int *pinned_all_ids = nullptr;
+    float *pinned_rows = nullptr;
+    size_t pinned_rows_cap = 0;
+    cudaEvent_t rows_done = nullptr;
 
     float *h = nullptr, *pre = nullptr, *post = nullptr, *comb = nullptr, *y = nullptr, *weights = nullptr;
     float *qr = nullptr, *kv = nullptr, *mix = nullptr, *route_scores = nullptr, *iw = nullptr;
@@ -138,9 +141,23 @@ struct Ds41PrefillWork {
         }
         return h_meta[buf];
     }
+    float *ensure_pinned_rows(size_t need) {
+        if (rows_done) ds41_check(cudaEventSynchronize(rows_done), "waiting for prefill row upload");
+        if (need > pinned_rows_cap) {
+            if (pinned_rows) cudaFreeHost(pinned_rows);
+            pinned_rows = nullptr;
+            pinned_rows_cap = 0;
+            ds41_check(cudaMallocHost(reinterpret_cast<void **>(&pinned_rows), need * sizeof(float)),
+                       "allocating pinned prefill row buffer");
+            pinned_rows_cap = need;
+        }
+        return pinned_rows;
+    }
     ~Ds41PrefillWork() {
         if (stream) cudaStreamSynchronize(stream);
         if (miss_stream) cudaStreamSynchronize(miss_stream);
+        if (rows_done) cudaEventDestroy(rows_done);
+        if (pinned_rows) cudaFreeHost(pinned_rows);
         if (pinned_all_ids) cudaFreeHost(pinned_all_ids);
         for (int b = 0; b < 2; ++b) {
             if (meta_done[b]) cudaEventDestroy(meta_done[b]);
@@ -161,6 +178,7 @@ struct Ds41PrefillBorrow {
 struct Ds41ResSlotCache {
     uint64_t sig = 0;
     Ds41Allocation dev;
+    std::vector<int> host_slots;
     int count = 0;
 };
 
@@ -232,6 +250,8 @@ struct Ds41Cuda final : Engine {
     size_t max_layer_slot_bytes = 0;
     double last_relay_wait_us = 0.0;  // EMA of peer relay wait window during decode (us)
     double drip_bw_bpus = 0.0;        // EMA of refill bandwidth (bytes/us)
+    uint64_t drip_pending_bytes = 0;
+    bool drip_timing_pending = false;
     bool force_borrow = false;  // tests (ds41_force_prefill_borrow)
     std::function<void()> first_token_hook;  // set_first_token_hook: streams the first token before the bank refill
     std::exception_ptr deferred_hook_error;  // generate_spec: raised once every rank has run the whole generation
@@ -275,7 +295,7 @@ struct Ds41Cuda final : Engine {
     } expert_mt_guard;
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, drip_t0, drip_t1;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     struct DecodeLayerGraphs {
         GraphExec pre[2];

@@ -49,6 +49,7 @@ struct MixedExpertCache::State {
     struct Allocation { void * p; size_t bytes; };
     struct Bank {
         State & owner;
+        int layer;
         std::vector<Allocation> memory;
         std::array<Mat, 3> matrices{};
         std::array<uint32_t, 3> types{};
@@ -59,12 +60,22 @@ struct MixedExpertCache::State {
         uint64_t touched = 0;
         cudaEvent_t ready = nullptr; bool pending = false;
         cudaEvent_t released = nullptr, prev_released = nullptr; bool used = false, prev_used = false;
+        bool synced = false;
         std::vector<uint8_t> speculative, inflight, dripping, in_use;  // prefetch / drip / last-compute slot masks
         std::vector<uint64_t> pf_age;      // clock of the slot's last prefetch fill (TQFN_VALUE_VICTIM)
-        Bank(State & s, int c) : owner(s), cap(c), ids(c, -1), ages(c), speculative(c, 0), inflight(c, 0), dripping(c, 0), in_use(c, 0), pf_age(c, 0) {}
-        ~Bank() { if (ready) cudaEventDestroy(ready); if (released) cudaEventDestroy(released); if (prev_released) cudaEventDestroy(prev_released); owner.free(memory); }
+        Bank(State & s, int l, int c) : owner(s), layer(l), cap(c), ids(c, -1), ages(c), speculative(c, 0), inflight(c, 0), dripping(c, 0), in_use(c, 0), pf_age(c, 0) {
+            if (layer >= 0 && size_t(layer) < owner.layer_gen.size()) ++owner.layer_gen[size_t(layer)];
+        }
+        ~Bank() {
+            if (ready) cudaEventDestroy(ready);
+            if (released) cudaEventDestroy(released);
+            if (prev_released) cudaEventDestroy(prev_released);
+            if (layer >= 0 && size_t(layer) < owner.layer_gen.size()) ++owner.layer_gen[size_t(layer)];
+            owner.free(memory, synced);
+        }
     };
     int layers, experts, hidden, ff, capacity, active = -1;
+    std::vector<uint64_t> layer_gen;
     std::vector<int> layer_cap;  // per-layer slots (TQFN_LAYER_SLOTS); empty: capacity for every layer
     int cap_of(int layer) const { return layer_cap.empty() ? capacity : layer_cap[size_t(layer)]; }
     // Two slot tiers (set_layer_tiers): a layer's bank is built at its target when the free memory holds it, else at the
@@ -300,6 +311,7 @@ struct MixedExpertCache::State {
         if (own_miss) cudaStreamDestroy(own_miss);
         if (drip_done) cudaEventDestroy(drip_done);
         if (drip) cudaStreamDestroy(drip);
+        for (auto & [l, b] : banks) b->synced = true;
         banks.clear();
         if (staging_join) cudaEventDestroy(staging_join);
         if (staging_ready) cudaEventDestroy(staging_ready);
@@ -316,6 +328,7 @@ struct MixedExpertCache::State {
             uint64_t(l) * e > std::numeric_limits<size_t>::max() / sizeof(uint64_t))
             throw std::invalid_argument("mixed cache: invalid dimensions or source");
         frequency.resize(size_t(l) * e); heat.assign(size_t(l) * e, 0.f); heat_at.assign(size_t(l) * e, 0u); layer_uses.assign(size_t(l), 0u);
+        layer_gen.assign(size_t(l), 1u);
         heat_pow[0] = 1.f; for (size_t k = 1; k < heat_pow.size(); ++k) heat_pow[k] = heat_pow[k - 1] * kHeatDecay;
         mark.assign(size_t(e), 0u); where.assign(size_t(e), -1);
         {
@@ -384,8 +397,8 @@ struct MixedExpertCache::State {
         }
         tier->unpin_all();
     }
-    void free(std::vector<Allocation> & memory) {
-        cudaDeviceSynchronize();  // a miss or prefetch copy may still write the bank, not only the compute stream
+    void free(std::vector<Allocation> & memory, bool already_synced = false) {
+        if (!already_synced) cudaDeviceSynchronize();  // a miss or prefetch copy may still write the bank, not only the compute stream
         for (const auto & a : memory) { cudaFree(a.p); live -= a.bytes; }
         memory.clear(); counters.device_bytes = live;
     }
@@ -503,11 +516,12 @@ struct MixedExpertCache::State {
         checked(cudaStreamSynchronize(stream));
         bank->touched = old.touched;
         ++counters.bank_drops; ++counters.bank_builds;
+        old.synced = true;
         it->second = std::move(bank);  // the old bank's memory is freed here
         return true;
     }
     std::unique_ptr<Bank> create(int layer, const std::array<ExpertPayload, 3> & sample, int capacity) {
-        auto bank = std::make_unique<Bank>(*this, capacity);
+        auto bank = std::make_unique<Bank>(*this, layer, capacity);
         // a layer whose bank existed before: its per-slot layout is known, so the bank is just device memory at any slot
         // count (no zero payload repacked on the CPU and uploaded: a slot tier refill at a new size took 4.8 s instead of
         // 0.76 s); every slot starts empty and is written before it is read

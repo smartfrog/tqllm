@@ -205,6 +205,7 @@ public:
     int shrink_to_free(size_t need, int floor_slots, bool preserve_full = false);  // gives back slots until need bytes are free; banks rebuilt with their most-used experts
     int experts() const; int layers() const;
     bool bank_ready(int layer) const;
+    uint64_t bank_gen(int layer) const;
     bool has_layout(int layer) const;  // a bank existed once: bank_layout / bank_mat answer without one (no device pointers)
     // Frees least-recently-used banks (never `protect`) until `want` bytes of device memory are free, after all queued work.
     // Returns the evicted layers; prepare() recreates a bank on its next use.
