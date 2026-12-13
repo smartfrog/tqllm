@@ -3,6 +3,8 @@
 // so non-MTP shards of a full checkpoint folder are never read.
 #include "hf_arch.hpp"
 
+#include <climits>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,14 +18,20 @@ void hf_map_ds41_dspark(const HfFolder & h, GgufFile & f) {
         const Json * v = h.config().get(k);
         return (v && (v->kind == Json::Number || v->kind == Json::Bool)) ? v->num : fallback;
     };
+    auto checked_int = [](double v, const char * name, int lo, int hi) {
+        if (!std::isfinite(v) || std::floor(v) != v || v < double(lo) || v > double(hi))
+            throw std::runtime_error(std::string("hf: DeepSeek-V4.1 DSpark invalid ") + name);
+        return int(v);
+    };
 
-    const int L = int(opt("num_nextn_predict_layers", 0));
-    if (L <= 0) throw std::runtime_error("hf: DeepSeek-V4.1 config has no num_nextn_predict_layers");
-    const int H = int(h.num("hidden_size"));
-    const int E = int(h.num("dspark_n_routed_experts"));
-    const int o_groups = int(h.num("o_groups"));
-    const int markov_rank = int(h.num("dspark_markov_rank"));
+    const int L = checked_int(opt("num_nextn_predict_layers", 0), "num_nextn_predict_layers", 1, 64);
+    const int H = checked_int(h.num("hidden_size"), "hidden_size", 1, 131072);
+    const int E = checked_int(h.num("dspark_n_routed_experts"), "dspark_n_routed_experts", 1, 1024);
+    const int o_groups = checked_int(h.num("o_groups"), "o_groups", 1, 256);
+    const int markov_rank = checked_int(h.num("dspark_markov_rank"), "dspark_markov_rank", 1, 65536);
     const double swiglu_lim = opt("swiglu_limit", 10.0);
+    if (!std::isfinite(swiglu_lim) || swiglu_lim <= 0.0)
+        throw std::runtime_error("hf: DeepSeek-V4.1 DSpark invalid swiglu_limit");
 
     f.kv["general.architecture"].str = "dflash";
     f.kv["general.name"].str = "DeepSeek-V4.1 DSpark draft";

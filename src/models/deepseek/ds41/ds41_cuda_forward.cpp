@@ -928,7 +928,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             ds41_check(cudaEventRecord(pos_ev.get(), s()), "recording decode position upload");
             pos_ev_pending = true;
         }
-        const int dspark_keep = (dspark && !capture) ? std::min(n, dspark->max_ctx_batch()) : 0;
+        const int dspark_keep = (dspark && !capture) ? std::min(n, dspark->ring_cap()) : 0;
         const int dspark_off = n - dspark_keep;
         for (int l = lo; l < hi; ++l) {
             gate.check();
@@ -959,8 +959,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                 sublayer(w.ffn, [&] { moe(w, l, pos, n, is_prefill, n == 1 ? expert_input : nullptr); });
                 lap(Ds41Prof::expert);
             }
-            if (dspark_keep > 0 && dspark->tap_index(l) >= 0)
-                dspark->capture_tap(l, h, pre, dspark_off, dspark_keep);
+            if (dspark_keep > 0) dspark->capture_tap(l, h, pre, dspark_off, dspark_keep);
             if (capture && l + 1 < cfg.n_layer) {
                 ds41_hc_pre(h, pre, x, hc, H, 1, s());
                 ds41_check(cudaMemcpyAsync(capture + size_t(l) * H, x, H * sizeof(float), cudaMemcpyDeviceToHost, s()),
@@ -1827,8 +1826,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 
             // Apply FFN mHC residual post across sub-chunks.
             hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);
-            if (dspark_keep_n > 0 && dspark->tap_index(l) >= 0)
-                dspark->capture_tap(l, pf.h, pf.pre, dspark_keep_off, dspark_keep_n);
+            if (dspark_keep_n > 0) dspark->capture_tap(l, pf.h, pf.pre, dspark_keep_off, dspark_keep_n);
             lap(Ds41Prof::expert);
             if ((!tp || tp->rank() == 0) && prefill_observer) {
                 const uint32_t layer_done = uint32_t(wpos) + uint32_t(uint64_t(n) * uint64_t(l - lo + 1) / uint64_t(cfg.n_layer));

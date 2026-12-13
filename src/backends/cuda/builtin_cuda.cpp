@@ -95,6 +95,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     {
         std::vector<uint64_t> cost; uint64_t fixed = 0;
         std::function<bool(uint32_t)> clean_cut;
+        int max_last_cut = -1;
         const size_t fr = device_free_bytes();
         if (ds) {
             ds_cfg = ds41_parse_config(*ds);
@@ -117,6 +118,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
             const uint64_t dspark_bytes = all_init.back().dspark_bytes;
             const int min_tap = int(all_init.back().min_tap);
+            max_last_cut = min_tap;
             uint64_t total_budget = 0;
             uint64_t min_host_avail = my_host_avail;
             for (const auto &r : all_init) {
@@ -126,13 +128,13 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
             cost = ds41_split_costs(*ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
             if (!cost.empty()) cost.back() += head_bytes + dspark_bytes;
-            clean_cut = [&](uint32_t cut) {
+            clean_cut = [&ds_cfg, min_tap](uint32_t cut) {
                 return ds41_cut(ds_cfg, int(cut)).clean() && (min_tap < 0 || int(cut) <= min_tap);
             };
         } else {
             qwen35_split_costs(m, c, slots, o, cost, fixed);
         }
-        const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at, {}, clean_cut);
+        const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at, {}, clean_cut, max_last_cut);
         o.split_at = range_bounds(ranges);
         ds_range = ranges[o.tp_rank];
     }

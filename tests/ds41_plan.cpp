@@ -1,6 +1,7 @@
 // Pure CPU tests for DeepSeek-V4.1 VRAM budget, bank borrowing, and hot-preserving prefill lot planning.
 #include "ds41_plan.hpp"
 #include "expert_heat_policy.hpp"
+#include "layer_split.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -810,6 +811,27 @@ void test_adaptive_heat_policy() {
         p5.credit_decode(0, {20}, 0.2f);
         check(std::fabs((p5.short_h[20] - h20_before) - 0.2f) < 1e-6f,
               "credit_decode(weight=1/n) applies fractional credit cleanly");
+    }
+    // 9l. Automatic split last-rank tap bound (clamp_last_bound + prefer_clean_cuts when initial cut > min_tap + 2).
+    {
+        const std::vector<uint64_t> cost(40, 100);
+        const std::vector<uint64_t> budget = {3200, 1000};
+        const std::vector<uint64_t> cap = {0, 0};
+        auto bounds = bounds_by_budget(cost, budget, cap);
+        check(bounds.size() == 1 && bounds[0] > 26, "unconstrained split places cut > min_tap + 2");
+        clamp_last_bound(bounds, 24);
+        prefer_clean_cuts(bounds, cost, budget, cap, [](uint32_t cut) { return cut <= 24 && (cut % 2 == 0); });
+        check(bounds[0] <= 24, "clamp_last_bound enforces hard upper bound <= min_tap even when > min_tap + 2");
+
+        // Multi-rank strict ordering when clamping pulls earlier boundaries down.
+        std::vector<uint32_t> b3 = {25, 30};
+        clamp_last_bound(b3, 24);
+        check(b3[0] == 23 && b3[1] == 24, "clamp_last_bound preserves strict ordering on 3+ ranks");
+
+        bool threw = false;
+        std::vector<uint32_t> b_bad = {2};
+        try { clamp_last_bound(b_bad, 0); } catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "clamp_last_bound rejects impossible min_tap < world - 1");
     }
 }
 }  // namespace

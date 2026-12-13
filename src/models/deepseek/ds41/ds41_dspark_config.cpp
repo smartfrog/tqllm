@@ -4,12 +4,26 @@
 #include "hf_folder.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 
 namespace tqllm {
 namespace {
+
+int checked_int(double v, const char * name, int lo = INT_MIN, int hi = INT_MAX) {
+    if (!std::isfinite(v) || std::floor(v) != v || v < double(lo) || v > double(hi))
+        throw std::runtime_error(std::string("deepseek41 dspark: invalid integer metadata ") + name);
+    return int(v);
+}
+
+float checked_float(double v, const char * name, bool positive) {
+    if (!std::isfinite(v) || (positive && v <= 0.0) || !std::isfinite(float(v)) || (positive && float(v) <= 0.0f))
+        throw std::runtime_error(std::string("deepseek41 dspark: invalid float metadata ") + name);
+    return float(v);
+}
 
 void require_tensor_shape(const GgufFile & g, const std::string & name, std::initializer_list<uint64_t> dims) {
     const auto it = g.tensors.find(name);
@@ -35,65 +49,73 @@ Ds41DsparkSplitInfo ds41_dspark_split_info(const std::string & path) {
     const GgufFile g = ds41_open_dspark(path);
     Ds41DsparkSplitInfo info;
     size_t total = 0;
+    constexpr size_t kHeadroom = size_t(192) << 20;
     for (const auto & [name, t] : g.tensors) {
         (void)name;
+        if (t.bytes > std::numeric_limits<size_t>::max() - kHeadroom - total)
+            throw std::runtime_error("deepseek41 dspark: tensor byte size overflow");
         total += size_t(t.bytes);
     }
     // Headroom for context KV rings, block scratch, and alignment padding.
-    info.vram_bytes = total + (size_t(192) << 20);
+    info.vram_bytes = total + kHeadroom;
     const auto tl_it = g.kv.find("dflash.target_layers");
     if (tl_it != g.kv.end() && !tl_it->second.arr.empty()) {
-        int mn = int(tl_it->second.arr.front());
-        for (double v : tl_it->second.arr) mn = std::min(mn, int(v));
+        int mn = checked_int(tl_it->second.arr.front(), "dflash.target_layers", 0, INT_MAX);
+        for (double v : tl_it->second.arr)
+            mn = std::min(mn, checked_int(v, "dflash.target_layers", 0, INT_MAX));
         info.min_target_layer = mn;
     }
     return info;
-}
-
-size_t ds41_dspark_estimate_bytes(const std::string & path) {
-    return ds41_dspark_split_info(path).vram_bytes;
 }
 
 Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config & target) {
     const std::string arch = g.str("general.architecture");
     if (arch != "dflash")
         throw std::runtime_error("deepseek41 dspark: expected general.architecture == 'dflash', got '" + arch + "'");
-    auto req_i = [&](const char * k) {
+    auto req_i = [&](const char * k, int lo = 1, int hi = INT_MAX) {
         if (!g.has(k)) throw std::runtime_error(std::string("deepseek41 dspark: missing metadata key ") + k);
-        return int(g.num(k));
+        return checked_int(g.num(k), k, lo, hi);
     };
-    auto req_f = [&](const char * k) {
+    auto opt_i = [&](const char * k, int fallback, int lo, int hi) {
+        return g.has(k) ? checked_int(g.num(k), k, lo, hi) : fallback;
+    };
+    auto req_f = [&](const char * k, bool positive = true) {
         if (!g.has(k)) throw std::runtime_error(std::string("deepseek41 dspark: missing metadata key ") + k);
-        return float(g.num(k));
+        return checked_float(g.num(k), k, positive);
+    };
+    auto opt_f = [&](const char * k, float fallback, bool positive = true) {
+        return g.has(k) ? checked_float(g.num(k), k, positive) : fallback;
     };
 
+    const int max_win = INT_MAX - std::max(kDs41VerifyMax + 16, kDs41PrefixSlack);
     Ds41DsparkConfig c;
-    c.n_layer = req_i("dflash.block_count");
-    c.hidden = req_i("dflash.embedding_length");
-    c.ff_exp = g.has("dflash.expert_feed_forward_length") ? int(g.num("dflash.expert_feed_forward_length"))
-                                                          : req_i("dflash.feed_forward_length");
-    c.n_heads = req_i("dflash.attention.head_count");
-    c.head_dim = req_i("dflash.attention.key_length");
-    c.rope_dim = req_i("dflash.rope.dimension_count");
-    c.q_lora_rank = req_i("dflash.attention.q_lora_rank");
-    c.o_groups = req_i("dflash.attention.output_group_count");
-    c.o_lora_rank = req_i("dflash.attention.output_lora_rank");
-    c.sliding_window = req_i("dflash.attention.sliding_window");
-    c.rope_theta = req_f("dflash.rope.freq_base");
-    c.rms_eps = req_f("dflash.attention.layer_norm_rms_epsilon");
+    c.n_layer = req_i("dflash.block_count", 1, 64);
+    c.hidden = req_i("dflash.embedding_length", 1, INT_MAX);
+    c.ff_exp = g.has("dflash.expert_feed_forward_length")
+                   ? req_i("dflash.expert_feed_forward_length", 1, INT_MAX)
+                   : req_i("dflash.feed_forward_length", 1, INT_MAX);
+    c.n_heads = req_i("dflash.attention.head_count", 1, INT_MAX);
+    c.head_dim = req_i("dflash.attention.key_length", 1, INT_MAX);
+    c.rope_dim = req_i("dflash.rope.dimension_count", 0, c.head_dim);
+    c.q_lora_rank = req_i("dflash.attention.q_lora_rank", 1, INT_MAX);
+    c.o_groups = req_i("dflash.attention.output_group_count", 1, INT_MAX);
+    c.o_lora_rank = req_i("dflash.attention.output_lora_rank", 1, INT_MAX);
+    c.sliding_window = req_i("dflash.attention.sliding_window", 1, max_win);
+    c.rope_theta = req_f("dflash.rope.freq_base", true);
+    c.rms_eps = req_f("dflash.attention.layer_norm_rms_epsilon", true);
 
-    c.hc_mult = int(g.num("dflash.hyper_connection.count", 4));
-    c.hc_sinkhorn_iters = int(g.num("dflash.hyper_connection.sinkhorn_iterations", 20));
-    c.hc_eps = float(g.num("dflash.hyper_connection.epsilon", 1e-6));
+    c.hc_mult = opt_i("dflash.hyper_connection.count", 4, 1, 16);
+    c.hc_sinkhorn_iters = opt_i("dflash.hyper_connection.sinkhorn_iterations", 20, 1, 256);
+    c.hc_eps = opt_f("dflash.hyper_connection.epsilon", 1e-6f, true);
     c.hc_single_pass = g.num("dflash.hyper_connection.single_pass", 1.0) != 0.0;
 
-    c.n_experts = req_i("dflash.expert_count");
-    c.n_experts_used = req_i("dflash.expert_used_count");
-    c.n_expert_shared = int(g.num("dflash.expert_shared_count", 1));
-    c.expert_weights_scale = float(g.num("dflash.expert_weights_scale", 1.5));
+    c.n_experts = req_i("dflash.expert_count", 1, 1024);
+    c.n_experts_used = req_i("dflash.expert_used_count", 1, std::min(64, c.n_experts));
+    c.n_expert_shared = opt_i("dflash.expert_shared_count", 1, 0, 64);
+    c.expert_weights_scale = opt_f("dflash.expert_weights_scale", 1.5f, true);
     c.expert_weights_norm = g.num("dflash.expert_weights_norm", 1.0) != 0.0;
 
-    c.block_size = req_i("dflash.block_size");
+    c.block_size = req_i("dflash.block_size", 2, kDs41VerifyMax - 1);
     const double mask_d = g.num("tokenizer.ggml.mask_token_id", 128799);
     if (!std::isfinite(mask_d) || mask_d < 0.0 || mask_d > double(UINT32_MAX) || std::floor(mask_d) != mask_d)
         throw std::runtime_error("deepseek41 dspark: invalid mask_token_id");
@@ -101,14 +123,19 @@ Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config &
     c.sample_from_anchor = g.num("dflash.sample_from_anchor", 1.0) != 0.0;
     c.has_confidence_head = g.num("dflash.has_confidence_head", 0.0) != 0.0 && g.tensors.count("conf_proj.weight") != 0;
 
+    if (target.n_layer <= 0)
+        throw std::runtime_error("deepseek41 dspark: invalid target layer count");
     const auto tl_it = g.kv.find("dflash.target_layers");
     if (tl_it == g.kv.end() || tl_it->second.arr.empty())
         throw std::runtime_error("deepseek41 dspark: missing dflash.target_layers");
     c.target_layers.reserve(tl_it->second.arr.size());
-    for (double v : tl_it->second.arr) {
-        if (!std::isfinite(v) || v < 0.0 || v > double(target.n_layer) || std::floor(v) != v)
-            throw std::runtime_error("deepseek41 dspark: invalid target_layer value");
-        c.target_layers.push_back(int(v));
+    for (double v : tl_it->second.arr)
+        c.target_layers.push_back(checked_int(v, "dflash.target_layers", 0, target.n_layer - 1));
+    {
+        auto sorted_tl = c.target_layers;
+        std::sort(sorted_tl.begin(), sorted_tl.end());
+        if (std::adjacent_find(sorted_tl.begin(), sorted_tl.end()) != sorted_tl.end())
+            throw std::runtime_error("deepseek41 dspark: duplicate target_layers");
     }
 
     auto clamp_vec = [&](const char * k) {
@@ -116,7 +143,7 @@ Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config &
         if (it != g.kv.end() && int(it->second.arr.size()) == c.n_layer) {
             std::vector<float> out;
             out.reserve(it->second.arr.size());
-            for (double v : it->second.arr) out.push_back(float(v));
+            for (double v : it->second.arr) out.push_back(checked_float(v, k, true));
             return out;
         }
         return std::vector<float>(size_t(c.n_layer), 10.0f);
@@ -125,31 +152,27 @@ Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config &
     c.swiglu_clamp_shexp = clamp_vec("dflash.swiglu_clamp_shexp");
 
     const auto mw1 = g.tensors.find("markov_w1.weight");
-    if (mw1 == g.tensors.end() || mw1->second.ne.size() != 2)
+    if (mw1 == g.tensors.end() || mw1->second.ne.size() != 2 ||
+        mw1->second.ne[0] == 0 || mw1->second.ne[0] > uint64_t(INT_MAX) ||
+        mw1->second.ne[1] == 0 || mw1->second.ne[1] > uint64_t(INT_MAX))
         throw std::runtime_error("deepseek41 dspark: missing or invalid markov_w1.weight");
     c.markov_rank = int(mw1->second.ne[0]);
     c.vocab = int(mw1->second.ne[1]);
 
-    if (c.n_layer <= 0 || c.block_size < 2 || c.block_size > kDs41VerifyMax - 1)
-        throw std::runtime_error("deepseek41 dspark: unsupported block_count or block_size");
     if (c.hidden != target.hidden || c.vocab != target.vocab || c.n_heads != target.n_heads ||
         c.head_dim != target.head_dim || c.rope_dim != target.rope_dim || c.o_groups != target.o_groups ||
         c.o_lora_rank != target.o_lora_rank || c.hc_mult != target.hc_mult)
         throw std::runtime_error("deepseek41 dspark: geometry does not match target DeepSeek-V4.1 model");
     if (c.noise_token_id >= uint32_t(c.vocab))
         throw std::runtime_error("deepseek41 dspark: mask_token_id out of vocab range");
-    if (c.n_experts <= 0 || c.n_experts_used <= 0 || c.n_experts_used > c.n_experts || c.sliding_window <= 0)
-        throw std::runtime_error("deepseek41 dspark: invalid expert or sliding_window configuration");
-    for (int tl_id : c.target_layers) {
-        if (tl_id < 0 || tl_id >= target.n_layer)
-            throw std::runtime_error("deepseek41 dspark: target_layer out of range");
-    }
-    {
-        auto sorted_tl = c.target_layers;
-        std::sort(sorted_tl.begin(), sorted_tl.end());
-        if (std::adjacent_find(sorted_tl.begin(), sorted_tl.end()) != sorted_tl.end())
-            throw std::runtime_error("deepseek41 dspark: duplicate target_layers");
-    }
+    if (int64_t(c.n_heads) * int64_t(c.head_dim) > INT_MAX ||
+        (int64_t(c.n_heads) * int64_t(c.head_dim)) % int64_t(c.o_groups) != 0 ||
+        int64_t(c.o_groups) * int64_t(c.o_lora_rank) > INT_MAX ||
+        int64_t(c.ff_exp) * int64_t(c.n_experts) > INT_MAX ||
+        int64_t(c.hidden) * int64_t(c.n_experts) > INT_MAX ||
+        int64_t(c.ff_exp) * int64_t(std::max(1, c.n_expert_shared)) > INT_MAX ||
+        int64_t(c.target_layers.size()) * int64_t(c.hidden) > INT_MAX)
+        throw std::runtime_error("deepseek41 dspark: tensor dimension exceeds 32-bit kernel bounds");
     return c;
 }
 

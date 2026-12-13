@@ -29,7 +29,6 @@ namespace tqllm {
 inline constexpr int kDs41Chunk = kDs41PlanChunk;
 inline constexpr int kDs41IndexGroup = 16;
 inline constexpr int kDs41BatchAssign = kDs41PlanBatchAssign;
-inline constexpr int kDs41PrefixSlack = 1024;
 
 void ds41_check(cudaError_t status, const char *what);
 
@@ -182,6 +181,11 @@ struct Ds41PrefillSession {
 
 class Ds41Dspark;
 
+// Shared dense tensor loaders used by both Ds41Cuda and Ds41Dspark (AGENTS.md rule 15).
+const float *ds41_load_vec_f32(const GgufFile &g, const std::string &name, const Upload &put);
+Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int groups, bool allow_tile_dense,
+                            const Upload &put, cudaStream_t stream, const char *err_prefix);
+
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
@@ -272,8 +276,8 @@ struct Ds41Cuda final : Engine {
     bool any_partial_experts = false;
     int dspark_max_slots = 0;
     float dspark_conf_env = -1.0f;
-    float dspark_conf_thresh = 0.0f;
     bool dspark_probe_log = false;
+    void apply_dspark_conf(bool any_partial, bool log_threshold);
     SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
     struct VerifyPending {
         bool active = false;

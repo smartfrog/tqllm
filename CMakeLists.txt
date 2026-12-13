@@ -434,7 +434,8 @@ if(TQLLM_CUDA)
     src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_kernels.cu
     src/models/deepseek/ds41/ds41_attn.cu src/models/deepseek/ds41/ds41_attn_mqa.cu
     src/models/deepseek/ds41/ds41_attn_mqa_tc.cu src/models/deepseek/ds41/ds41_idx_tc.cu
-    src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_kernels.cu)
+    src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_attn.cu
+    src/models/deepseek/ds41/ds41_dspark_kernels.cu)
   if(BUILD_TESTING)
     add_executable(test-ds41-cuda tests/ds41_cuda.cpp tests/ds41_cuda_kernels.cpp)
     target_link_libraries(test-ds41-cuda PRIVATE tqllm CUDA::cudart)

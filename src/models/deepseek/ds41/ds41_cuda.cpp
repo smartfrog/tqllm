@@ -895,7 +895,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
             moe(w, l, pos, n, /*is_prefill=*/false, expert_input);
             if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
             ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
-            if (dspark && dspark->tap_index(l) >= 0) dspark->capture_tap(l, h, pre, 0, n);
+            if (dspark) dspark->capture_tap(l, h, pre, 0, n);
             lap(Ds41Prof::expert);
         }
         if (dspark) dspark->ingest_context(pos, n);

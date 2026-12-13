@@ -1465,7 +1465,7 @@ void test_dspark_kernels() {
     }
 
     // 5) MXFP4 grouped expert_matvec{,2} and expert_matvec_dedup{,2} vs CPU dequantize_host_rows + double reference.
-    {
+    if (tqllm::has_mma_m16n8()) {
         const auto * fmt = tqllm::weight_format(tqllm::GGML_MXFP4);
         if (!fmt) throw std::runtime_error("MXFP4 weight_format missing");
         if (tqllm::expert_weight_format(tqllm::GGML_MXFP4) != nullptr)
@@ -1504,6 +1504,8 @@ void test_dspark_kernels() {
         try {
             const tqllm::Mat ma = fmt->load(raw_a, total_rows, cols, upload_fn, nullptr);
             const tqllm::Mat mb = fmt->load(raw_b, total_rows, cols, upload_fn, nullptr);
+            if (!fmt->can_expert_matvec2(ma, mb, rows))
+                throw std::runtime_error("MXFP4 can_expert_matvec2 must accept matching matrices");
 
             // Guard checks: matvec_ld rejects ldy < rows; expert_matvec{,2} rejects n * topk > 65535.
             {

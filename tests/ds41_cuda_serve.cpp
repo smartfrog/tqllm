@@ -1033,7 +1033,7 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
     std::vector<uint32_t> prompt(260);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 7 + (i / 11) * 3 + 1) % V);
 
-    // 0) Explicit --draft-max 7 raises SuffixCopy above default_suffix_draft (6) cleanly (M1).
+    // 0) Explicit --draft-max 7 raises step-1 SuffixCopy count above default_suffix_draft (6) cleanly (M1 / Astra #9).
     {
         const uint32_t A = 1 % V, B = 2 % V, C = 3 % V, D = 4 % V;
         std::vector<uint32_t> rep;
@@ -1045,17 +1045,31 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
             }
         }
         rep.push_back(A); rep.push_back(B); rep.push_back(C); rep.push_back(D);
-        const uint32_t rep_ctx = std::max<uint32_t>(ctx, uint32_t(rep.size() + 16));
+        const uint32_t rep_ctx = std::max<uint32_t>(ctx, uint32_t(rep.size() + 24));
         auto eng = make_ds41_engine(g, cfg, rep_ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true, 0, "");
         eng->set_ignore_eos(true);
-        uint64_t st_off[5] = {}, st_7[5] = {};
-        const auto t_off = eng->generate_spec(rep, 8, -1, st_off);
+        auto step1_drafts = [&](int drafts) {
+            eng->spec_abort(0);
+            eng->spec_prefill_begin(rep, 12, drafts);
+            while (eng->spec_prefill_step()) {}
+            (void) eng->spec_advance();
+            uint64_t st[5] = {};
+            (void) eng->spec_finish(st);
+            return st[1];
+        };
+        const uint64_t step1_def = step1_drafts(0);
+        const uint64_t step1_7 = step1_drafts(7);
+        check(step1_def == 6 && step1_7 == 7,
+              "SuffixCopy step-1 draft count is 6 by default and 7 with explicit --draft-max 7");
         eng->spec_abort(0);
-        const auto t_7 = eng->generate_spec(rep, 8, 7, st_7);
-        check(st_7[1] >= 7 && t_7 == t_off, "SuffixCopy honours explicit --draft-max 7 above default 6");
+        uint64_t st_off[5] = {}, st_7[5] = {};
+        const auto t_off = eng->generate_spec(rep, 12, -1, st_off);
+        eng->spec_abort(0);
+        const auto t_7 = eng->generate_spec(rep, 12, 7, st_7);
+        check(st_7[1] >= 7 && t_7 == t_off, "SuffixCopy --draft-max 7 matches baseline token-for-token");
     }
 
-    // 0b) Direct Ds41Dspark determinism & rollback invariance (H1b): draft after ingest+rewind == cold prefill draft.
+    // 0b) Direct Ds41Dspark determinism, ring-wrap & rollback invariance (H1b / Astra #10).
     {
         const GgufFile dg = ds41_open_dspark(dspark_path);
         const Ds41DsparkConfig dcfg = ds41_parse_dspark_config(dg, cfg);
@@ -1077,9 +1091,10 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
         const Mat lm_head{d_head, GGML_F32, cfg.vocab, cfg.hidden, nullptr, nullptr};
 
         {
-            Ds41Dspark sp(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st, 0.0f);
+            Ds41Dspark sp(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st);
             const int n_ctx = 20, n_extra = 5, hc = cfg.hc_mult, H = cfg.hidden;
-            std::vector<float> h_ctx(size_t(n_ctx + n_extra) * size_t(hc) * size_t(H));
+            const int wrap_total = sp.ring_cap() + 24;
+            std::vector<float> h_ctx(size_t(wrap_total + n_extra) * size_t(hc) * size_t(H));
             for (size_t i = 0; i < h_ctx.size(); ++i) h_ctx[i] = float(int(i % 29) - 14) * 0.03f;
             void * d_h = nullptr;
             if (cudaMalloc(&d_h, h_ctx.size() * sizeof(float)) != cudaSuccess)
@@ -1108,12 +1123,53 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
 
             check(d_cold.size() == 4 && d_rewound == d_cold && d_reset == d_cold && d_gap.empty(),
                   "Ds41Dspark drafts are deterministic and invariant across verify+rewind rollback");
+
+            // Wrap past ring_cap() in chunks and test retained rewind vs out-of-retention rewind.
+            sp.reset();
+            const int chunk_n = std::min(64, sp.ring_cap());
+            for (int pos = 0; pos < wrap_total; pos += chunk_n) {
+                const int n = std::min(chunk_n, wrap_total - pos);
+                feed(pos, pos, n);
+            }
+            const auto d_wrap = sp.draft(anchor, wrap_total, 4, lm_head);
+            feed(wrap_total, wrap_total, n_extra);
+            sp.rewind(wrap_total);
+            const auto d_wrap_rw = sp.draft(anchor, wrap_total, 4, lm_head);
+            // Rewind before retained history (ctx_valid_from_ >= wrap_total + n_extra - ring_cap() > 0):
+            // drafting at an evicted position where sliding_window extends before ctx_valid_from_ must return empty.
+            const int evicted_pos = wrap_total - sp.ring_cap() + 1;
+            sp.rewind(evicted_pos);
+            const auto d_evicted = sp.draft(anchor, evicted_pos, 4, lm_head);
+            check(d_wrap.size() == 4 && d_wrap_rw == d_wrap && d_evicted.empty(),
+                  "Ds41Dspark preserves wrapped-ring rewind invariance and refuses evicted-history drafts");
             cudaFree(d_h);
         }
         kv_mem.reset();
         cudaFree(d_head);
         cudaStreamDestroy(st);
     }
+
+    // Isolate neural drafts by setting TQLLM_DS41_SUFFIX_DRAFT=0 and passing drafts=0 so spec_suffix_limit == 0.
+    struct SuffixOffGuard {
+        std::string prev;
+        bool had = false;
+        SuffixOffGuard() {
+            if (const char * p = std::getenv("TQLLM_DS41_SUFFIX_DRAFT")) { had = true; prev = p; }
+#ifdef _WIN32
+            _putenv_s("TQLLM_DS41_SUFFIX_DRAFT", "0");
+#else
+            setenv("TQLLM_DS41_SUFFIX_DRAFT", "0", 1);
+#endif
+        }
+        ~SuffixOffGuard() {
+#ifdef _WIN32
+            _putenv_s("TQLLM_DS41_SUFFIX_DRAFT", had ? prev.c_str() : "");
+#else
+            if (had) setenv("TQLLM_DS41_SUFFIX_DRAFT", prev.c_str(), 1);
+            else unsetenv("TQLLM_DS41_SUFFIX_DRAFT");
+#endif
+        }
+    } suffix_off;
 
     // 1) 1-GPU DSpark parity (greedy, sampled+penalties, chunked prefill, turn-2 prefix reuse, spec_abort).
     auto run_1gpu = [&](bool sampled) {
@@ -1129,8 +1185,8 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
         }
         uint64_t st_off[5] = {}, st_on[5] = {};
         const auto toks_off = off->generate_spec(prompt, 10, -1, st_off);
-        const auto toks_on = on->generate_spec(prompt, 10, 4, st_on);
-        check(st_off[1] == 0 && st_on[1] >= 4, "1-GPU DSpark proposed neural drafts");
+        const auto toks_on = on->generate_spec(prompt, 10, 0, st_on);
+        check(st_off[1] == 0 && st_on[1] >= 4, "1-GPU DSpark proposed confirmed neural drafts (SuffixCopy off)");
         check(toks_on == toks_off, sampled ? "1-GPU DSpark sampled+penalties matches baseline token-for-token"
                                            : "1-GPU DSpark greedy matches baseline token-for-token");
 
@@ -1139,14 +1195,14 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
             std::vector<uint32_t> turn2 = prompt;
             turn2.insert(turn2.end(), toks_on.begin(), toks_on.begin() + 5);
             turn2.push_back((toks_on[5] + 2) % V);
-            const auto t2_on = on->generate_spec(turn2, 6, 4, nullptr);
+            const auto t2_on = on->generate_spec(turn2, 6, 0, nullptr);
             const auto t2_off = off->generate_spec(turn2, 6, -1, nullptr);
             check(t2_on == t2_off, "1-GPU DSpark turn-2 prefix reuse matches baseline");
 
             // Chunked prefill + spec_abort:
             ds41_set_prefill_window(*on, 128);
             on->spec_abort(0);
-            on->spec_prefill_begin(prompt, 10, 4);
+            on->spec_prefill_begin(prompt, 10, 0);
             while (on->spec_prefill_step()) {}
             while (on->spec_advance()) {}
             uint64_t st_chunk[5] = {};
@@ -1157,11 +1213,11 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
     run_1gpu(false);
     run_1gpu(true);
 
-    // 2) 2-GPU split DSpark parity + mismatched draft_model rejection (when 2+ Ampere+ GPUs are present).
+    // 2) 2-GPU automatic split DSpark parity + mismatched draft_model rejection (when 2+ Ampere+ GPUs are present).
     int devices = 0;
     if (cudaGetDeviceCount(&devices) == cudaSuccess && devices >= 2 && device_caps(1).mma_m16n8) {
         const int port = 50500 + int(os::process_id() % 9000);
-        auto open_split = [&](int id, const std::string &draft, int p) {
+        auto open_split = [&](int id, const std::string &draft, int p, std::vector<uint32_t> split_at = {}) {
             EngineOptions opt;
             opt.split_layers = true;
             opt.tp_world = 2;
@@ -1169,7 +1225,7 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
             opt.tp_peer = "127.0.0.1";
             opt.tp_port = p;
             opt.fit = false;
-            opt.split_at = {2};  // rank 0: 0..1, rank 1: 2..5 (owns taps 4..5 + DSpark)
+            opt.split_at = std::move(split_at);  // empty: exercises automatic split + clean_cut(min_tap)
             opt.draft_model = draft;
             const auto status = cudaSetDevice(id);
             if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -1185,17 +1241,17 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
             uint64_t st_off[5] = {}, st_on[5] = {};
             const auto t_off = m0->generate_spec(prompt, 8, -1, st_off);
             m0->spec_abort(0);
-            const auto t_on = m0->generate_spec(prompt, 8, 4, st_on);
-            check(st_off[1] == 0 && st_on[1] >= 4, "2-GPU DSpark proposed neural drafts");
-            check(t_on == t_off, "2-GPU DSpark greedy matches baseline token-for-token");
+            const auto t_on = m0->generate_spec(prompt, 8, 0, st_on);
+            check(st_off[1] == 0 && st_on[1] >= 4, "2-GPU auto-split DSpark proposed confirmed neural drafts (SuffixCopy off)");
+            check(t_on == t_off, "2-GPU auto-split DSpark greedy matches baseline token-for-token");
             if (t_on.size() >= 5) {
                 std::vector<uint32_t> turn2 = prompt;
                 turn2.insert(turn2.end(), t_on.begin(), t_on.begin() + 4);
                 turn2.push_back((t_on[4] + 1) % V);
-                const auto t2_on = m0->generate_spec(turn2, 6, 4, nullptr);
+                const auto t2_on = m0->generate_spec(turn2, 6, 0, nullptr);
                 m0->spec_abort(0);
                 const auto t2_off = m0->generate_spec(turn2, 6, -1, nullptr);
-                check(t2_on == t2_off, "2-GPU DSpark turn-2 prefix reuse matches baseline");
+                check(t2_on == t2_off, "2-GPU auto-split DSpark turn-2 prefix reuse matches baseline");
             }
         }
         peer.get();
@@ -1203,7 +1259,7 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
         // Mismatched draft_model between ranks must be rejected cleanly without deadlock.
         auto mis = [&](int id) {
             try {
-                (void) open_split(id, id == 0 ? dspark_path : "", port + 1);
+                (void) open_split(id, id == 0 ? dspark_path : "", port + 1, {2});
             } catch (const std::invalid_argument &e) {
                 return std::string(e.what()).find("same context, fit settings") != std::string::npos;
             }

@@ -1,7 +1,10 @@
 #include "ds41_dspark_config.hpp"
 
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -132,7 +135,7 @@ int main(int argc, char ** argv) {
         const GgufFile dg = ds41_open_dspark(argv[3]);
         const Ds41DsparkConfig dc = ds41_parse_dspark_config(dg, tc);
         ds41_validate_dspark_schema(dg, dc);
-        const size_t est = ds41_dspark_estimate_bytes(argv[3]);
+        const size_t est = ds41_dspark_split_info(argv[3]).vram_bytes;
         check(est > (size_t(512) << 20), "estimated DSpark VRAM footprint is plausible");
         std::printf("ds41_dspark_schema --real OK: layers=%d B=%d E=%d K=%d rank=%d conf=%d est=%.2f GiB (%s)\n",
                     dc.n_layer, dc.block_size, dc.n_experts, dc.n_experts_used, dc.markov_rank,
@@ -198,6 +201,62 @@ int main(int argc, char ** argv) {
         GgufFile bad = make_mock_dspark(target, false, true);
         bad.kv["tokenizer.ggml.mask_token_id"].num = 12.5;
         expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects non-integer mask_token_id");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.block_count"].num = -1.0;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects negative block_count before clamp_vec");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.block_count"].num = std::numeric_limits<double>::quiet_NaN();
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects NaN block_count");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.block_count"].num = 2.5;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects fractional block_count");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.rope.freq_base"].num = std::numeric_limits<double>::infinity();
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects non-finite rope.freq_base");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.swiglu_clamp_exp"].arr = {10.0, std::numeric_limits<double>::quiet_NaN()};
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects NaN swiglu_clamp_exp");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.expert_count"].num = 2048.0;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects expert_count > 1024");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.expert_count"].num = 128.0;
+        bad.kv["dflash.expert_used_count"].num = 65.0;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects expert_used_count > 64");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.attention.sliding_window"].num = double(INT_MAX);
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects sliding_window ring_cap overflow");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.attention.q_lora_rank"].num = 0.0;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects zero q_lora_rank");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.expert_feed_forward_length"].num = 0.0;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects zero ff_exp");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.tensors["markov_w1.weight"].ne[0] = 0;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects zero markov_rank");
     }
     {
         GgufFile bad = make_mock_dspark(target, false, true);

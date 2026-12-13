@@ -34,6 +34,7 @@ inline constexpr int kDs41PeerDripExperts = 12;      // max GGUF-repack experts 
 inline constexpr int kDs41PeerDripExpertsTier = 24;  // max host-tier experts per peer step (time-budgeted cap)
 inline constexpr int kDs41IdleDrainMs = 250;         // drain_idle's refill budget between requests
 inline constexpr int kDs41VerifyMax = 8;             // max tokens per speculative verify pass (1 + up to 7 drafts)
+inline constexpr int kDs41PrefixSlack = 1024;        // SWA ring slack for prefix reuse and DSpark context ring
 inline constexpr int kDs41DefaultSuffixDraft = 6;    // default SuffixCopy draft length when --draft-max is 0
 inline constexpr int kDs41VerifyDedupCols = 8;       // matches tqllm_cuda::kDedupCols
 inline constexpr int kDs41VerifyDedupStride = 2 + 2 * kDs41VerifyDedupCols;  // matches tqllm_cuda::kDedupStride
@@ -319,19 +320,24 @@ inline Ds41HostTierEnv ds41_parse_host_tier_env(const char *val) {
                                 "' (expected auto, off, 0, or positive GiB)");
 }
 
-// Parse TQLLM_DS41_SUFFIX_DRAFT ("auto"/empty -> default, "off"/"0"/"false"/"no" -> 0, or integer 1..kDs41VerifyMax-1).
-inline int ds41_parse_suffix_draft_env(const char *val) {
-    if (!val) return kDs41DefaultSuffixDraft;
+// ASCII trim + lowercase helper shared by DS41 environment parsers.
+inline std::string ds41_norm_env_ascii(const char *val) {
+    if (!val) return {};
     std::string s(val);
     auto is_sp = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
     size_t b = 0, e = s.size();
     while (b < e && is_sp(s[b])) ++b;
     while (e > b && is_sp(s[e - 1])) --e;
     s = s.substr(b, e - b);
-    if (s.empty()) return kDs41DefaultSuffixDraft;
     for (char &c : s)
         if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    if (s == "auto") return kDs41DefaultSuffixDraft;
+    return s;
+}
+
+// Parse TQLLM_DS41_SUFFIX_DRAFT ("auto"/empty -> default, "off"/"0"/"false"/"no" -> 0, or integer 1..kDs41VerifyMax-1).
+inline int ds41_parse_suffix_draft_env(const char *val) {
+    const std::string s = ds41_norm_env_ascii(val);
+    if (s.empty() || s == "auto") return kDs41DefaultSuffixDraft;
     if (s == "off" || s == "0" || s == "false" || s == "no") return 0;
     char *end = nullptr;
     const long n = std::strtol(s.c_str(), &end, 10);
@@ -350,17 +356,8 @@ inline constexpr float kDs41DsparkAutoConfFull = 0.25f;
 // Parse TQLLM_DS41_DSPARK_CONF (empty/"auto" -> -1.0f hardware-aware auto, "off"/"0"/"false"/"no" -> 0.0f disabled,
 // or explicit float in [0.0, 1.0]).
 inline float ds41_parse_dspark_conf_env(const char *val) {
-    if (!val) return -1.0f;
-    std::string s(val);
-    auto is_sp = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
-    size_t b = 0, e = s.size();
-    while (b < e && is_sp(s[b])) ++b;
-    while (e > b && is_sp(s[e - 1])) --e;
-    s = s.substr(b, e - b);
-    if (s.empty()) return -1.0f;
-    for (char &c : s)
-        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    if (s == "auto") return -1.0f;
+    const std::string s = ds41_norm_env_ascii(val);
+    if (s.empty() || s == "auto") return -1.0f;
     if (s == "off" || s == "0" || s == "false" || s == "no") return 0.0f;
     char *end = nullptr;
     const double v = std::strtod(s.c_str(), &end);

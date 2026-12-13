@@ -50,6 +50,7 @@ struct Mxfp4 final : WeightFormat {
         return true;
     }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
+        tqllm::require_mma("MXFP4 weights");
         if (rows <= 0 || cols <= 0 || (cols % 32) != 0)
             throw std::runtime_error("MXFP4: expected positive rows and cols % 32 == 0");
         const size_t need_raw = size_t(rows) * size_t(cols >> 5) * 17u;

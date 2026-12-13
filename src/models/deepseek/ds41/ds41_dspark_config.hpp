@@ -62,6 +62,5 @@ void ds41_validate_dspark_schema(const GgufFile & g, const Ds41DsparkConfig & cf
 
 // Cheap header-only VRAM footprint estimate and lowest tapped layer for agree_split() before loading weights.
 Ds41DsparkSplitInfo ds41_dspark_split_info(const std::string & path);
-size_t ds41_dspark_estimate_bytes(const std::string & path);
 
 }  // namespace tqllm

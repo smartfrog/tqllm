@@ -113,7 +113,6 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
     default_suffix_draft = ds41_parse_suffix_draft_env(std::getenv("TQLLM_DS41_SUFFIX_DRAFT"));
     dspark_conf_env = ds41_parse_dspark_conf_env(std::getenv("TQLLM_DS41_DSPARK_CONF"));
-    dspark_conf_thresh = dspark_conf_env >= 0.0f ? dspark_conf_env : 0.0f;
     dspark_probe_log = debug_on("ds41_dspark_probe");
     std::unique_ptr<GgufFile> dspark_file;
     Ds41DsparkConfig dspark_cfg{};
@@ -177,20 +176,12 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     if (dspark_file) {
         if (!embedding.is_open()) embedding.open(g, "token_embd.weight");
         dspark = std::make_unique<Ds41Dspark>(*dspark_file, std::move(dspark_cfg), cfg, embedding,
-                                              *kv_memory, reference_quant, s(), dspark_conf_thresh);
+                                              *kv_memory, reference_quant, s());
         dspark_file.reset();
     }
     decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
     setup_experts(g, expert_budget, keep_free);
-    dspark_conf_thresh = ds41_resolve_dspark_conf(dspark_conf_env, any_partial_experts);
-    if (dspark) {
-        dspark->set_conf_thresh(dspark_conf_thresh);
-        if (!tp || tp->world() <= 1) {
-            std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (%s)\n",
-                         double(dspark_conf_thresh),
-                         dspark_conf_env < 0.0f ? (any_partial_experts ? "auto/partial-VRAM" : "auto/full-VRAM") : "explicit");
-        }
-    }
+    apply_dspark_conf(any_partial_experts, !tp || tp->world() <= 1);
     plan_layer_major(keep_free);
     synchronize();
     route_trace.open(debug_cstr("ds41_route_trace"),
@@ -258,48 +249,67 @@ Ds41Cuda::ExpertMtGuard::~ExpertMtGuard() {
     }
 }
 
+const float *ds41_load_vec_f32(const GgufFile &g, const std::string &name, const Upload &put) {
+    const auto &t = g.tensors.at(name);
+    const auto data = g.read(t);
+    std::vector<float> decoded(elements(t));
+    dequantize_host(t.type, data.data(), decoded.data(), decoded.size());
+    return static_cast<const float *>(put(decoded.data(), decoded.size() * sizeof(float)));
+}
+
+Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int groups, bool allow_tile_dense,
+                            const Upload &put, cudaStream_t stream, const char *err_prefix) {
+    const auto &t = g.tensors.at(name);
+    auto raw = g.read(t);
+    const int cols = int(t.ne[0]);
+    const int rows = int(elements(t) / size_t(cols));
+    Ds41Matrix result;
+    if (t.type == GGML_F32) {
+        result.mat = {put(raw.data(), raw.size()), GGML_F32, rows, cols};
+    } else {
+        const auto *format = weight_format(t.type);
+        if (!format) throw std::runtime_error(std::string(err_prefix) + ": no CUDA weight format for " + name);
+        result.mat = format->load(raw, rows, cols, put, stream);
+        if (!result.mat.fmt || result.mat.fmt->basis() != Basis::Plain)
+            throw std::runtime_error(std::string(err_prefix) + ": unsupported CUDA weight layout for " + name);
+        if (allow_tile_dense && groups == 1 && tqllm_cuda::dense_tiled_block_bytes(result.mat.fmt->u4h_id()) > 0)
+            tile_dense(result.mat, stream);
+    }
+    if (groups > 1) {
+        const int per_group = rows / groups;
+        const Mat &m = result.mat;
+        const size_t row = m.fmt ? m.fmt->row_bytes(cols) : size_t(cols) * sizeof(float);
+        const size_t aux = m.fmt ? m.fmt->aux_row_bytes(cols) : 0;
+        if (!row || (m.aux && !aux))
+            throw std::runtime_error(std::string(err_prefix) + ": cannot slice grouped matrix " + name);
+        for (int group = 0; group < groups; ++group) {
+            Mat part = m;
+            const size_t offset = size_t(group) * size_t(per_group);
+            part.rows = per_group;
+            part.p = static_cast<const char *>(m.p) + offset * row;
+            if (m.aux) part.aux = static_cast<const char *>(m.aux) + offset * aux;
+            result.groups.push_back(part);
+        }
+    }
+    return result;
+}
+
+void Ds41Cuda::apply_dspark_conf(bool any_partial, bool log_threshold) {
+    if (!dspark) return;
+    const float thresh = ds41_resolve_dspark_conf(dspark_conf_env, any_partial);
+    dspark->set_conf_thresh(thresh);
+    if (log_threshold) {
+        std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (%s)\n",
+                     double(thresh),
+                     dspark_conf_env < 0.0f ? (any_partial ? "auto/partial-VRAM" : "auto/full-VRAM") : "explicit");
+    }
+}
+
 void Ds41Cuda::load_weights(const GgufFile &g) {
     const auto put = [this](const void *data, size_t bytes) { return upload(data, bytes); };
-    auto vector = [&](const std::string &name) {
-        const auto &t = g.tensors.at(name);
-        const auto data = g.read(t);
-        std::vector<float> decoded(elements(t));
-        dequantize_host(t.type, data.data(), decoded.data(), decoded.size());
-        return static_cast<const float *>(upload(decoded.data(), decoded.size() * sizeof(float)));
-    };
+    auto vector = [&](const std::string &name) { return ds41_load_vec_f32(g, name, put); };
     auto matrix = [&](const std::string &name, int groups = 1) {
-        const auto &t = g.tensors.at(name);
-        auto raw = g.read(t);
-        const int cols = int(t.ne[0]);
-        const int rows = int(elements(t) / cols);
-        Ds41Matrix result;
-        if (t.type == GGML_F32) {
-            result.mat = {upload(raw.data(), raw.size()), GGML_F32, rows, cols};
-        } else {
-            const auto *format = weight_format(t.type);
-            if (!format) throw std::runtime_error("deepseek41: no CUDA weight format for " + name);
-            result.mat = format->load(raw, rows, cols, put, s());
-            if (!result.mat.fmt || result.mat.fmt->basis() != Basis::Plain)
-                throw std::runtime_error("deepseek41: unsupported CUDA weight layout for " + name);
-            if (groups == 1 && tqllm_cuda::dense_tiled_block_bytes(result.mat.fmt->u4h_id()) > 0)
-                tile_dense(result.mat, s());
-        }
-        if (groups > 1) {
-            const int per_group = rows / groups;
-            const Mat &m = result.mat;
-            const size_t row = m.fmt ? m.fmt->row_bytes(cols) : size_t(cols) * sizeof(float);
-            const size_t aux = m.fmt ? m.fmt->aux_row_bytes(cols) : 0;
-            if (!row || (m.aux && !aux)) throw std::runtime_error("deepseek41: cannot slice output LoRA groups");
-            for (int group = 0; group < groups; ++group) {
-                Mat part = m;
-                const size_t offset = size_t(group) * per_group;
-                part.rows = per_group;
-                part.p = static_cast<const char *>(m.p) + offset * row;
-                if (m.aux) part.aux = static_cast<const char *>(m.aux) + offset * aux;
-                result.groups.push_back(part);
-            }
-        }
-        return result;
+        return ds41_load_matrix(g, name, groups, /*allow_tile_dense=*/true, put, s(), "deepseek41");
     };
     if (lo == 0) embedding.open(g, "token_embd.weight");
     if (hi == cfg.n_layer) {
@@ -949,13 +959,7 @@ bool ds41_has_partial_experts(const Engine &engine) {
 void ds41_sync_dspark_conf(Engine &engine, bool cluster_any_partial) {
     auto *ds = dynamic_cast<Ds41Cuda *>(&engine);
     if (!ds) throw std::logic_error("deepseek41: ds41_sync_dspark_conf called on non-ds41 engine");
-    ds->dspark_conf_thresh = ds41_resolve_dspark_conf(ds->dspark_conf_env, cluster_any_partial);
-    if (ds->dspark) {
-        ds->dspark->set_conf_thresh(ds->dspark_conf_thresh);
-        std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (%s)\n",
-                     double(ds->dspark_conf_thresh),
-                     ds->dspark_conf_env < 0.0f ? (cluster_any_partial ? "auto/partial-VRAM" : "auto/full-VRAM") : "explicit");
-    }
+    ds->apply_dspark_conf(cluster_any_partial, /*log_threshold=*/true);
 }
 
 void ds41_set_prefill_window(Engine &engine, int window) {

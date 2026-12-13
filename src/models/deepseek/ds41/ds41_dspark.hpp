@@ -30,27 +30,18 @@ struct Ds41DsparkLayer {
 class Ds41Dspark {
 public:
     Ds41Dspark(const GgufFile & draft_g, Ds41DsparkConfig dcfg, const Ds41Config & target_cfg,
-               Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream,
-               float conf_thresh = 0.0f);
+               Ds41RowReader & embed_reader, KvMemory & kv_memory, bool reference_quant, cudaStream_t stream);
 
-    const Ds41DsparkConfig & config() const { return cfg_; }
-    size_t device_bytes() const { return total_device_bytes_; }
     size_t kv_device_bytes() const { return ctx_kv_.pool ? ctx_kv_.pool->bytes(KvTier::device) : 0; }
     int ring_cap() const { return ring_cap_; }
-    int max_ctx_batch() const { return max_ctx_batch_; }
     int max_draft_slots() const { return cfg_.max_slots(); }
-    int ctx_pos() const { return ctx_pos_; }
     void set_conf_thresh(float t) { conf_thresh_ = t; }
-    float conf_thresh() const { return conf_thresh_; }
 
     void reset();
     void rewind(int pos);
 
-    // Index in target_layers (0..T-1), or -1 if `layer` is not tapped.
-    int tap_index(int layer) const;
-
     // Capture `keep_n` consecutive rows starting at `keep_offset` from `h_hc` [n_total, hc, H]
-    // and optional `pre` [n_total, hc] into the concatenated tap buffer for `layer`.
+    // and optional `pre` [n_total, hc] into the concatenated tap buffer for `layer` (no-op if untapped).
     void capture_tap(int layer, const float * h_hc, const float * pre, int keep_offset, int keep_n);
 
     // Project captured taps [n, n_taps * H] through fc -> enc_norm -> layer wkv + kv_norm + RoPE
@@ -63,11 +54,11 @@ public:
                                 std::vector<float> * confs_out = nullptr);
 
 private:
+    int tap_index(int layer) const;
     void * alloc(size_t bytes);
     const void * upload(const void * src, size_t bytes);
     void project(const Mat & w, const float * x_f32, const __half * x_h, float * y_f32, int n);
-    void mhc_prepare(const Ds41Mhc & w, const float * h_in, float * pre_io, float * x_out,
-                     __half * x_h_out, float * mix_out, float * post_out, float * comb_out, int n);
+    void mhc_prepare(const Ds41Mhc & w);
 
     Ds41DsparkConfig cfg_;
     Ds41RowReader & embed_reader_;
@@ -86,21 +77,19 @@ private:
     Ds41Matrix markov_w2_;
     const float * conf_proj_ = nullptr;
     const float * rope_freqs_ = nullptr;
-    const float * noise_embed_ = nullptr;
     std::vector<Ds41DsparkLayer> layers_;
 
     // Context KV rings managed through src/kv (AGENTS.md rule 4): [n_layer][ring_cap * D] FP32.
     int ring_cap_ = 0;
-    int max_ctx_batch_ = 0;
     int ctx_pos_ = 0;
     int ctx_valid_from_ = 0;
     Ds41Kv ctx_kv_;
 
     // Reusable scratch (allocated once at construction)
-    float * taps_ = nullptr;       // [max_ctx_batch, n_taps * H]
-    float * tap_scales_ = nullptr; // [max_ctx_batch] per-row FP16 overflow guard for fc(taps_)
-    float * fused_ = nullptr;      // [max_ctx_batch, H]
-    float * kv_tmp_ = nullptr;     // [max_ctx_batch, D]
+    float * taps_ = nullptr;       // [ring_cap_, n_taps * H]
+    float * tap_scales_ = nullptr; // [ring_cap_] per-row FP16 overflow guard for fc(taps_)
+    float * fused_ = nullptr;      // [ring_cap_, H]
+    float * kv_tmp_ = nullptr;     // [ring_cap_, D]
     __half * x_in_half_ = nullptr; // [B, H] dedicated normalized sublayer input (never aliased by project())
     __half * proj_half_ = nullptr; // scratch half input for project() when x_h == nullptr
 
