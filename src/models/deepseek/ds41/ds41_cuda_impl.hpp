@@ -180,16 +180,19 @@ struct Ds41PrefillSession {
     Ds41PrefillBorrow borrow;
 };
 
+class Ds41Dspark;
+
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
-             size_t shared_host_avail = 0);
+             size_t shared_host_avail = 0, const std::string &draft_model = "");
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
     void verify(const uint32_t *tokens, int n, uint32_t pos, uint32_t *next) override;
     void commit(int k) override;
     bool prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) override;
+    bool has_drafter() const override { return has_dspark_any; }
     bool incremental() const override { return true; }
     bool has_chunked_prefill() const override { return !tp; }
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
@@ -264,6 +267,13 @@ struct Ds41Cuda final : Engine {
     int default_suffix_draft = kDs41DefaultSuffixDraft;
     int spec_draft_limit = 0;
     int spec_reject_streak = 0;
+    bool has_dspark_any = false;
+    bool any_partial_experts = false;
+    int dspark_max_slots = 0;
+    float dspark_conf_env = -1.0f;
+    float dspark_conf_thresh = 0.0f;
+    bool dspark_probe_log = false;
+    std::unique_ptr<Ds41Dspark> dspark;
     SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
     struct VerifyPending {
         bool active = false;

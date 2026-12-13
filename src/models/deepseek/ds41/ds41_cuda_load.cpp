@@ -1,4 +1,5 @@
 #include "ds41_cuda_impl.hpp"
+#include "ds41_dspark.hpp"
 #include "ds41_fp4_kv.cuh"
 
 #include "debug.hpp"
@@ -88,7 +89,7 @@ const void *Ds41Cuda::upload(const void *src, size_t bytes) {
 
 Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRange range,
                    std::shared_ptr<TpComm> comm, size_t expert_budget, bool quant, size_t keep_free, bool reuse,
-                   size_t shared_host_avail)
+                   size_t shared_host_avail, const std::string &draft_model)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), reference_quant(quant), prompt_reuse(reuse),
       compact_ckv(quant && (cfg.head_dim % 32 == 0) && (cfg.indexer_head_dim % 32 == 0)),
@@ -111,15 +112,38 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
     default_suffix_draft = ds41_parse_suffix_draft_env(std::getenv("TQLLM_DS41_SUFFIX_DRAFT"));
+    dspark_conf_env = ds41_parse_dspark_conf_env(std::getenv("TQLLM_DS41_DSPARK_CONF"));
+    dspark_conf_thresh = dspark_conf_env >= 0.0f ? dspark_conf_env : 0.0f;
+    dspark_probe_log = debug_on("ds41_dspark_probe");
+    std::unique_ptr<GgufFile> dspark_file;
+    Ds41DsparkConfig dspark_cfg{};
+    if (!draft_model.empty() && hi == cfg.n_layer) {
+        dspark_file = std::make_unique<GgufFile>(ds41_open_dspark(draft_model));
+        dspark_cfg = ds41_parse_dspark_config(*dspark_file, cfg);
+        for (int tl : dspark_cfg.target_layers) {
+            if (tl < lo || tl >= hi)
+                throw std::invalid_argument(
+                    "deepseek41 dspark: all target_layers must reside on the last split rank (adjust --split-at)");
+        }
+        has_dspark_any = true;
+        dspark_max_slots = dspark_cfg.sample_from_anchor ? dspark_cfg.block_size : (dspark_cfg.block_size - 1);
+    }
     if (tp && tp->world() > 1) {
-        const int32_t mine = int32_t(default_suffix_draft);
-        std::vector<int32_t> all(static_cast<size_t>(tp->world()), 0);
+        struct DraftSync { int32_t suffix_draft; int32_t conf_ppm; int32_t dspark_slots; };
+        const int32_t conf_ppm = dspark_conf_env < 0.0f ? -1 : int32_t(std::lround(double(dspark_conf_env) * 1e6));
+        const DraftSync mine{int32_t(default_suffix_draft), conf_ppm, int32_t(dspark_max_slots)};
+        std::vector<DraftSync> all(static_cast<size_t>(tp->world()));
         tp->ctl_all_gather(&mine, all.data(), sizeof mine);
         for (int r = 0; r < tp->world(); ++r) {
-            if (all[size_t(r)] != mine)
+            if (all[size_t(r)].suffix_draft != mine.suffix_draft)
                 throw std::invalid_argument(
                     "deepseek41: all layer-split ranks must use the same TQLLM_DS41_SUFFIX_DRAFT");
+            if (all[size_t(r)].conf_ppm != mine.conf_ppm)
+                throw std::invalid_argument(
+                    "deepseek41: all layer-split ranks must use the same TQLLM_DS41_DSPARK_CONF");
         }
+        dspark_max_slots = all[size_t(tp->world() - 1)].dspark_slots;
+        has_dspark_any = dspark_max_slots > 0;
     }
     initial_host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
     // Opt into DS41 T=1 vector-dot / MT=2 grouped matvec for IQ2_XXS (8) and IQ1_S (11); RAII restores on destruction.
@@ -152,8 +176,23 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
         make_event(mhc_done, "creating mHC done event");
     }
     allocate_state();
+    if (dspark_file) {
+        if (!embedding.is_open()) embedding.open(g, "token_embd.weight");
+        dspark = std::make_unique<Ds41Dspark>(*dspark_file, std::move(dspark_cfg), cfg, embedding,
+                                              reference_quant, s(), dspark_conf_thresh);
+        dspark_file.reset();
+    }
     decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
     setup_experts(g, expert_budget, keep_free);
+    dspark_conf_thresh = ds41_resolve_dspark_conf(dspark_conf_env, any_partial_experts);
+    if (dspark) {
+        dspark->set_conf_thresh(dspark_conf_thresh);
+        if (!tp || tp->world() <= 1) {
+            std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (%s)\n",
+                         double(dspark_conf_thresh),
+                         dspark_conf_env < 0.0f ? (any_partial_experts ? "auto/partial-VRAM" : "auto/full-VRAM") : "explicit");
+        }
+    }
     plan_layer_major(keep_free);
     synchronize();
     route_trace.open(debug_cstr("ds41_route_trace"),
@@ -173,6 +212,7 @@ bool Ds41Cuda::drain_streams() noexcept {
 
 Ds41Cuda::~Ds41Cuda() {
     drain_streams();
+    dspark.reset();
     decode_graphs.clear();
     if (bank) {
         if (host_tier_enabled_in_bank) {
@@ -472,6 +512,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     bool any_partial = false;
     for (size_t ll = 0; ll < local.size(); ++ll)
         if (layer_slot_bytes[ll] && plan.slots[ll] < cfg.n_experts) any_partial = true;
+    any_partial_experts = any_partial;
     const MixedExpertCache::Source source = [this, layer_shards = std::move(layer_shards)](int l, int expert) {
         const std::string prefix = "blk." + std::to_string(l + lo) + ".";
         return stacked_expert_payload(prefix, [&](const std::string &name) -> const MappedGguf & {
@@ -869,7 +910,7 @@ std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg,
 std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context, LayerRange range,
                                         std::shared_ptr<TpComm> comm, size_t budget, bool quant,
                                         size_t keep_free, size_t *planned_experts, bool prompt_reuse,
-                                        size_t host_avail) {
+                                        size_t host_avail, const std::string &draft_model) {
     require_mma("DeepSeek-V4.1 (CUDA engine)");
     ds41_validate_schema(g, cfg);
     const double limit = g.num("deepseek41.context_length", 1048576);
@@ -881,7 +922,7 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
     if (quant && (cfg.head_dim % 32 || cfg.indexer_head_dim % 32 || (cfg.n_heads / cfg.o_groups * cfg.head_dim) % 32))
         throw std::invalid_argument("deepseek41: CUDA activation quantization requires 32-element alignment");
     auto engine = std::make_unique<Ds41Cuda>(g, std::move(cfg), context, range, std::move(comm), budget, quant,
-                                             keep_free, prompt_reuse, host_avail);
+                                             keep_free, prompt_reuse, host_avail, draft_model);
     if (planned_experts) *planned_experts = engine->expert_bytes;
     return engine;
 }
@@ -898,6 +939,24 @@ int ds41_prefill_window(const Engine &engine) {
     const auto *ds = dynamic_cast<const Ds41Cuda *>(&engine);
     if (!ds) throw std::logic_error("deepseek41: ds41_prefill_window called on non-ds41 engine");
     return ds->pf_window;
+}
+
+bool ds41_has_partial_experts(const Engine &engine) {
+    const auto *ds = dynamic_cast<const Ds41Cuda *>(&engine);
+    if (!ds) throw std::logic_error("deepseek41: ds41_has_partial_experts called on non-ds41 engine");
+    return ds->any_partial_experts;
+}
+
+void ds41_sync_dspark_conf(Engine &engine, bool cluster_any_partial) {
+    auto *ds = dynamic_cast<Ds41Cuda *>(&engine);
+    if (!ds) throw std::logic_error("deepseek41: ds41_sync_dspark_conf called on non-ds41 engine");
+    ds->dspark_conf_thresh = ds41_resolve_dspark_conf(ds->dspark_conf_env, cluster_any_partial);
+    if (ds->dspark) {
+        ds->dspark->set_conf_thresh(ds->dspark_conf_thresh);
+        std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (%s)\n",
+                     double(ds->dspark_conf_thresh),
+                     ds->dspark_conf_env < 0.0f ? (cluster_any_partial ? "auto/partial-VRAM" : "auto/full-VRAM") : "explicit");
+    }
 }
 
 void ds41_set_prefill_window(Engine &engine, int window) {

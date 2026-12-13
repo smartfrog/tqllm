@@ -340,6 +340,41 @@ inline int ds41_parse_suffix_draft_env(const char *val) {
                                 "' (expected auto, off, or integer 0.." + std::to_string(kDs41VerifyMax - 1) + ")");
 }
 
+// Hardware-aware default confidence thresholds for DSpark neural drafting:
+// - Partial-VRAM expert banks: wrong draft tokens trigger extra PCIe expert misses across all layers,
+//   so only high-confidence slots (>= 0.65) should invoke verify(n>1); low-confidence steps fall back to n=1.
+// - Full-VRAM expert banks: all experts are resident (zero miss penalty), so verifying down to 0.25 is cheap.
+inline constexpr float kDs41DsparkAutoConfPartial = 0.65f;
+inline constexpr float kDs41DsparkAutoConfFull = 0.25f;
+
+// Parse TQLLM_DS41_DSPARK_CONF (empty/"auto" -> -1.0f hardware-aware auto, "off"/"0"/"false"/"no" -> 0.0f disabled,
+// or explicit float in [0.0, 1.0]).
+inline float ds41_parse_dspark_conf_env(const char *val) {
+    if (!val) return -1.0f;
+    std::string s(val);
+    auto is_sp = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+    size_t b = 0, e = s.size();
+    while (b < e && is_sp(s[b])) ++b;
+    while (e > b && is_sp(s[e - 1])) --e;
+    s = s.substr(b, e - b);
+    if (s.empty()) return -1.0f;
+    for (char &c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (s == "auto") return -1.0f;
+    if (s == "off" || s == "0" || s == "false" || s == "no") return 0.0f;
+    char *end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() && *end == '\0' && std::isfinite(v) && v >= 0.0 && v <= 1.0) return float(v);
+    throw std::invalid_argument("deepseek41: invalid TQLLM_DS41_DSPARK_CONF='" + std::string(val) +
+                                "' (expected auto, off, 0, or float in [0.0, 1.0])");
+}
+
+// Resolve a parsed TQLLM_DS41_DSPARK_CONF value (< 0 = auto) given whether any rank has partial-VRAM expert banks.
+inline float ds41_resolve_dspark_conf(float parsed, bool any_partial_experts) {
+    if (parsed >= 0.0f) return parsed;
+    return any_partial_experts ? kDs41DsparkAutoConfPartial : kDs41DsparkAutoConfFull;
+}
+
 // Adaptive SuffixCopy draft budget from longest-match length, occurrence count, unanimous continuation
 // prefix length (consensus_len), and consecutive zero-accept streak.
 // - When multiple occurrences reach `match_len`, drafts stop right before the first branching token

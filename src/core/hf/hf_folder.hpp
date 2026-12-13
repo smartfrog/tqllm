@@ -95,4 +95,7 @@ inline bool hf_folder(const std::string & path) { return !hf_folder_arch(path).e
 // The folder as a GgufFile; throws for an architecture with no map.
 GgufFile hf_open(const std::string & path);
 
+// DeepSeek-V4.1 DSpark MTP layers (`mtp.0..2`) inside a HF/EXL3 checkpoint folder as a GGUF "dflash" file.
+GgufFile hf_open_ds41_dspark(const std::string & path);
+
 }  // namespace tqllm

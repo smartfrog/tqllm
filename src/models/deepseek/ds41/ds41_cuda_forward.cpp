@@ -1,4 +1,5 @@
 #include "ds41_cuda_impl.hpp"
+#include "ds41_dspark.hpp"
 
 #include "common_kernels.cuh"
 #include "device_caps.hpp"
@@ -927,6 +928,8 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             ds41_check(cudaEventRecord(pos_ev.get(), s()), "recording decode position upload");
             pos_ev_pending = true;
         }
+        const int dspark_keep = (dspark && !capture) ? std::min(n, dspark->max_ctx_batch()) : 0;
+        const int dspark_off = n - dspark_keep;
         for (int l = lo; l < hi; ++l) {
             gate.check();
             const auto &w = local[l - lo];
@@ -956,12 +959,15 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                 sublayer(w.ffn, [&] { moe(w, l, pos, n, is_prefill, n == 1 ? expert_input : nullptr); });
                 lap(Ds41Prof::expert);
             }
+            if (dspark_keep > 0 && dspark->tap_index(l) >= 0)
+                dspark->capture_tap(l, h, pre, dspark_off, dspark_keep);
             if (capture && l + 1 < cfg.n_layer) {
                 ds41_hc_pre(h, pre, x, hc, H, 1, s());
                 ds41_check(cudaMemcpyAsync(capture + size_t(l) * H, x, H * sizeof(float), cudaMemcpyDeviceToHost, s()),
                            "capturing hidden state");
             }
         }
+        if (dspark_keep > 0) dspark->ingest_context(pos + dspark_off, dspark_keep);
         gate.commit();
         auto t_post_relay = std::chrono::steady_clock::time_point{};
         if (hi < cfg.n_layer) {
@@ -1285,6 +1291,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
     const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used, E = cfg.n_experts;
     const int D = cfg.head_dim, heads = cfg.n_heads;
     const int attn_chunk = std::min(n, pf.attn_chunk);
+    const int dspark_total_end = std::max(int(full_total), wpos + n);
+    const int dspark_keep_from = dspark ? std::max(0, dspark_total_end - dspark->ring_cap()) : dspark_total_end;
+    const int dspark_keep_start = std::max(wpos, dspark_keep_from);
+    const int dspark_keep_n = dspark ? std::max(0, (wpos + n) - dspark_keep_start) : 0;
+    const int dspark_keep_off = dspark_keep_start - wpos;
     auto &buckets = pf.buckets;
     uint32_t next_out = 0;
     Ds41CancelGate gate{tp.get(), true};
@@ -1816,6 +1827,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 
             // Apply FFN mHC residual post across sub-chunks.
             hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);
+            if (dspark_keep_n > 0 && dspark->tap_index(l) >= 0)
+                dspark->capture_tap(l, pf.h, pf.pre, dspark_keep_off, dspark_keep_n);
             lap(Ds41Prof::expert);
             if ((!tp || tp->rank() == 0) && prefill_observer) {
                 const uint32_t layer_done = uint32_t(wpos) + uint32_t(uint64_t(n) * uint64_t(l - lo + 1) / uint64_t(cfg.n_layer));
@@ -1823,6 +1836,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             }
         }
 
+        if (dspark_keep_n > 0) dspark->ingest_context(dspark_keep_start, dspark_keep_n);
         gate.commit();
         if (hi < cfg.n_layer) {
             relay_buffers(outgoing, true, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand, pf.cand_stride);

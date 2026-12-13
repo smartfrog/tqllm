@@ -1,4 +1,5 @@
 #include "ds41_cuda_impl.hpp"
+#include "ds41_dspark.hpp"
 
 #include "common_kernels.cuh"
 #include "device_caps.hpp"
@@ -205,6 +206,7 @@ void Ds41Cuda::spec_abort(int) {
     generated.clear();
     cached_tokens.clear();
     copy_idx.reset();
+    if (dspark) dspark->reset();
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
@@ -218,11 +220,12 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
+    const int default_limit = std::max(default_suffix_draft, dspark_max_slots);
     spec_draft_limit = drafts < 0 ? 0
-                     : drafts == 0 ? default_suffix_draft
+                     : drafts == 0 ? default_limit
                      : std::min(drafts, kDs41VerifyMax - 1);
     copy_idx.reset();
-    if (spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
+    if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
     if (pf_session.active) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
         pf_session = Ds41PrefillSession{};
@@ -240,6 +243,10 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
             history.reserve(resume - from);
             for (uint32_t t = from; t < resume; ++t) history.push_back(int32_t(ids[t]));
         }
+    }
+    if (dspark) {
+        if (resume > 0) dspark->rewind(int(resume));
+        else dspark->reset();
     }
     const size_t fresh = ids.size() - resume;
     generated.clear();
@@ -316,7 +323,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     first_logits_ready = scores != nullptr;
     if (generation_limit && (ignore_eos || pending_token != eos())) {
         generated.push_back(pending_token);
-        if (spec_draft_limit > 0) copy_idx.append(pending_token);
+        if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(pending_token);
     }
     Ds41PrefillSession done = std::move(pf_session);
     pf_session = Ds41PrefillSession{};
@@ -353,12 +360,48 @@ bool Ds41Cuda::spec_advance() {
         while (max_draft > 0 && !ds41_can_verify_tokens(1 + max_draft, ring_rows, cfg.sliding_window))
             --max_draft;
     }
-    std::vector<uint32_t> draft = max_draft > 0 ? copy_idx.propose(max_draft) : std::vector<uint32_t>{};
-    if (!draft.empty()) {
-        const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), copy_idx.last_match_count(),
-                                                    copy_idx.last_consensus(), max_draft, spec_reject_streak);
-        if (budget <= 0) draft.clear();
-        else if (int(draft.size()) > budget) draft.resize(size_t(budget));
+    std::vector<uint32_t> draft;
+    std::vector<float> dspark_confs;
+    double dspark_draft_ms = 0.0;
+    bool used_dspark = false;
+    const int suffix_cap = std::min(max_draft, default_suffix_draft);
+    if (suffix_cap > 0) {
+        draft = copy_idx.propose(suffix_cap);
+        if (!draft.empty()) {
+            const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), copy_idx.last_match_count(),
+                                                        copy_idx.last_consensus(), suffix_cap, spec_reject_streak);
+            if (budget <= 0) draft.clear();
+            else if (int(draft.size()) > budget) draft.resize(size_t(budget));
+        }
+    }
+    if (draft.empty() && has_dspark_any && max_draft > 0) {
+        const int dspark_cap = std::min(max_draft, dspark_max_slots);
+        if (dspark) {
+            try {
+                const auto t_d0 = dspark_probe_log ? Clock::now() : Clock::time_point{};
+                draft = dspark->draft(pending_token, int(position), dspark_cap, head.mat,
+                                      dspark_probe_log ? &dspark_confs : nullptr);
+                if (dspark_probe_log) dspark_draft_ms = double(elapsed_us(t_d0, Clock::now())) * 1e-3;
+            } catch (...) {
+                if (tp) tp->shutdown();
+                throw;
+            }
+        }
+        if (tp && tp->world() > 1) {
+            std::array<int32_t, kDs41VerifyMax + 1> mine{};
+            if (dspark) {
+                const int cnt = std::min<int>(int(draft.size()), kDs41VerifyMax - 1);
+                mine[0] = cnt;
+                for (int i = 0; i < cnt; ++i) mine[size_t(1 + i)] = int32_t(draft[size_t(i)]);
+            }
+            std::vector<std::array<int32_t, kDs41VerifyMax + 1>> all(size_t(tp->world()));
+            tp->ctl_all_gather(mine.data(), all.data(), sizeof mine);
+            const auto &src = all[size_t(tp->world() - 1)];
+            const int cnt = std::clamp(int(src[0]), 0, dspark_cap);
+            draft.resize(size_t(cnt));
+            for (int i = 0; i < cnt; ++i) draft[size_t(i)] = uint32_t(src[size_t(1 + i)]);
+        }
+        used_dspark = !draft.empty();
     }
     if (!draft.empty()) {
         const int d = int(draft.size());
@@ -382,21 +425,35 @@ bool Ds41Cuda::spec_advance() {
             if (!ignore_eos && draft[size_t(accepted)] == eos()) break;
             ++accepted;
         }
+        if (used_dspark && dspark_probe_log && dspark) {
+            std::fprintf(stderr, "ds41_dspark_probe pos=%u acc=%d/%d draft_ms=%.2f match=",
+                         start_pos, accepted, d, dspark_draft_ms);
+            for (int i = 0; i < d; ++i)
+                std::fprintf(stderr, "%c", next_out[i] == draft[size_t(i)] ? '1' : '0');
+            if (!dspark_confs.empty()) {
+                std::fprintf(stderr, " conf=");
+                for (size_t i = 0; i < dspark_confs.size(); ++i)
+                    std::fprintf(stderr, "%s%.3f", i ? "," : "", dspark_confs[i]);
+            }
+            std::fprintf(stderr, "\n");
+        }
         commit_verify(1 + accepted);
         ++spec_steps;
         spec_drafted += uint64_t(d);
         spec_accepted += uint64_t(accepted);
-        if (accepted > 0) spec_reject_streak = 0;
-        else ++spec_reject_streak;
+        if (!used_dspark) {
+            if (accepted > 0) spec_reject_streak = 0;
+            else ++spec_reject_streak;
+        }
         for (int i = 0; i < accepted; ++i) {
             generated.push_back(draft[size_t(i)]);
-            copy_idx.append(draft[size_t(i)]);
+            if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(draft[size_t(i)]);
         }
         const uint32_t bonus = next_out[accepted];
         pending_token = bonus;
         if (!ignore_eos && bonus == eos()) return accepted > 0;
         generated.push_back(bonus);
-        copy_idx.append(bonus);
+        if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(bonus);
         return true;
     }
     validate(&pending_token, position, 1);
@@ -413,7 +470,7 @@ bool Ds41Cuda::spec_advance() {
     }
     if (!ignore_eos && pending_token == eos()) return false;
     generated.push_back(pending_token);
-    if (spec_draft_limit > 0) copy_idx.append(pending_token);
+    if (default_suffix_draft > 0 && spec_draft_limit > 0) copy_idx.append(pending_token);
     return true;
 }
 
@@ -835,8 +892,10 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
             moe(w, l, pos, n, /*is_prefill=*/false, expert_input);
             if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
             ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
+            if (dspark && dspark->tap_index(l) >= 0) dspark->capture_tap(l, h, pre, 0, n);
             lap(Ds41Prof::expert);
         }
+        if (dspark) dspark->ingest_context(pos, n);
         auto t_post_relay = Clock::time_point{};
         if (hi < cfg.n_layer) {
             relay(outgoing, true, pos, n);
@@ -945,6 +1004,7 @@ void Ds41Cuda::commit_verify(int k) {
         position = new_pos;
         cached_tokens.resize(position);
     }
+    if (dspark) dspark->rewind(int(position));
     verify_pending = VerifyPending{};
 }
 

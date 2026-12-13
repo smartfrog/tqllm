@@ -10,6 +10,8 @@
 #include "u4h_grouped_f32.hpp"
 #include "weight_format.hpp"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -26,6 +28,27 @@ namespace {
 void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
+
+struct DevBuf {
+    void *p = nullptr;
+    ~DevBuf() { if (p) cudaFree(p); }
+    template <typename T>
+    T *alloc(size_t n) {
+        if (p) { cudaFree(p); p = nullptr; }
+        check(cudaMalloc(&p, n * sizeof(T)));
+        return static_cast<T *>(p);
+    }
+    template <typename T>
+    T *upload(const std::vector<T> &v) {
+        T *d = alloc<T>(v.size());
+        check(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        return d;
+    }
+    template <typename T>
+    void download(std::vector<T> &v) const {
+        check(cudaMemcpy(v.data(), p, v.size() * sizeof(T), cudaMemcpyDeviceToHost));
+    }
+};
 
 }  // namespace
 
@@ -1217,6 +1240,225 @@ void test_fp16_swa_and_f32_math_parity() {
             for (int i = 0; i < top_k; ++i)
                 if (got_ids[size_t(t) * top_k + i] != idx[size_t(i)])
                     throw std::runtime_error("radix_topk_threshold selected IDs differ from CPU sort");
+        }
+    }
+}
+
+void test_dspark_kernels() {
+    std::mt19937 rng(20261213);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    // 1) ds41_dspark_swa_attn: D=64 and D=512, ring wrap, bidirectional block + SWA context + learned sinks.
+    for (int D : {64, 512}) {
+        for (int anchor_pos : {0, 3, 27}) {
+            constexpr int nh = 12, win = 19, ring_cap = 23, B = 5;
+            const float scale = 1.0f / std::sqrt(float(D));
+            std::vector<float> h_q(size_t(B) * nh * D), h_sinks(nh), h_ring(size_t(ring_cap) * D), h_blk(size_t(B) * D);
+            for (float &v : h_q) v = dist(rng);
+            for (float &v : h_sinks) v = dist(rng);
+            h_sinks[0] = -INFINITY;
+            for (float &v : h_ring) v = dist(rng);
+            for (float &v : h_blk) v = dist(rng);
+
+            DevBuf dq, ds, dr, db, dout;
+            auto *p_q = dq.upload(h_q);
+            auto *p_s = ds.upload(h_sinks);
+            auto *p_r = dr.upload(h_ring);
+            auto *p_b = db.upload(h_blk);
+            auto *p_o = dout.alloc<float>(h_q.size());
+            tqllm_cuda::ds41_dspark_swa_attn(p_q, p_s, p_r, p_b, p_o, nh, D, win, ring_cap, anchor_pos, B, scale, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<float> got(h_q.size(), 0.0f);
+            dout.download(got);
+
+            for (int t = 0; t < B; ++t) {
+                const int pos = anchor_pos + t;
+                const int ctx_lo = std::max(0, pos - win + 1);
+                const int n_ctx = std::max(0, anchor_pos - ctx_lo);
+                const int n_tot = n_ctx + B;
+                for (int h = 0; h < nh; ++h) {
+                    const float *qh = h_q.data() + (size_t(t) * nh + h) * D;
+                    std::vector<double> scores(static_cast<size_t>(n_tot));
+                    double m = std::max(double(h_sinks[size_t(h)]), -1e30);
+                    for (int k = 0; k < n_tot; ++k) {
+                        const float *kv = (k < n_ctx)
+                                              ? (h_ring.data() + size_t((ctx_lo + k) % ring_cap) * D)
+                                              : (h_blk.data() + size_t(k - n_ctx) * D);
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) dot += double(qh[d]) * double(kv[d]);
+                        scores[size_t(k)] = dot * double(scale);
+                        m = std::max(m, scores[size_t(k)]);
+                    }
+                    double den = std::exp(double(h_sinks[size_t(h)]) - m);
+                    std::vector<double> acc(size_t(D), 0.0);
+                    for (int k = 0; k < n_tot; ++k) {
+                        const double w = std::exp(scores[size_t(k)] - m);
+                        den += w;
+                        const float *kv = (k < n_ctx)
+                                              ? (h_ring.data() + size_t((ctx_lo + k) % ring_cap) * D)
+                                              : (h_blk.data() + size_t(k - n_ctx) * D);
+                        for (int d = 0; d < D; ++d) acc[size_t(d)] += w * double(kv[d]);
+                    }
+                    const float *go = got.data() + (size_t(t) * nh + h) * D;
+                    for (int d = 0; d < D; ++d) {
+                        const float ref = den > 0.0 ? float(acc[size_t(d)] / den) : 0.0f;
+                        if (!std::isfinite(go[d]) || std::fabs(go[d] - ref) > 2e-5f)
+                            throw std::runtime_error("ds41_dspark_swa_attn mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) ds41_hc_collapse_into: weighted pre and uniform mean into strided destination.
+    {
+        constexpr int hc = 4, H = 320, n = 5, stride = 960, col_off = 320;
+        std::vector<float> h_in(size_t(n) * hc * H), h_pre(size_t(n) * hc), h_dst(size_t(n) * stride, -7.0f);
+        for (float &v : h_in) v = dist(rng);
+        for (float &v : h_pre) v = dist(rng);
+        for (bool use_pre : {true, false}) {
+            DevBuf dh, dp, dd;
+            auto *p_h = dh.upload(h_in);
+            auto *p_p = dp.upload(h_pre);
+            auto *p_d = dd.upload(h_dst);
+            tqllm_cuda::ds41_hc_collapse_into(p_h, use_pre ? p_p : nullptr, p_d, col_off, stride, hc, H, n, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<float> got(h_dst.size());
+            dd.download(got);
+            for (int t = 0; t < n; ++t) {
+                for (int c = 0; c < stride; ++c) {
+                    float ref = -7.0f;
+                    if (c >= col_off && c < col_off + H) {
+                        const int i = c - col_off;
+                        double s = 0.0;
+                        for (int k = 0; k < hc; ++k) {
+                            const double w = use_pre ? double(h_pre[size_t(t) * hc + k]) : (1.0 / double(hc));
+                            s += w * double(h_in[(size_t(t) * hc + k) * H + i]);
+                        }
+                        ref = float(s);
+                    }
+                    if (std::fabs(got[size_t(t) * stride + c] - ref) > 1e-5f)
+                        throw std::runtime_error("ds41_hc_collapse_into mismatch");
+                }
+            }
+        }
+    }
+
+    // 3) ds41_dspark_gather_row (BF16, FP16, and OOB clamp to zero), add_inplace, and conf_dot.
+    {
+        constexpr int rows = 16, width = 256;
+        std::vector<float> h_src(size_t(rows) * width);
+        for (float &v : h_src) v = dist(rng);
+        std::vector<__nv_bfloat16> h_bf16(h_src.size());
+        std::vector<__half> h_fp16(h_src.size());
+        for (size_t i = 0; i < h_src.size(); ++i) {
+            h_bf16[i] = __float2bfloat16(h_src[i]);
+            h_fp16[i] = __float2half(h_src[i]);
+        }
+        DevBuf dbf, dfp, did, dof, doh;
+        auto *p_bf = dbf.upload(h_bf16);
+        auto *p_fp = dfp.upload(h_fp16);
+        auto *p_of = dof.alloc<float>(width);
+        auto *p_oh = doh.alloc<__half>(width);
+        for (bool is_bf16 : {true, false}) {
+            for (int id : {0, 11, -1, rows}) {
+                auto *p_id = did.upload(std::vector<int>{id});
+                tqllm_cuda::ds41_dspark_gather_row(is_bf16 ? static_cast<const void *>(p_bf) : static_cast<const void *>(p_fp),
+                                                   is_bf16, p_id, p_of, p_oh, rows, width, nullptr);
+                check(cudaDeviceSynchronize());
+                std::vector<float> gf(width);
+                std::vector<__half> gh(width);
+                dof.download(gf);
+                doh.download(gh);
+                for (int i = 0; i < width; ++i) {
+                    float ref = 0.0f;
+                    if (id >= 0 && id < rows) {
+                        const size_t idx = size_t(id) * width + i;
+                        ref = is_bf16 ? __bfloat162float(h_bf16[idx]) : __half2float(h_fp16[idx]);
+                    }
+                    if (std::fabs(gf[size_t(i)] - ref) > 1e-6f || std::fabs(__half2float(gh[size_t(i)]) - __half2float(__float2half(ref))) > 1e-5f)
+                        throw std::runtime_error("ds41_dspark_gather_row mismatch");
+                }
+            }
+        }
+
+        // add_inplace + conf_dot
+        constexpr int H = 5120, R = 256;
+        std::vector<float> h_a(H), h_b(H), h_cw(H + R), h_m(R);
+        for (float &v : h_a) v = dist(rng);
+        for (float &v : h_b) v = dist(rng);
+        for (float &v : h_cw) v = dist(rng) * 0.02f;
+        for (float &v : h_m) v = dist(rng);
+        DevBuf da, db, dcw, dm, dp;
+        auto *p_a = da.upload(h_a);
+        auto *p_b = db.upload(h_b);
+        tqllm_cuda::ds41_dspark_add_inplace(p_a, p_b, H, nullptr);
+        auto *p_cw = dcw.upload(h_cw);
+        auto *p_m = dm.upload(h_m);
+        auto *p_prob = dp.alloc<float>(1);
+        tqllm_cuda::ds41_dspark_conf_dot(p_cw, p_a, p_m, H, R, p_prob, nullptr);
+        check(cudaDeviceSynchronize());
+        std::vector<float> ga(H), gp(1);
+        da.download(ga);
+        dp.download(gp);
+        double dot = 0.0;
+        for (int i = 0; i < H; ++i) {
+            const float ref_a = h_a[size_t(i)] + h_b[size_t(i)];
+            if (std::fabs(ga[size_t(i)] - ref_a) > 1e-6f) throw std::runtime_error("ds41_dspark_add_inplace mismatch");
+            dot += double(h_cw[size_t(i)]) * double(ref_a);
+        }
+        for (int i = 0; i < R; ++i) dot += double(h_cw[size_t(H + i)]) * double(h_m[size_t(i)]);
+        const float ref_p = float(1.0 / (1.0 + std::exp(-dot)));
+        if (!std::isfinite(gp[0]) || std::fabs(gp[0] - ref_p) > 1e-5f)
+            throw std::runtime_error("ds41_dspark_conf_dot mismatch");
+    }
+
+    // 4) ds41_dspark_f32_to_half_rowscale + ds41_dspark_scale_rows: normal rows (scale == 1) and BOS outlier (> 65504).
+    {
+        constexpr int rows = 3, cols = 768, out_cols = 256;
+        std::vector<float> h_x(size_t(rows) * cols);
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) h_x[size_t(r) * cols + c] = dist(rng) * (r == 0 ? 10.0f : 1.0f);
+        }
+        // Row 1: BOS attention-sink outlier > FP16 max (65504); Row 2: moderate > 64.
+        h_x[size_t(1) * cols + 17] = 351700.0f;
+        h_x[size_t(1) * cols + 99] = -120000.0f;
+        h_x[size_t(2) * cols + 5] = -256.0f;
+        DevBuf dx, dh, ds, dy;
+        auto *p_x = dx.upload(h_x);
+        auto *p_h = dh.alloc<__half>(size_t(rows) * cols);
+        auto *p_s = ds.alloc<float>(rows);
+        tqllm_cuda::ds41_dspark_f32_to_half_rowscale(p_x, p_h, p_s, rows, cols, nullptr);
+        std::vector<float> h_y(size_t(rows) * out_cols, 1.5f);
+        auto *p_y = dy.upload(h_y);
+        tqllm_cuda::ds41_dspark_scale_rows(p_y, p_s, rows, out_cols, nullptr);
+        check(cudaDeviceSynchronize());
+
+        std::vector<__half> gh(size_t(rows) * cols);
+        std::vector<float> gs(rows), gy(size_t(rows) * out_cols);
+        dh.download(gh);
+        ds.download(gs);
+        dy.download(gy);
+        if (gs[0] != 1.0f) throw std::runtime_error("rowscale: small row must keep scale 1.0");
+        if (!std::isfinite(gs[1]) || std::fabs(gs[1] - 351700.0f / 64.0f) > 1e-2f)
+            throw std::runtime_error("rowscale: BOS outlier scale mismatch");
+        if (std::fabs(gs[2] - 4.0f) > 1e-4f) throw std::runtime_error("rowscale: moderate row scale mismatch");
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const float v = __half2float(gh[size_t(r) * cols + c]);
+                if (!std::isfinite(v) || std::fabs(v) > 64.5f)
+                    throw std::runtime_error("rowscale: half output overflowed or non-finite");
+                const float recon = v * gs[size_t(r)];
+                const float orig = h_x[size_t(r) * cols + c];
+                const float tol = std::max(1e-2f, std::fabs(orig) * 2e-3f);
+                if (std::fabs(recon - orig) > tol)
+                    throw std::runtime_error("rowscale: reconstructed input mismatch");
+            }
+            for (int c = 0; c < out_cols; ++c) {
+                const float ref_y = 1.5f * gs[size_t(r)];
+                if (std::fabs(gy[size_t(r) * out_cols + c] - ref_y) > 1e-3f)
+                    throw std::runtime_error("scale_rows: output scale mismatch");
+            }
         }
     }
 }

@@ -720,6 +720,25 @@ void test_adaptive_heat_policy() {
         try { (void) ds41_parse_suffix_draft_env(bad); } catch (const std::invalid_argument &) { threw = true; }
         check(threw, "TQLLM_DS41_SUFFIX_DRAFT parser rejects out-of-range/malformed values");
     }
+    check(ds41_parse_dspark_conf_env(nullptr) < 0.0f &&
+          ds41_parse_dspark_conf_env("") < 0.0f &&
+          ds41_parse_dspark_conf_env("auto") < 0.0f &&
+          ds41_parse_dspark_conf_env(" AUTO ") < 0.0f &&
+          ds41_parse_dspark_conf_env("off") == 0.0f &&
+          ds41_parse_dspark_conf_env("0") == 0.0f &&
+          ds41_parse_dspark_conf_env(" 0.65 ") == 0.65f &&
+          ds41_parse_dspark_conf_env("1.0") == 1.0f,
+          "TQLLM_DS41_DSPARK_CONF parser handles auto, off/0 and [0.0, 1.0]");
+    check(ds41_resolve_dspark_conf(-1.0f, true) == kDs41DsparkAutoConfPartial &&
+          ds41_resolve_dspark_conf(-1.0f, false) == kDs41DsparkAutoConfFull &&
+          ds41_resolve_dspark_conf(0.0f, true) == 0.0f &&
+          ds41_resolve_dspark_conf(0.5f, false) == 0.5f,
+          "ds41_resolve_dspark_conf picks hardware-aware defaults and preserves explicit overrides");
+    for (const char *bad : {"-0.1", "1.01", "0.5x", "nan", "inf", "abc"}) {
+        bool threw = false;
+        try { (void) ds41_parse_dspark_conf_env(bad); } catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "TQLLM_DS41_DSPARK_CONF parser rejects out-of-range/malformed values");
+    }
     check(ds41_can_verify_tokens(1, 64, 512) &&
           !ds41_can_verify_tokens(2, 512, 512) &&
           !ds41_can_verify_tokens(5, 516, 512) &&

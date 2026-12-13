@@ -1,0 +1,207 @@
+#include "ds41_dspark_config.hpp"
+
+#include <cstdio>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace tqllm;
+
+namespace {
+
+void check(bool cond, const char * msg) {
+    if (!cond) throw std::runtime_error(std::string("ds41_dspark_schema FAIL: ") + msg);
+}
+
+Ds41Config make_target_cfg() {
+    Ds41Config t;
+    t.n_layer = 40;
+    t.vocab = 128;
+    t.hidden = 64;
+    t.ff_exp = 32;
+    t.n_heads = 4;
+    t.head_dim = 32;
+    t.rope_dim = 8;
+    t.q_lora_rank = 16;
+    t.o_groups = 2;
+    t.o_lora_rank = 16;
+    t.hc_mult = 4;
+    return t;
+}
+
+GgufFile make_mock_dspark(const Ds41Config & t, bool sliced_oa, bool with_conf) {
+    GgufFile g;
+    g.kv["general.architecture"].str = "dflash";
+    g.kv["dflash.block_count"].num = 2;
+    g.kv["dflash.embedding_length"].num = t.hidden;
+    g.kv["dflash.expert_feed_forward_length"].num = t.ff_exp;
+    g.kv["dflash.attention.head_count"].num = t.n_heads;
+    g.kv["dflash.attention.key_length"].num = t.head_dim;
+    g.kv["dflash.rope.dimension_count"].num = t.rope_dim;
+    g.kv["dflash.attention.q_lora_rank"].num = t.q_lora_rank;
+    g.kv["dflash.attention.output_group_count"].num = t.o_groups;
+    g.kv["dflash.attention.output_lora_rank"].num = t.o_lora_rank;
+    g.kv["dflash.attention.sliding_window"].num = 32;
+    g.kv["dflash.rope.freq_base"].num = 10000.0;
+    g.kv["dflash.attention.layer_norm_rms_epsilon"].num = 1e-6;
+    g.kv["dflash.hyper_connection.count"].num = t.hc_mult;
+    g.kv["dflash.hyper_connection.sinkhorn_iterations"].num = 20;
+    g.kv["dflash.hyper_connection.epsilon"].num = 1e-6;
+    g.kv["dflash.hyper_connection.single_pass"].num = 1.0;
+    g.kv["dflash.expert_count"].num = 8;
+    g.kv["dflash.expert_used_count"].num = 2;
+    g.kv["dflash.expert_shared_count"].num = 1;
+    g.kv["dflash.block_size"].num = 5;
+    g.kv["tokenizer.ggml.mask_token_id"].num = 127;
+    g.kv["dflash.sample_from_anchor"].num = 1.0;
+    g.kv["dflash.has_confidence_head"].num = with_conf ? 1.0 : 0.0;
+    g.kv["dflash.target_layers"].arr = {37.0, 38.0, 39.0};
+
+    auto add = [&](const std::string & name, uint32_t type, std::vector<uint64_t> ne) {
+        GgufTensor ten;
+        ten.type = type;
+        ten.ne = std::move(ne);
+        uint64_t elems = 1;
+        for (uint64_t d : ten.ne) elems *= d;
+        ten.bytes = elems * 2;
+        g.tensors.emplace(name, std::move(ten));
+    };
+
+    const uint64_t H = uint64_t(t.hidden), F = uint64_t(t.ff_exp), D = uint64_t(t.head_dim);
+    const uint64_t nh = uint64_t(t.n_heads), qr = uint64_t(t.q_lora_rank);
+    const uint64_t og = uint64_t(t.o_groups), orank = uint64_t(t.o_lora_rank);
+    const uint64_t hc = uint64_t(t.hc_mult), hc_dim = hc * H, hc_mix = (2 + hc) * hc;
+    const uint64_t E = 8, R = 16, V = uint64_t(t.vocab);
+
+    add("fc.weight", GGML_Q8_0, {3 * H, H});
+    add("enc.output_norm.weight", GGML_F32, {H});
+    add("output_norm.weight", GGML_F32, {H});
+    add("markov_w1.weight", GGML_BF16, {R, V});
+    add("markov_w2.weight", GGML_BF16, {R, V});
+    if (with_conf) add("conf_proj.weight", GGML_F32, {H + R, 1});
+
+    for (int l = 0; l < 2; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add(p + "attn_norm.weight", GGML_F32, {H});
+        add(p + "ffn_norm.weight", GGML_F32, {H});
+        add(p + "attn_q_a.weight", GGML_Q8_0, {H, qr});
+        add(p + "attn_q_a_norm.weight", GGML_F32, {qr});
+        add(p + "attn_q_b.weight", GGML_Q8_0, {qr, nh * D});
+        add(p + "attn_kv.weight", GGML_Q8_0, {H, D});
+        add(p + "attn_kv_a_norm.weight", GGML_F32, {D});
+        add(p + "attn_sinks.weight", GGML_F32, {nh});
+        if (sliced_oa) {
+            for (uint64_t gr = 0; gr < og; ++gr)
+                add(p + "attn_output_a.slice." + std::to_string(gr) + ".weight", GGML_X3, {(nh * D) / og, orank});
+        } else {
+            add(p + "attn_output_a.weight", GGML_Q8_0, {(nh * D) / og, og * orank});
+        }
+        add(p + "attn_output_b.weight", GGML_Q8_0, {og * orank, H});
+        add(p + "hc_attn_fn.weight", GGML_F32, {hc_dim, hc_mix});
+        add(p + "hc_attn_base.weight", GGML_F32, {hc_mix});
+        add(p + "hc_attn_scale.weight", GGML_F32, {3});
+        add(p + "hc_ffn_fn.weight", GGML_F32, {hc_dim, hc_mix});
+        add(p + "hc_ffn_base.weight", GGML_F32, {hc_mix});
+        add(p + "hc_ffn_scale.weight", GGML_F32, {3});
+        add(p + "ffn_gate_inp.weight", GGML_F32, {H, E});
+        add(p + "exp_probs_b.bias", GGML_F32, {E});
+        add(p + "ffn_gate_shexp.weight", GGML_Q8_0, {H, F});
+        add(p + "ffn_up_shexp.weight", GGML_Q8_0, {H, F});
+        add(p + "ffn_down_shexp.weight", GGML_Q8_0, {F, H});
+        add(p + "ffn_gate_exps.weight", GGML_MXFP4, {H, F, E});
+        add(p + "ffn_up_exps.weight", GGML_MXFP4, {H, F, E});
+        add(p + "ffn_down_exps.weight", GGML_MXFP4, {F, H, E});
+    }
+    return g;
+}
+
+template <class Fn>
+void expect_throw(Fn && fn, const char * msg) {
+    bool threw = false;
+    try { fn(); } catch (const std::exception &) { threw = true; }
+    check(threw, msg);
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+    if (argc == 4 && std::string(argv[1]) == "--real") {
+        const GgufFile tg = gguf_open(argv[2]);
+        const Ds41Config tc = ds41_parse_config(tg);
+        const GgufFile dg = ds41_open_dspark(argv[3]);
+        const Ds41DsparkConfig dc = ds41_parse_dspark_config(dg, tc);
+        ds41_validate_dspark_schema(dg, dc);
+        const size_t est = ds41_dspark_estimate_bytes(argv[3]);
+        check(est > (size_t(512) << 20), "estimated DSpark VRAM footprint is plausible");
+        std::printf("ds41_dspark_schema --real OK: layers=%d B=%d E=%d K=%d rank=%d conf=%d est=%.2f GiB (%s)\n",
+                    dc.n_layer, dc.block_size, dc.n_experts, dc.n_experts_used, dc.markov_rank,
+                    int(dc.has_confidence_head), double(est) / double(size_t(1) << 30), argv[3]);
+        return 0;
+    }
+    const Ds41Config target = make_target_cfg();
+
+    // 1. Valid unified GGUF schema (with confidence head) and sliced EXL3 schema (without confidence head).
+    {
+        const GgufFile g = make_mock_dspark(target, /*sliced_oa=*/false, /*with_conf=*/true);
+        const Ds41DsparkConfig c = ds41_parse_dspark_config(g, target);
+        check(c.n_layer == 2 && c.block_size == 5 && c.markov_rank == 16 && c.has_confidence_head &&
+              c.hc_single_pass && c.target_layers == std::vector<int>({37, 38, 39}),
+              "parsed unified DSpark config matches metadata");
+        ds41_validate_dspark_schema(g, c);
+    }
+    {
+        const GgufFile g = make_mock_dspark(target, /*sliced_oa=*/true, /*with_conf=*/false);
+        const Ds41DsparkConfig c = ds41_parse_dspark_config(g, target);
+        check(!c.has_confidence_head, "disabled confidence head parsed cleanly");
+        ds41_validate_dspark_schema(g, c);
+    }
+
+    // 2. Rejection checks: bad arch, mismatched geometry, invalid block_size, out-of-range tap, missing/bad tensor.
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["general.architecture"].str = "deepseek41";
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects non-dflash architecture");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.embedding_length"].num = 128;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects hidden mismatch vs target");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.block_size"].num = 1;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects block_size < 2");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["dflash.target_layers"].arr = {37.0, 40.0};
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects target_layer >= target.n_layer");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        bad.kv["tokenizer.ggml.mask_token_id"].num = 128;
+        expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects mask_token_id >= vocab");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        const Ds41DsparkConfig c = ds41_parse_dspark_config(bad, target);
+        bad.tensors.erase("blk.1.attn_sinks.weight");
+        expect_throw([&] { ds41_validate_dspark_schema(bad, c); }, "rejects missing layer tensor");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, true, true);
+        const Ds41DsparkConfig c = ds41_parse_dspark_config(bad, target);
+        bad.tensors["blk.0.attn_output_a.slice.1.weight"].ne[1] = 999;
+        expect_throw([&] { ds41_validate_dspark_schema(bad, c); }, "rejects wrong sliced oa shape");
+    }
+    {
+        GgufFile bad = make_mock_dspark(target, false, true);
+        const Ds41DsparkConfig c = ds41_parse_dspark_config(bad, target);
+        bad.tensors["conf_proj.weight"].ne[0] = 64;  // missing markov_rank
+        expect_throw([&] { ds41_validate_dspark_schema(bad, c); }, "rejects wrong conf_proj shape");
+    }
+
+    std::puts("ds41_dspark_schema: ok");
+    return 0;
+}

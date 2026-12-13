@@ -62,6 +62,8 @@ void check_ds41_split(TpComm &comm, const GgufFile &g, const Ds41Config &cfg, ui
     for (const auto *values : {&cfg.compress_ratios, &cfg.kv_src_of, &cfg.topk_src_of})
         for (int v : *values) add(v);
     add(ds41_prompt_reuse(o));
+    add(o.draft_model.empty() ? 0 : 1);
+    for (unsigned char ch : o.draft_model) add(int(ch));
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * comm.world());
     comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);
@@ -98,10 +100,11 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             check_ds41_split(*comm, *ds, ds_cfg, c, o, margin);
             const uint64_t base_fixed = std::max(uint64_t(2) << 30, margin);
             const uint64_t head_bytes = ds->tensors.at("output.weight").bytes;
-            // output.weight is allocated only on the last rank (hi == n_layer), not on every rank:
-            // charge it to cost.back() so agree_split balances VRAM and expert slots across all ranks.
+            const uint64_t dspark_bytes = o.draft_model.empty() ? 0 : uint64_t(ds41_dspark_estimate_bytes(o.draft_model));
+            // output.weight and DSpark are allocated only on the last rank (hi == n_layer), not on every rank:
+            // charge both to cost.back() so agree_split balances VRAM and expert slots across all ranks.
             fixed = base_fixed;
-            const uint64_t my_fixed = base_fixed + (comm->rank() == comm->world() - 1 ? head_bytes : 0);
+            const uint64_t my_fixed = base_fixed + (comm->rank() == comm->world() - 1 ? (head_bytes + dspark_bytes) : 0);
             const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0;
             const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
             struct SplitInit { uint64_t vram_budget, host_avail; };
@@ -116,7 +119,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             }
             shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
             cost = ds41_split_costs(*ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
-            if (!cost.empty()) cost.back() += head_bytes;
+            if (!cost.empty()) cost.back() += head_bytes + dspark_bytes;
             clean_cut = [&](uint32_t cut) { return ds41_cut(ds_cfg, int(cut)).clean(); };
         } else {
             qwen35_split_costs(m, c, slots, o, cost, fixed);
@@ -127,7 +130,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     }
     auto load = [&](uint32_t ctx) {
         return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes,
-                                     ds41_prompt_reuse(o), shared_host_avail)
+                                     ds41_prompt_reuse(o), shared_host_avail, o.draft_model)
                   : make_qwen35_split_engine(m, t, ctx, slots, o, comm);
     };
     auto sync_ds41_window = [&](Engine &e) {
@@ -140,12 +143,18 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             std::vector<int32_t> bars(static_cast<size_t>(comm->world()), 0);
             comm->ctl_all_gather(&bar, bars.data(), sizeof bar);
         }
-        const int32_t local_win = ds41_prefill_window(e);
-        std::vector<int32_t> all(static_cast<size_t>(comm->world()), 0);
-        comm->ctl_all_gather(&local_win, all.data(), sizeof local_win);
-        int agreed = local_win;
-        for (int32_t w : all) agreed = std::min(agreed, int(w));
+        struct WinSync { int32_t win; int32_t any_partial; };
+        const WinSync mine{int32_t(ds41_prefill_window(e)), ds41_has_partial_experts(e) ? 1 : 0};
+        std::vector<WinSync> all(static_cast<size_t>(comm->world()));
+        comm->ctl_all_gather(&mine, all.data(), sizeof mine);
+        int agreed = mine.win;
+        bool cluster_partial = false;
+        for (const auto &r : all) {
+            agreed = std::min(agreed, int(r.win));
+            if (r.any_partial) cluster_partial = true;
+        }
         ds41_set_prefill_window(e, agreed);
+        ds41_sync_dspark_conf(e, cluster_partial);
     };
     auto wrap = [&](std::unique_ptr<Engine> e) {
         return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), o.tp_rank);
@@ -212,8 +221,8 @@ void register_builtin_engines() {
                      }, [](const std::string &m, const std::string &t, uint32_t c, int slots, const EngineOptions &o) {
                          one_slot(slots, "DeepSeek-V4.1");
                          tqllm::require_mma("DeepSeek-V4.1 (CUDA engine)");
-                         if (o.native_mtp || !o.draft_model.empty() || !o.lora.empty())
-                             throw std::invalid_argument("DeepSeek-V4.1 does not support a drafter or LoRA");
+                         if (o.native_mtp || !o.lora.empty())
+                             throw std::invalid_argument("DeepSeek-V4.1 does not support --mtp or LoRA (pass a DSpark drafter via -md)");
                          if (o.split_experts || (o.tp_world > 1 && !o.split_layers))
                              throw std::invalid_argument("DeepSeek-V4.1 uses --split layer for multiple GPUs");
                          const auto g = gguf_open(m);
@@ -223,7 +232,7 @@ void register_builtin_engines() {
                          const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
                          const bool reuse = ds41_prompt_reuse(o);
                          if (!o.fit) {
-                             auto e = make_ds41_engine(g, cfg, c, {0, layers}, {}, 0, true, margin, nullptr, reuse);
+                             auto e = make_ds41_engine(g, cfg, c, {0, layers}, {}, 0, true, margin, nullptr, reuse, 0, o.draft_model);
                              ds41_fit_host_tier(*e);
                              return e;
                          }
@@ -231,7 +240,7 @@ void register_builtin_engines() {
                          for (uint32_t ctx = c;;) {
                              size_t planned_exp = 0;
                              auto e = fit_try_load([&] {
-                                 return make_ds41_engine(g, cfg, ctx, {0, layers}, {}, 0, true, margin, &planned_exp, reuse);
+                                 return make_ds41_engine(g, cfg, ctx, {0, layers}, {}, 0, true, margin, &planned_exp, reuse, 0, o.draft_model);
                              }, [] { cudaGetLastError(); });
                              size_t tot = 0;
                              size_t fr = device_free_bytes(&tot);

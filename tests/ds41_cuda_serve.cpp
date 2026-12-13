@@ -1,15 +1,20 @@
 // DeepSeek-V4.1 CUDA engine as the server drives it: chunked prefill, client sampling, idle drain, and layer-major
 // prefill on lent expert banks with a cancel at every prefill check. Part of test-ds41-cuda-parity (fixture from
 // ds41_ref.cpp).
+#include "device_caps.hpp"
 #include "ds41_config.hpp"
 #include "ds41_cpu_ref.hpp"
 #include "ds41_cuda_impl.hpp"
 #include "ds41_fp4_kv.cuh"
 #include "engine.hpp"
 #include "gguf.hpp"
+#include "platform/os_file.hpp"
 #include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
+#include "tqllm/model.hpp"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -18,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -888,6 +894,238 @@ void test_verify_commit_and_suffix_copy(const std::string &iq_path) {
     run_suffix_pair(true);
 }
 
+std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cfg) {
+    const std::string path = dir + "/dspark-synth.gguf";
+    OaGgufBuilder b;
+    constexpr uint32_t L = 2, E = 8, K = 2, R = 32, B = 5, win = 32;
+    const uint64_t H = uint64_t(cfg.hidden), F = uint64_t(cfg.ff_exp), D = uint64_t(cfg.head_dim);
+    const uint64_t nh = uint64_t(cfg.n_heads), qr = uint64_t(cfg.q_lora_rank);
+    const uint64_t og = uint64_t(cfg.o_groups), orank = uint64_t(cfg.o_lora_rank);
+    const uint64_t hc = uint64_t(cfg.hc_mult), hc_dim = hc * H, hc_mix = (2 + hc) * hc;
+    const uint64_t V = uint64_t(cfg.vocab);
+    const std::vector<uint32_t> taps = {uint32_t(std::max(0, cfg.n_layer - 2)), uint32_t(cfg.n_layer - 1)};
+    const uint64_t n_taps = uint64_t(taps.size());
+
+    b.kv_str("general.architecture", "dflash");
+    b.kv_u32("dflash.block_count", L);
+    b.kv_u32("dflash.embedding_length", uint32_t(H));
+    b.kv_u32("dflash.expert_feed_forward_length", uint32_t(F));
+    b.kv_u32("dflash.attention.head_count", uint32_t(nh));
+    b.kv_u32("dflash.attention.key_length", uint32_t(D));
+    b.kv_u32("dflash.rope.dimension_count", uint32_t(cfg.rope_dim));
+    b.kv_u32("dflash.attention.q_lora_rank", uint32_t(qr));
+    b.kv_u32("dflash.attention.output_group_count", uint32_t(og));
+    b.kv_u32("dflash.attention.output_lora_rank", uint32_t(orank));
+    b.kv_u32("dflash.attention.sliding_window", win);
+    b.kv_f32("dflash.rope.freq_base", cfg.rope_theta);
+    b.kv_f32("dflash.attention.layer_norm_rms_epsilon", cfg.rms_eps);
+    b.kv_u32("dflash.hyper_connection.count", uint32_t(hc));
+    b.kv_u32("dflash.hyper_connection.sinkhorn_iterations", 10);
+    b.kv_f32("dflash.hyper_connection.epsilon", 1e-6f);
+    b.kv_bool("dflash.hyper_connection.single_pass", true);
+    b.kv_u32("dflash.expert_count", E);
+    b.kv_u32("dflash.expert_used_count", K);
+    b.kv_u32("dflash.expert_shared_count", 1);
+    b.kv_u32("dflash.block_size", B);
+    b.kv_u32("tokenizer.ggml.mask_token_id", uint32_t(V - 1));
+    b.kv_bool("dflash.sample_from_anchor", true);
+    b.kv_bool("dflash.has_confidence_head", true);
+    b.kv_arr<uint32_t>("dflash.target_layers", 4, taps);
+
+    uint32_t state = 0x12345678u;
+    auto next_f = [&]() {
+        state = state * 1664525u + 1013904223u;
+        return (float(int32_t(state >> 8)) / float(1 << 23)) * 0.05f;
+    };
+    auto add_f32_rand = [&](const std::string &name, std::vector<uint64_t> ne, float bias = 0.0f) {
+        uint64_t n = 1;
+        for (uint64_t d : ne) n *= d;
+        std::vector<float> v(static_cast<size_t>(n));
+        for (float &x : v) x = bias + next_f();
+        b.add_f32(name, std::move(ne), v);
+    };
+    auto add_bf16_rand = [&](const std::string &name, std::vector<uint64_t> ne) {
+        uint64_t n = 1;
+        for (uint64_t d : ne) n *= d;
+        std::vector<uint8_t> raw(size_t(n) * 2);
+        auto *p = reinterpret_cast<__nv_bfloat16 *>(raw.data());
+        for (uint64_t i = 0; i < n; ++i) p[i] = __float2bfloat16(next_f());
+        b.add_raw(name, GGML_BF16, std::move(ne), std::move(raw));
+    };
+    auto add_f16_rand = [&](const std::string &name, std::vector<uint64_t> ne) {
+        uint64_t n = 1;
+        for (uint64_t d : ne) n *= d;
+        std::vector<uint8_t> raw(size_t(n) * 2);
+        auto *p = reinterpret_cast<__half *>(raw.data());
+        for (uint64_t i = 0; i < n; ++i) p[i] = __float2half(next_f());
+        b.add_raw(name, GGML_F16, std::move(ne), std::move(raw));
+    };
+    auto add_mxfp4_rand = [&](const std::string &name, uint64_t cols, uint64_t rows, uint64_t exps) {
+        const uint64_t blocks = (cols / 32) * rows * exps;
+        std::vector<uint8_t> raw(size_t(blocks) * 17);
+        for (uint64_t bl = 0; bl < blocks; ++bl) {
+            uint8_t *dst = raw.data() + size_t(bl) * 17;
+            dst[0] = 123;  // 2^-4 scale
+            for (int j = 0; j < 16; ++j) {
+                state = state * 1664525u + 1013904223u;
+                dst[1 + j] = uint8_t((state >> 16) & 0xffu);
+            }
+        }
+        b.add_raw(name, GGML_MXFP4, {cols, rows, exps}, std::move(raw));
+    };
+
+    add_f32_rand("fc.weight", {n_taps * H, H});
+    add_f32_rand("enc.output_norm.weight", {H}, 1.0f);
+    add_f32_rand("output_norm.weight", {H}, 1.0f);
+    add_bf16_rand("markov_w1.weight", {R, V});
+    add_f16_rand("markov_w2.weight", {R, V});
+    // Zero confidence weights -> sigmoid(0) == 0.5 so default threshold (0.0) always emits all drafts.
+    b.add_f32("conf_proj.weight", {H + R, 1}, std::vector<float>(size_t(H + R), 0.0f));
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32_rand(p + "attn_norm.weight", {H}, 1.0f);
+        add_f32_rand(p + "ffn_norm.weight", {H}, 1.0f);
+        add_f32_rand(p + "attn_q_a.weight", {H, qr});
+        add_f32_rand(p + "attn_q_a_norm.weight", {qr}, 1.0f);
+        add_f32_rand(p + "attn_q_b.weight", {qr, nh * D});
+        add_f32_rand(p + "attn_kv.weight", {H, D});
+        add_f32_rand(p + "attn_kv_a_norm.weight", {D}, 1.0f);
+        add_f32_rand(p + "attn_sinks.weight", {nh});
+        add_f32_rand(p + "attn_output_a.weight", {(nh * D) / og, og * orank});
+        add_f32_rand(p + "attn_output_b.weight", {og * orank, H});
+        add_f32_rand(p + "hc_attn_fn.weight", {hc_dim, hc_mix});
+        add_f32_rand(p + "hc_attn_base.weight", {hc_mix});
+        add_f32_rand(p + "hc_attn_scale.weight", {3}, 0.1f);
+        add_f32_rand(p + "hc_ffn_fn.weight", {hc_dim, hc_mix});
+        add_f32_rand(p + "hc_ffn_base.weight", {hc_mix});
+        add_f32_rand(p + "hc_ffn_scale.weight", {3}, 0.1f);
+        add_f32_rand(p + "ffn_gate_inp.weight", {H, E});
+        add_f32_rand(p + "exp_probs_b.bias", {E});
+        add_f32_rand(p + "ffn_gate_shexp.weight", {H, F});
+        add_f32_rand(p + "ffn_up_shexp.weight", {H, F});
+        add_f32_rand(p + "ffn_down_shexp.weight", {F, H});
+        add_mxfp4_rand(p + "ffn_gate_exps.weight", H, F, E);
+        add_mxfp4_rand(p + "ffn_up_exps.weight", H, F, E);
+        add_mxfp4_rand(p + "ffn_down_exps.weight", F, H, E);
+    }
+    b.write(path);
+    return path;
+}
+
+void test_dspark_end_to_end_parity(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    const std::string dir = std::filesystem::path(iq_path).parent_path().string();
+    const std::string dspark_path = write_synth_dspark_gguf(dir, cfg);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const uint32_t V = uint32_t(cfg.vocab);
+    const uint32_t ctx = 512;
+
+    // Non-repeating prompt so SuffixCopy never fires and every draft comes from DSpark.
+    std::vector<uint32_t> prompt(260);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 7 + (i / 11) * 3 + 1) % V);
+
+    // 1) 1-GPU DSpark parity (greedy, sampled+penalties, chunked prefill, turn-2 prefix reuse, spec_abort).
+    auto run_1gpu = [&](bool sampled) {
+        auto off = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true, 0, "");
+        auto on = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true, 0, dspark_path);
+        off->set_ignore_eos(true);
+        on->set_ignore_eos(true);
+        if (sampled) {
+            off->set_sampling(0.7f, 0.9f, 16, 9876u, 0.25f);
+            off->set_penalties(1.15f, 0.2f);
+            on->set_sampling(0.7f, 0.9f, 16, 9876u, 0.25f);
+            on->set_penalties(1.15f, 0.2f);
+        }
+        uint64_t st_off[5] = {}, st_on[5] = {};
+        const auto toks_off = off->generate_spec(prompt, 10, -1, st_off);
+        const auto toks_on = on->generate_spec(prompt, 10, 4, st_on);
+        check(st_off[1] == 0 && st_on[1] >= 4, "1-GPU DSpark proposed neural drafts");
+        check(toks_on == toks_off, sampled ? "1-GPU DSpark sampled+penalties matches baseline token-for-token"
+                                           : "1-GPU DSpark greedy matches baseline token-for-token");
+
+        if (!sampled && toks_on.size() >= 6) {
+            // Turn-2 prefix reuse after DSpark speculative decode + rollback:
+            std::vector<uint32_t> turn2 = prompt;
+            turn2.insert(turn2.end(), toks_on.begin(), toks_on.begin() + 5);
+            turn2.push_back((toks_on[5] + 2) % V);
+            const auto t2_on = on->generate_spec(turn2, 6, 4, nullptr);
+            const auto t2_off = off->generate_spec(turn2, 6, -1, nullptr);
+            check(t2_on == t2_off, "1-GPU DSpark turn-2 prefix reuse matches baseline");
+
+            // Chunked prefill + spec_abort:
+            ds41_set_prefill_window(*on, 128);
+            on->spec_abort(0);
+            on->spec_prefill_begin(prompt, 10, 4);
+            while (on->spec_prefill_step()) {}
+            while (on->spec_advance()) {}
+            uint64_t st_chunk[5] = {};
+            const auto t_chunk = on->spec_finish(st_chunk);
+            check(st_chunk[1] >= 4 && t_chunk == toks_off, "1-GPU DSpark chunked prefill matches baseline");
+        }
+    };
+    run_1gpu(false);
+    run_1gpu(true);
+
+    // 2) 2-GPU split DSpark parity + mismatched draft_model rejection (when 2+ Ampere+ GPUs are present).
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) == cudaSuccess && devices >= 2 && device_caps(1).mma_m16n8) {
+        const int port = 50500 + int(os::process_id() % 9000);
+        auto open_split = [&](int id, const std::string &draft, int p) {
+            EngineOptions opt;
+            opt.split_layers = true;
+            opt.tp_world = 2;
+            opt.tp_rank = id;
+            opt.tp_peer = "127.0.0.1";
+            opt.tp_port = p;
+            opt.fit = false;
+            opt.split_at = {2};  // rank 0: 0..1, rank 1: 2..5 (owns taps 4..5 + DSpark)
+            opt.draft_model = draft;
+            const auto status = cudaSetDevice(id);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            return std::make_unique<Model>(iq_path, "", ctx, 1, opt);
+        };
+        auto peer = std::async(std::launch::async, [&] {
+            auto m1 = open_split(1, dspark_path, port);
+            m1->follow();
+        });
+        {
+            auto m0 = open_split(0, dspark_path, port);
+            m0->set_ignore_eos(true);
+            uint64_t st_off[5] = {}, st_on[5] = {};
+            const auto t_off = m0->generate_spec(prompt, 8, -1, st_off);
+            m0->spec_abort(0);
+            const auto t_on = m0->generate_spec(prompt, 8, 4, st_on);
+            check(st_off[1] == 0 && st_on[1] >= 4, "2-GPU DSpark proposed neural drafts");
+            check(t_on == t_off, "2-GPU DSpark greedy matches baseline token-for-token");
+            if (t_on.size() >= 5) {
+                std::vector<uint32_t> turn2 = prompt;
+                turn2.insert(turn2.end(), t_on.begin(), t_on.begin() + 4);
+                turn2.push_back((t_on[4] + 1) % V);
+                const auto t2_on = m0->generate_spec(turn2, 6, 4, nullptr);
+                m0->spec_abort(0);
+                const auto t2_off = m0->generate_spec(turn2, 6, -1, nullptr);
+                check(t2_on == t2_off, "2-GPU DSpark turn-2 prefix reuse matches baseline");
+            }
+        }
+        peer.get();
+
+        // Mismatched draft_model between ranks must be rejected cleanly without deadlock.
+        auto mis = [&](int id) {
+            try {
+                (void) open_split(id, id == 0 ? dspark_path : "", port + 1);
+            } catch (const std::invalid_argument &e) {
+                return std::string(e.what()).find("same context, fit settings") != std::string::npos;
+            }
+            return false;
+        };
+        auto mpeer = std::async(std::launch::async, mis, 1);
+        const bool m0_refused = mis(0);
+        check(mpeer.get() && m0_refused, "2-GPU split rejects mismatched draft_model before loading");
+    }
+}
+
 int ds41_cuda_split_verify_test(Model &model, const Ds41Config &cfg) {
     const int before = g_failures;
     const uint32_t V = uint32_t(cfg.vocab);
@@ -953,6 +1191,7 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_cuda_oa_grouped(std::filesystem::path(iq_path).parent_path().string());
     test_decode_graphs_and_fallback(std::filesystem::path(iq_path).parent_path().string());
     test_verify_commit_and_suffix_copy(iq_path);
+    test_dspark_end_to_end_parity(iq_path);
     test_prefill_attn_chunk_and_hoist(iq_path);
     {
         const auto g = gguf_open(iq_path);
