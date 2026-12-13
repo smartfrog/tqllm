@@ -207,6 +207,7 @@ void Ds41Cuda::spec_abort(int) {
     copy_idx.reset();
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
+    spec_reject_streak = 0;
     first_logits_ready = false;
     valid = false;
 }
@@ -216,6 +217,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
     validate(ids.data(), 0, ids.size());
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
+    spec_reject_streak = 0;
     spec_draft_limit = drafts < 0 ? 0
                      : drafts == 0 ? default_suffix_draft
                      : std::min(drafts, kDs41VerifyMax - 1);
@@ -351,7 +353,12 @@ bool Ds41Cuda::spec_advance() {
         while (max_draft > 0 && !ds41_can_verify_tokens(1 + max_draft, ring_rows, cfg.sliding_window))
             --max_draft;
     }
-    const std::vector<uint32_t> draft = max_draft > 0 ? copy_idx.propose(max_draft) : std::vector<uint32_t>{};
+    std::vector<uint32_t> draft = max_draft > 0 ? copy_idx.propose(max_draft) : std::vector<uint32_t>{};
+    if (!draft.empty()) {
+        const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), max_draft, spec_reject_streak);
+        if (budget <= 0) draft.clear();
+        else if (int(draft.size()) > budget) draft.resize(size_t(budget));
+    }
     if (!draft.empty()) {
         const int d = int(draft.size());
         const int n = 1 + d;
@@ -378,6 +385,8 @@ bool Ds41Cuda::spec_advance() {
         ++spec_steps;
         spec_drafted += uint64_t(d);
         spec_accepted += uint64_t(accepted);
+        if (accepted > 0) spec_reject_streak = 0;
+        else ++spec_reject_streak;
         for (int i = 0; i < accepted; ++i) {
             generated.push_back(draft[size_t(i)]);
             copy_idx.append(draft[size_t(i)]);
@@ -661,7 +670,7 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
         }
         const auto slots = route_trace.on
             ? prepare_traced_experts(layer, pos, req_ids, false)
-            : bank->prepare(local_layer, req_ids);
+            : bank->prepare_verify(local_layer, req_ids, n);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
         const bool can_dedup = g.fmt && u.fmt && d.fmt &&
                                g.fmt->has_expert_dedup() && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup();
@@ -731,7 +740,7 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
     for (const auto &wave : waves) {
         const int first = wave.first, count = wave.tokens;
         const auto begin = host_experts.begin() + first * K;
-        const auto slots = bank->prepare(local_layer, {begin, begin + count * K});
+        const auto slots = bank->prepare_verify(local_layer, {begin, begin + count * K}, count);
         std::copy(slots.begin(), slots.end(), pinned_experts + first * K);
         int *wave_ids = expert_ids + first * K;
         ds41_check(cudaMemcpyAsync(wave_ids, pinned_experts + first * K, slots.size() * sizeof(int),
@@ -812,12 +821,16 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
                 ds41_engram_apply(h, engram_output, w.engram_gate, hc, H, cfg.rms_eps, n, s());
                 lap(Ds41Prof::embed);
             }
-            prepare_into(w.attn, h, pre, x, mix, post, comb, n, /*overlap=*/false, expert_input);
+            const bool attn_ov = mhc_stream && w.attn.raw_f32();
+            prepare_into(w.attn, h, pre, x, mix, post, comb, n, attn_ov, expert_input);
             attention(w, l, pos, n, expert_input);
+            if (attn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
             ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
             lap(Ds41Prof::attn);
-            prepare_into(w.ffn, h, pre, x, mix, post, comb, n, /*overlap=*/false, expert_input);
+            const bool ffn_ov = mhc_stream && w.ffn.raw_f32();
+            prepare_into(w.ffn, h, pre, x, mix, post, comb, n, ffn_ov, expert_input);
             moe(w, l, pos, n, /*is_prefill=*/false, expert_input);
+            if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
             ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
             lap(Ds41Prof::expert);
         }

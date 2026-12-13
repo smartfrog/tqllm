@@ -676,7 +676,33 @@ void test_adaptive_heat_policy() {
         check(s2 == (std::vector<int>{4, 5}) && s3 == (std::vector<int>{6, 7}) && cur == lot.size(),
               "subsequent live sub-lots re-check residency and stay within max_miss_lot=2");
     }
-    // 9j. SuffixCopy env parser, safe verify-token check, and hit-first verify dedup map builder:
+    // 9j. SuffixCopy env parser, adaptive budget, verify Split-K splits, OA dmap, safe verify-token check, and dedup maps:
+    check(kDs41DefaultSuffixDraft == 6, "default SuffixCopy max draft is 6");
+    check(ds41_suffix_draft_budget(4, 6, 0) == 0 &&
+          ds41_suffix_draft_budget(5, 6, 0) == 2 &&
+          ds41_suffix_draft_budget(7, 6, 1) == 2 &&
+          ds41_suffix_draft_budget(7, 6, 2) == 0 &&
+          ds41_suffix_draft_budget(8, 6, 2) == 4 &&
+          ds41_suffix_draft_budget(15, 6, 5) == 4 &&
+          ds41_suffix_draft_budget(16, 6, 5) == 6 &&
+          ds41_suffix_draft_budget(24, 3, 0) == 3,
+          "adaptive SuffixCopy draft budget scales with match length and backs off on weak streaks");
+    check(ds41_verify_attn_splits(64, 82, 1, 32) == 0 &&
+          ds41_verify_attn_splits(64, 82, 2, 32) == 16 &&
+          ds41_verify_attn_splits(64, 82, 5, 32) == 6 &&
+          ds41_verify_attn_splits(64, 82, 8, 32) == 4 &&
+          ds41_verify_attn_splits(64, 82, 5, 8) == 0,
+          "verify Split-K splits saturate SMs while fitting inside attn_split_cap");
+    {
+        const auto dm = ds41_build_oa_group_dmap(8, 5);
+        check(dm.size() == 8u * size_t(kDs41VerifyDedupStride) &&
+              dm[0] == 0 && dm[1] == 5 && dm[2] == 0 && dm[6] == 32 &&
+              dm[size_t(3) * size_t(kDs41VerifyDedupStride) + 0] == 3 &&
+              dm[size_t(3) * size_t(kDs41VerifyDedupStride) + 1] == 5 &&
+              dm[size_t(3) * size_t(kDs41VerifyDedupStride) + 2 + 4] == 4 * 8 + 3 &&
+              dm[size_t(3) * size_t(kDs41VerifyDedupStride) + 2 + kDs41VerifyDedupCols + 4] == 4 * 8 + 3,
+              "ds41_build_oa_group_dmap maps (token, group) -> t * groups + g");
+    }
     check(ds41_parse_suffix_draft_env(nullptr) == kDs41DefaultSuffixDraft &&
           ds41_parse_suffix_draft_env("") == kDs41DefaultSuffixDraft &&
           ds41_parse_suffix_draft_env("AUTO") == kDs41DefaultSuffixDraft &&

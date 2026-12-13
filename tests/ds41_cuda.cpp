@@ -898,7 +898,7 @@ void test_fp4_compact_kv() {
         check(cudaMalloc(&d_o1, h_q.size() * sizeof(float)));
         check(cudaMalloc(&d_ids, h_ids.size() * sizeof(int)));
         check(cudaMalloc(&d_cnt, h_cnt.size() * sizeof(int)));
-        if (split_k > 0) check(cudaMalloc(&d_sp, size_t(split_k) * nh * (D + 2) * sizeof(float)));
+        if (split_k > 0) check(cudaMalloc(&d_sp, size_t(T) * size_t(split_k) * nh * (D + 2) * sizeof(float)));
         check(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
         check(cudaMemcpy(d_s, h_sinks.data(), h_sinks.size() * sizeof(float), cudaMemcpyHostToDevice));
         check(cudaMemcpy(d_r, h_ring.data(), h_ring.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -944,7 +944,8 @@ void test_fp4_compact_kv() {
     run_attn_case(13, 512, 7, 11, 23, 19, 13, 11, 0, false);       // pack4 D=512 (4 <= nh < 16) bitwise FP4
     run_attn_case(13, 512, 1, 11, 23, 19, 13, 11, 0, false);       // non-pack4 MQA D=512 (T=1 unsplit)
     run_attn_case(13, 512, 2, 11, 23, 19, 520, 17, 0, false);      // non-pack4 MQA D=512 (max_topk > 512)
-    run_attn_case(64, 512, 1, 128, 256, 300, 192, 160, 16, false); // Split-K D=512
+    run_attn_case(64, 512, 1, 128, 256, 300, 192, 160, 16, false); // Split-K D=512 (T=1)
+    run_attn_case(64, 512, 5, 128, 256, 300, 192, 160, 6, false);  // Split-K D=512 (T=5 verify)
     run_attn_case(13, 64, 1, 128, 256, 300, 192, 160, 8, false);   // Split-K D=64
     run_attn_case(13, 64, 5, 11, 23, 19, 13, 11, 0, false);        // generic MQA D=64
     run_attn_case(2, 512, 3, 11, 23, 19, 13, 11, 0, false);        // scalar k_sparse_attn<true> (nh=2)

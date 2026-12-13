@@ -229,6 +229,7 @@ struct Ds41Cuda final : Engine {
     int pf_window = 0;
     int sm_count = 1;
     int attn_splits = 0;
+    int attn_split_cap = 0;
     int mhc_splits = 4;
     int mhc_split_rows = 0;
     size_t main_split_cap = 0;
@@ -261,7 +262,8 @@ struct Ds41Cuda final : Engine {
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
     int default_suffix_draft = kDs41DefaultSuffixDraft;
     int spec_draft_limit = 0;
-    SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
+    int spec_reject_streak = 0;
+    SuffixCopy copy_idx{SuffixCopyOptions{4, 5, 64, 64}};
     struct VerifyPending {
         bool active = false;
         uint32_t pos = 0;
@@ -371,6 +373,7 @@ struct Ds41Cuda final : Engine {
     int *expert_ids, *decode_asg_ids = nullptr, *topk_ids, *topk_counts, *next_token, *d_pos = nullptr;
     int *verify_dmap = nullptr;
     const int *o_group_ids = nullptr;
+    std::array<const int *, kDs41VerifyMax + 1> o_group_dmaps{};
     int *pinned_experts = nullptr, *pinned_slots = nullptr, *pinned_asg = nullptr, *pinned_pos = nullptr;
     int *pinned_dmap = nullptr, *next_tokens_host = nullptr;
     float *pinned_embed = nullptr, *pinned_engram = nullptr;

@@ -34,7 +34,7 @@ inline constexpr int kDs41PeerDripExperts = 12;      // max GGUF-repack experts 
 inline constexpr int kDs41PeerDripExpertsTier = 24;  // max host-tier experts per peer step (time-budgeted cap)
 inline constexpr int kDs41IdleDrainMs = 250;         // drain_idle's refill budget between requests
 inline constexpr int kDs41VerifyMax = 8;             // max tokens per speculative verify pass (1 + up to 7 drafts)
-inline constexpr int kDs41DefaultSuffixDraft = 4;    // default SuffixCopy draft length when --draft-max is 0
+inline constexpr int kDs41DefaultSuffixDraft = 6;    // default SuffixCopy draft length when --draft-max is 0
 inline constexpr int kDs41VerifyDedupCols = 8;       // matches tqllm_cuda::kDedupCols
 inline constexpr int kDs41VerifyDedupStride = 2 + 2 * kDs41VerifyDedupCols;  // matches tqllm_cuda::kDedupStride
 inline constexpr size_t kDs41HostTierChunk = size_t(512) << 20;  // elastic pinned host tier chunk (matches Flash-Next)
@@ -99,6 +99,16 @@ inline int ds41_attn_splits(int n_heads, int sm_count, bool tc_path) {
     const int target_ctas = sm_count > 0 ? std::max(64, sm_count * 2) : 128;
     const int splits = (target_ctas + head_blocks - 1) / head_blocks;
     return std::clamp(splits, 4, 32);
+}
+
+// Per-token Split-K splits for multi-token verify (T = 2..kDs41VerifyMax) fitting inside `max_total_slots`.
+inline int ds41_verify_attn_splits(int n_heads, int sm_count, int n_tokens, int max_total_slots) {
+    if (n_tokens <= 1 || n_tokens > kDs41VerifyMax || max_total_slots < 2 * n_tokens) return 0;
+    const int head_blocks = std::max(1, (std::max(1, n_heads) + 15) / 16);
+    const int target_ctas = sm_count > 0 ? std::max(64, sm_count * 2) : 128;
+    const int want = (target_ctas + head_blocks * n_tokens - 1) / (head_blocks * n_tokens);
+    const int cap = std::min(32, max_total_slots / n_tokens);
+    return cap >= 2 ? std::clamp(want, 2, cap) : 0;
 }
 
 // Shared layout arithmetic for Ds41PrefillWork so ds41_prefill_work_bytes() and ensure_prefill_work()
@@ -328,6 +338,34 @@ inline int ds41_parse_suffix_draft_env(const char *val) {
     if (end != s.c_str() && *end == '\0' && n >= 0 && n < kDs41VerifyMax) return int(n);
     throw std::invalid_argument("deepseek41: invalid TQLLM_DS41_SUFFIX_DRAFT='" + std::string(val) +
                                 "' (expected auto, off, or integer 0.." + std::to_string(kDs41VerifyMax - 1) + ")");
+}
+
+// Adaptive SuffixCopy draft budget from suffix match length and consecutive zero-accept streak.
+// Short matches (< 5) or repeated rejections on weak matches (< 8) skip verify to avoid
+// speculative MoE PCIe miss traffic; strong matches scale up to kDs41VerifyMax - 1.
+inline int ds41_suffix_draft_budget(int match_len, int max_draft, int reject_streak) {
+    if (max_draft <= 0 || match_len < 5) return 0;
+    if (reject_streak >= 2 && match_len < 8) return 0;
+    if (match_len < 8) return std::min(max_draft, 2);
+    if (match_len < 16) return std::min(max_draft, 4);
+    return std::min(max_draft, kDs41VerifyMax - 1);
+}
+
+// Static dedup map [groups][kDs41VerifyDedupStride] for batched grouped OA projection on n tokens (1..kDs41VerifyMax).
+inline std::vector<int> ds41_build_oa_group_dmap(int groups, int n) {
+    std::vector<int> dm;
+    if (groups <= 0 || n <= 0 || n > kDs41VerifyDedupCols) return dm;
+    dm.assign(size_t(groups) * size_t(kDs41VerifyDedupStride), 0);
+    for (int g = 0; g < groups; ++g) {
+        const size_t base = size_t(g) * size_t(kDs41VerifyDedupStride);
+        dm[base + 0] = g;
+        dm[base + 1] = n;
+        for (int t = 0; t < n; ++t) {
+            dm[base + 2 + size_t(t)] = t * groups + g;
+            dm[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(t)] = t * groups + g;
+        }
+    }
+    return dm;
 }
 
 // Safe multi-token speculative verify requires enough SWA ring slack that writing n tokens at pos..pos+n-1

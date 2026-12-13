@@ -746,13 +746,18 @@ void Ds41Cuda::allocate_state() {
     x = alloc(size_t(chunk) * H); y = alloc(size_t(chunk) * H);
     qr = alloc(chunk * cfg.q_lora_rank); q = alloc(size_t(chunk) * heads * D); kv = alloc(chunk * D);
     attended = alloc(size_t(chunk) * heads * D); o_mid = alloc(chunk * cfg.o_groups * cfg.o_lora_rank);
-    attn_split_buf = alloc(size_t(attn_splits) * size_t(heads) * (size_t(D) + 2));
+    attn_split_cap = std::max(attn_splits, 32);
+    attn_split_buf = alloc(size_t(attn_split_cap) * size_t(heads) * (size_t(D) + 2));
     group_input = alloc(size_t(chunk) * heads * D / cfg.o_groups);
     group_output = alloc(chunk * cfg.o_lora_rank);
     if (cfg.o_groups > 1) {
         std::vector<int> group_ids(static_cast<size_t>(cfg.o_groups));
         std::iota(group_ids.begin(), group_ids.end(), 0);
         o_group_ids = static_cast<const int *>(upload(group_ids.data(), group_ids.size() * sizeof(int)));
+        for (int vn = 2; vn <= kDs41VerifyMax; ++vn) {
+            const auto dm = ds41_build_oa_group_dmap(cfg.o_groups, vn);
+            o_group_dmaps[size_t(vn)] = static_cast<const int *>(upload(dm.data(), dm.size() * sizeof(int)));
+        }
     }
     const int engram_width = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
     if (engram_width) {
@@ -793,7 +798,7 @@ void Ds41Cuda::allocate_state() {
     input_half_elems = std::max(
         size_t(chunk) * std::max({hc * H, engram_width, Fsh, cfg.o_groups * cfg.o_lora_rank,
                                   cfg.q_lora_rank, heads * D / cfg.o_groups}),
-        size_t(heads) * size_t(D));
+        size_t(std::min<uint32_t>(capacity, kDs41VerifyMax)) * size_t(heads) * size_t(D));
     input_half = alloc<__half>(input_half_elems);
     size_t dequant = 0;
     for (const auto &w : local) {

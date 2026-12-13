@@ -307,10 +307,10 @@ void Ds41Cuda::compress_into(const Ds41Layer &w, int layer, const float *freq, i
         else project(w.compressor.mat, x_in, lat, n);
     }
     if (!count) return;
-    const bool ik_half = count == 1 && w.ik.mat.fmt && 1 <= w.ik.mat.fmt->max_matvec_cols() &&
-                         size_t(D) <= input_half_elems;
+    const bool ik_half = count >= 1 && w.ik.mat.fmt && count <= w.ik.mat.fmt->max_matvec_cols() &&
+                         size_t(count) * size_t(D) <= input_half_elems;
     common::rmsnorm(lat, w.compressor_norm, lat, ik_half ? input_half : nullptr, D, cfg.rms_eps, s(), count);
-    if (ik_half) project_half(w.ik.mat, lat, input_half, ik_out);
+    if (ik_half) project_with_half_in(w.ik.mat, lat, input_half, ik_out, count);
     else project(w.ik.mat, lat, ik_out, count);
     common::rmsnorm(ik_out, w.ik_norm, ik_out, nullptr, ik_dim, cfg.rms_eps, s(), count);
     ds41_rope_tail(ik_out, 1, ik_dim, cfg.rope_dim, freq, row * ratio, ratio, false, count, s(), pos_dev, ratio);
@@ -403,6 +403,13 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         else common::f32_to_half(att, input_half, heads * D, s());
         if (!w.oa.mat.fmt->grouped_matvec_f32(w.oa.mat, input_half, mid, groups, rank, o_group_ids, s()))
             throw std::logic_error("deepseek41: grouped attention output projection unexpectedly unsupported");
+    } else if (n >= 2 && n <= kDs41VerifyMax && o_group_dmaps[size_t(n)] && w.oa.mat.fmt && w.oa.mat.cols == width &&
+               n <= oa_max_mv && size_t(n) * size_t(heads) * size_t(D) <= input_half_elems &&
+               w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, groups, rank, input_half, mid, o_group_dmaps[size_t(n)])) {
+        if (reference_quant) ds41_fp8_round_to_half(att, input_half, n * groups, width, s());
+        else common::f32_to_half(att, input_half, n * heads * D, s());
+        if (!w.oa.mat.fmt->grouped_matvec_f32_dedup(w.oa.mat, input_half, mid, groups, rank, o_group_dmaps[size_t(n)], s()))
+            throw std::logic_error("deepseek41: batched grouped attention output projection unexpectedly unsupported");
     } else if (n > 1 && oa_step >= 1 && (!has_quant_oa || n > oa_max_mv)) {
         // Strided direct cuBLAS GEMM on att -> mid: avoids 8x gather_cols, 8x scatter_cols, and 7x f32_to_half.
         const bool fused_fp8 = reference_quant && all_quant_oa;
@@ -486,10 +493,10 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __
     } else {
         project(w.qa.mat, x, qr, n);
     }
-    const bool qb_half = n == 1 && w.qb.mat.fmt && 1 <= w.qb.mat.fmt->max_matvec_cols() &&
-                         size_t(cfg.q_lora_rank) <= input_half_elems;
+    const bool qb_half = n >= 1 && w.qb.mat.fmt && n <= w.qb.mat.fmt->max_matvec_cols() &&
+                         size_t(n) * size_t(cfg.q_lora_rank) <= input_half_elems;
     common::rmsnorm(qr, w.qa_norm, qr, qb_half ? input_half : nullptr, cfg.q_lora_rank, cfg.rms_eps, s(), n);
-    if (qb_half) project_half(w.qb.mat, qr, input_half, q);
+    if (qb_half) project_with_half_in(w.qb.mat, qr, input_half, q, n);
     else project(w.qb.mat, qr, q, n);
     ds41_rope_tail(q, heads, D, rd, freq, pos, 1, false, n, s(), pos_dev, 0);
     if (n != 1 || !xh) {
@@ -507,9 +514,10 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __
         index_select_window(w, layer, freq, pos, n, x, qr, iw, topk_ids, topk_counts, candidates, block_stride,
                             xh, pos_dev, idx_cap);
     const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
+    const int use_splits = n == 1 ? attn_splits : ds41_verify_attn_splits(heads, sm_count, n, attn_split_cap);
     ds41_sparse_attn(q, w.sinks, ring, comp, topk_ids, topk_counts, attended, heads, D, cfg.sliding_window,
                      ring_rows, pos, cfg.indexer_top_k, 1.f / std::sqrt(float(D)), source >= 0, n, s(),
-                     n == 1 ? attn_split_buf : nullptr, n == 1 ? attn_splits : 0, compact_ckv, compact_ckv, pos_dev);
+                     use_splits > 0 ? attn_split_buf : nullptr, use_splits, compact_ckv, compact_ckv, pos_dev);
     attention_output_at(w, freq, pos, n, attended, o_mid, group_input, group_output, y, nullptr, nullptr, false, pos_dev);
 }
 
