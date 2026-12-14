@@ -639,9 +639,27 @@ struct keyword_argument_expression : public expression {
     }
 };
 
+struct chained_comparison_expression : public expression {
+    std::vector<token> ops;
+    statements operands;
+    chained_comparison_expression(std::vector<token> && ops, statements && operands)
+        : ops(std::move(ops)), operands(std::move(operands)) {
+        for (const auto & o : this->operands) chk_type<expression>(o);
+    }
+    std::string type() const override { return "ChainedComparisonExpression"; }
+    value execute_impl(context & ctx) override;
+    void visit(context & ctx) override {
+        ctx.visitor(false, this, {
+            {"operands", stmts_to_ptr(operands)}
+        });
+    }
+};
+
 struct spread_expression : public expression {
     statement_ptr argument;
-    explicit spread_expression(statement_ptr && argument) : argument(std::move(argument)) {
+    bool is_kwargs = false;
+    explicit spread_expression(statement_ptr && argument, bool is_kwargs = false)
+        : argument(std::move(argument)), is_kwargs(is_kwargs) {
         chk_type<expression>(this->argument);
     }
     std::string type() const override { return "SpreadExpression"; }

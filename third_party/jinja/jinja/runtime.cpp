@@ -109,20 +109,7 @@ value object_literal::execute_impl(context & ctx) {
     return obj;
 }
 
-value binary_expression::execute_impl(context & ctx) {
-    value left_val = left->execute(ctx);
-
-    // Logical operators
-    if (op.value == "and") {
-        JJ_DEBUG("Executing logical test: %s AND %s", left->type().c_str(), right->type().c_str());
-        return left_val->as_bool() ? right->execute(ctx) : std::move(left_val);
-    } else if (op.value == "or") {
-        JJ_DEBUG("Executing logical test: %s OR %s", left->type().c_str(), right->type().c_str());
-        return left_val->as_bool() ? std::move(left_val) : right->execute(ctx);
-    }
-
-    // Equality operators
-    value right_val = right->execute(ctx);
+static value eval_binary_op(context & ctx, const token & op, value left_val, value right_val) {
     JJ_DEBUG("Executing binary expression %s '%s' %s", left_val->type().c_str(), op.value.c_str(), right_val->type().c_str());
     if (op.value == "==") {
         return mk_val<value_bool>(*left_val == *right_val);
@@ -291,6 +278,33 @@ value binary_expression::execute_impl(context & ctx) {
     }
 
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() + " and " + right_val->type());
+}
+
+value binary_expression::execute_impl(context & ctx) {
+    value left_val = left->execute(ctx);
+
+    // Logical operators
+    if (op.value == "and") {
+        JJ_DEBUG("Executing logical test: %s AND %s", left->type().c_str(), right->type().c_str());
+        return left_val->as_bool() ? right->execute(ctx) : std::move(left_val);
+    } else if (op.value == "or") {
+        JJ_DEBUG("Executing logical test: %s OR %s", left->type().c_str(), right->type().c_str());
+        return left_val->as_bool() ? std::move(left_val) : right->execute(ctx);
+    }
+
+    value right_val = right->execute(ctx);
+    return eval_binary_op(ctx, op, std::move(left_val), std::move(right_val));
+}
+
+value chained_comparison_expression::execute_impl(context & ctx) {
+    value prev = operands[0]->execute(ctx);
+    for (size_t i = 0; i < ops.size(); ++i) {
+        value next = operands[i + 1]->execute(ctx);
+        value res = eval_binary_op(ctx, ops[i], prev, next);
+        if (!res->as_bool()) return mk_val<value_bool>(false);
+        prev = std::move(next);
+    }
+    return mk_val<value_bool>(true);
 }
 
 static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
@@ -926,6 +940,29 @@ value call_expression::execute_impl(context & ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto & arg_stmt : this->args) {
+        if (is_stmt<spread_expression>(arg_stmt)) {
+            auto * sp = cast_stmt<spread_expression>(arg_stmt);
+            auto arg_val = sp->argument->execute(ctx);
+            if (sp->is_kwargs) {
+                if (!is_val<value_object>(arg_val)) {
+                    throw std::runtime_error("Cannot unpack non-object with **: got " + arg_val->type());
+                }
+                for (const auto & [k, v] : arg_val->as_ordered_object()) {
+                    if (!is_val<value_string>(k)) {
+                        throw std::runtime_error("Keyword argument keys from ** unpacking must be strings");
+                    }
+                    args.push_back(mk_val<value_kwarg>(k->as_string().str(), v));
+                }
+            } else {
+                if (!is_val<value_array>(arg_val)) {
+                    throw std::runtime_error("Cannot unpack non-array with *: got " + arg_val->type());
+                }
+                for (const auto & item : arg_val->as_array()) {
+                    args.push_back(item);
+                }
+            }
+            continue;
+        }
         auto arg_val = arg_stmt->execute(ctx);
         JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
         args.push_back(arg_val);

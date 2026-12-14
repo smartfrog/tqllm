@@ -381,9 +381,10 @@ private:
     }
 
     statement_ptr parse_comparison_expression() {
-        // NOTE: membership has same precedence as comparison
-        // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in ('apple' == ('b' in 'banana')))
         auto left = parse_additive_expression();
+        std::vector<token> ops;
+        statements operands;
+        size_t first_pos = current;
         while (true) {
             token op;
             size_t start_pos = current;
@@ -396,9 +397,19 @@ private:
             } else if (is(token::comparison_binary_operator)) {
                 op = next();
             } else break;
-            left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_additive_expression());
+            if (ops.empty()) first_pos = start_pos;
+            ops.push_back(op);
+            operands.push_back(parse_additive_expression());
         }
-        return left;
+        if (ops.empty()) return left;
+        if (ops.size() == 1) {
+            return mk_stmt<binary_expression>(first_pos, ops[0], std::move(left), std::move(operands[0]));
+        }
+        statements all;
+        all.reserve(operands.size() + 1);
+        all.push_back(std::move(left));
+        for (auto & o : operands) all.push_back(std::move(o));
+        return mk_stmt<chained_comparison_expression>(first_pos, std::move(ops), std::move(all));
     }
 
     statement_ptr parse_additive_expression() {
@@ -471,11 +482,16 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
+            // unpacking: *expr or **expr
             if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                bool is_kwargs = false;
+                if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+                    ++current; // consume second *
+                    is_kwargs = true;
+                }
+                arg = mk_stmt<spread_expression>(start_pos, parse_expression(), is_kwargs);
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {

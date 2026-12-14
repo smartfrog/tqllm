@@ -37,6 +37,18 @@ int main(int argc, char ** argv) {
         const std::string got = t.render(msgs, nullptr, false, nullptr);
         if (got != "user:new:old") { std::fprintf(stderr, "dict copy and override: got %s\n", got.c_str()); return 1; }
     }
+    {  // **kwargs unpacking and chained comparisons (DeepSeek-V4.1 HF chat_template.jinja)
+        tqserve::JinjaTemplate t(R"({% set d = namespace(v={}) -%}
+{%- for k, v in messages[0].items() if k != "skip" -%}{%- set d.v = dict(d.v, **{k: v}) -%}{%- endfor -%}
+{%- set ok = 1 <= d.v.n <= 100 and not (1 <= d.v.hi <= 100) and not (1 <= d.v.lo <= 100) -%}
+{{ d.v | tojson(sort_keys=true, separators=(",", ":")) }}:{{ ok }})");
+        const auto msgs = tqllm::parse_json(R"([{"n":50,"hi":101,"lo":0,"skip":"x"}])");
+        const std::string got = t.render(msgs, nullptr, false, nullptr);
+        if (got != R"({"hi":101,"lo":0,"n":50}:True)") {
+            std::fprintf(stderr, "kwargs unpack + chained cmp: got %s\n", got.c_str());
+            return 1;
+        }
+    }
     {  // tojson(sort_keys=true) (Inkling-2's tool_declare): keys sorted at every level, compact separators
         tqserve::JinjaTemplate t(R"({{- tools | tojson(sort_keys=true, separators=(",", ":")) -}})");
         const auto tools = tqllm::parse_json(R"([{"z":1,"a":{"y":2,"b":3}}])");
