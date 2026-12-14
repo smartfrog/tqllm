@@ -305,6 +305,27 @@ __global__ __launch_bounds__(XwGeom::THREADS, xw_gemv_min_blocks<Codec>()) void 
     for (int item = blockIdx.x; item < L.items; item += gridDim.x) xw_item<Codec, NB>(L, item, xw_smem);
 }
 
+// Per-kernel fixed-size cache of resident block counts keyed by dynamic shared memory size (caller holds Scratch::mtx).
+struct XwOccCache {
+    static constexpr int kCap = 16;
+    size_t smem[kCap] = {};
+    int res[kCap] = {};
+    int len = 0;
+    int next_evict = 0;
+    template <class Fn>
+    int resident(Fn kernel, size_t bytes, int sms) {
+        for (int i = 0; i < len; ++i)
+            if (smem[i] == bytes) return res[i];
+        int b = 1;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, kernel, XwGeom::THREADS, bytes);
+        const int r = max(1, b) * sms;
+        const int slot = len < kCap ? len++ : (next_evict++ % kCap);
+        smem[slot] = bytes;
+        res[slot] = r;
+        return r;
+    }
+};
+
 // One gemv launch with NB batch halves; the resident grid is sized from the shared memory this launch asks for.
 template <class Codec, int NB>
 void xw_gemv_launch(const XwList& L, size_t smem, cudaStream_t s) {
@@ -315,22 +336,8 @@ void xw_gemv_launch(const XwList& L, size_t smem, cudaStream_t s) {
         cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, 0);
         return max(1, v);
     }();
-    constexpr int kCacheCap = 8;
-    static size_t cache_smem[kCacheCap] = {};
-    static int cache_res[kCacheCap] = {};
-    static int cache_len = 0;
-    int resident = 0;
-    for (int i = 0; i < cache_len; ++i) {
-        if (cache_smem[i] == smem) { resident = cache_res[i]; break; }
-    }
-    if (!resident) {
-        int b = 1;
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, xw_gemv<Codec, NB>, XwGeom::THREADS, smem);
-        resident = max(1, b) * sms;
-        const int slot = cache_len < kCacheCap ? cache_len++ : (kCacheCap - 1);
-        cache_smem[slot] = smem;
-        cache_res[slot] = resident;
-    }
+    static XwOccCache occ;
+    const int resident = occ.resident(xw_gemv<Codec, NB>, smem, sms);
     xw_gemv<Codec, NB><<<min(L.items, resident), XwGeom::THREADS, smem, s>>>(L);
 }
 

@@ -9,6 +9,7 @@
 #include "cuda_engines.hpp"
 #include "ds41_cuda.hpp"
 #include "ds41_dspark_config.hpp"
+#include "ds41_plan.hpp"
 #include "ds41_split.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
@@ -83,7 +84,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
         throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer (rank 0's address)");
     auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
-                                          o_in.tp_port, ds ? "ds41-v4" : "");
+                                          o_in.tp_port, ds ? "ds41-v5" : "");
     try {
     EngineOptions o = o_in;
     const long reserve_mb = fit_slot_reserve_mb(o.slot_reserve_mb, !o.draft_model.empty() || o.native_mtp);
@@ -112,13 +113,18 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             fixed = base_fixed;
             const uint64_t my_fixed = base_fixed + (is_last ? (head_bytes + uint64_t(my_dspark.vram_bytes)) : 0);
             const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0;
+            const uint64_t dspark_non_exp = my_dspark.vram_bytes > my_dspark.routed_expert_bytes
+                                                ? uint64_t(my_dspark.vram_bytes - my_dspark.routed_expert_bytes)
+                                                : 0;
+            const uint64_t my_fixed_cpu = base_fixed + (is_last ? (head_bytes + dspark_non_exp) : 0);
+            const uint64_t my_budget_cpu = fr > my_fixed_cpu ? uint64_t(fr) - my_fixed_cpu : 0;
             const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
             struct SplitInit {
-                uint64_t vram_budget, host_avail, dspark_bytes, dspark_routed_bytes;
+                uint64_t vram_budget, vram_budget_cpu_dspark, host_avail, dspark_bytes, dspark_routed_bytes;
                 int64_t min_tap;
                 uint64_t dspark_cpu_ok;
             };
-            const SplitInit mine{my_budget, my_host_avail, uint64_t(my_dspark.vram_bytes),
+            const SplitInit mine{my_budget, my_budget_cpu, my_host_avail, uint64_t(my_dspark.vram_bytes),
                                  uint64_t(my_dspark.routed_expert_bytes), int64_t(my_dspark.min_target_layer),
                                  my_dspark.cpu_offload_supported ? 1ull : 0ull};
             std::vector<SplitInit> all_init(static_cast<size_t>(comm->world()));
@@ -138,14 +144,15 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             // When the target DS41 model does not fit 100% of routed experts in cluster VRAM and the DSpark
             // drafter has CPU-kernel-backed experts (e.g. GGUF MXFP4), offload DSpark's routed experts to
             // pageable host RAM via MoeCpuPool so the target model reclaims ~6.7 GiB of VRAM expert slots.
-            const uint64_t target_full_vram = ds41_target_full_vram_bytes(*ds, ds_cfg, c, /*reference_quant=*/true);
+            const Ds41TargetVram target_vram = ds41_target_vram_bytes(*ds, ds_cfg, c, /*reference_quant=*/true);
             const uint64_t last_host_avail = all_init.back().host_avail;
-            dspark_cpu_experts = dspark_cpu_ok && dspark_routed > 0 && dspark_routed < dspark_bytes &&
-                                 target_full_vram > total_budget &&
-                                 last_host_avail > dspark_routed * 2 + (uint64_t(4) << 30);
+            // total_budget already deducted head_bytes and full dspark_bytes on the last rank.
+            dspark_cpu_experts = ds41_should_offload_dspark_experts(
+                dspark_cpu_ok, dspark_bytes, dspark_routed,
+                target_vram.non_expert_bytes + target_vram.routed_expert_bytes, total_budget, last_host_avail);
             if (dspark_cpu_experts) {
                 dspark_bytes -= dspark_routed;
-                total_budget += dspark_routed;
+                total_budget = total_budget - all_init.back().vram_budget + all_init.back().vram_budget_cpu_dspark;
             }
             cost = ds41_split_costs(*ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
             if (!cost.empty()) cost.back() += head_bytes + dspark_bytes;

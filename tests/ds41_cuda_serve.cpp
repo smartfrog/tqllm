@@ -968,11 +968,12 @@ std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cf
         b.add_raw(name, GGML_MXFP4, {cols, rows, exps}, std::move(raw));
     };
 
-    add_f32_rand("fc.weight", {n_taps * H, H});
+    // Use FP16 for fc.weight & attn_kv.weight so bulk cuBLAS ingest_context() and row-scaling paths execute.
+    add_f16_rand("fc.weight", {n_taps * H, H});
     add_f32_rand("enc.output_norm.weight", {H}, 1.0f);
     add_f32_rand("output_norm.weight", {H}, 1.0f);
-    // Put +4.0f in column 0 of markov_w1 and +2.0f in conf_proj[H + 0] so sigmoid(8.0) == 0.9997
-    // exceeds both auto/full-VRAM (0.25) and auto/partial-VRAM (0.65) thresholds on every GPU.
+    // Put +4.0f in column 0 of markov_w1, +1.5f in conf_proj[H + 0], and non-zero weights on conf_proj[0..H-1]
+    // so confidences depend genuinely on hidden state while remaining > 0.65 for auto-threshold parity tests.
     {
         std::vector<uint8_t> raw(size_t(R * V) * 2);
         auto *p = reinterpret_cast<__nv_bfloat16 *>(raw.data());
@@ -985,7 +986,8 @@ std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cf
     add_f16_rand("markov_w2.weight", {R, V});
     {
         std::vector<float> cw(size_t(H + R), 0.0f);
-        cw[size_t(H)] = 2.0f;
+        for (uint64_t i = 0; i < H; ++i) cw[size_t(i)] = next_f() * 0.05f;
+        cw[size_t(H)] = 1.5f;
         b.add_f32("conf_proj.weight", {H + R, 1}, cw);
     }
 
@@ -996,7 +998,7 @@ std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cf
         add_f32_rand(p + "attn_q_a.weight", {H, qr});
         add_f32_rand(p + "attn_q_a_norm.weight", {qr}, 1.0f);
         add_f32_rand(p + "attn_q_b.weight", {qr, nh * D});
-        add_f32_rand(p + "attn_kv.weight", {H, D});
+        add_f16_rand(p + "attn_kv.weight", {H, D});
         add_f32_rand(p + "attn_kv_a_norm.weight", {D}, 1.0f);
         add_f32_rand(p + "attn_sinks.weight", {nh});
         add_f32_rand(p + "attn_output_a.weight", {(nh * D) / og, og * orank});
@@ -1113,12 +1115,30 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
             const auto d_cold = sp.draft(anchor, n_ctx, 4, lm_head, &c_eager);      // call 1: eager warm-up
             const auto d_cap = sp.draft(anchor, n_ctx, 4, lm_head, &c_cap);         // call 2: CUDA graph capture
             const auto d_replay = sp.draft(anchor, n_ctx, 4, lm_head, &c_replay);   // call 3: CUDA graph replay
-            const auto d_early = sp.draft(anchor, n_ctx, 4, lm_head, &c_early, [](float) { return false; });
-            const auto d_keep = sp.draft(anchor, n_ctx, 4, lm_head, &c_keep, [](float) { return true; });
+            sp.set_conf_thresh(1.01f);  // force pre-LM-head slot-0 early exit
+            const auto d_early = sp.draft(anchor, n_ctx, 4, lm_head, &c_early);
+            sp.set_conf_thresh(0.01f);  // admit slot 0, keep full chain
+            const auto d_keep = sp.draft(anchor, n_ctx, 4, lm_head, &c_keep);
+            sp.set_conf_thresh(0.0f);
             check(d_cold.size() == 4 && d_cap == d_cold && d_replay == d_cold && d_keep == d_cold &&
                   c_cap == c_eager && c_replay == c_eager && c_keep == c_eager &&
-                  d_early.empty() && c_early.size() == 1 && c_early[0] == c_eager[0],
+                  d_early.empty() && c_early.size() == 1 && c_early[0] == c_eager[0] && c_eager[0] > 0.65f,
                   "Ds41Dspark CUDA graph capture/replay and slot-0 early-exit match eager bit-for-bit");
+
+            // Dynamic graph replay test: changing anchor + advancing pos + new ingested context must match fresh eager.
+            feed(n_ctx, n_ctx, 3);
+            const uint32_t anchor2 = (anchor + 5u) % V;
+            std::vector<float> c_dyn_graph, c_dyn_eager;
+            const auto d_dyn_graph = sp.draft(anchor2, n_ctx + 3, 4, lm_head, &c_dyn_graph);
+            {
+                Ds41Dspark sp_ref(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st);
+                for (int tl : dcfg.target_layers) sp_ref.capture_tap(tl, p_h, nullptr, 0, n_ctx + 3);
+                sp_ref.ingest_context(0, n_ctx + 3);
+                const auto d_dyn_eager = sp_ref.draft(anchor2, n_ctx + 3, 4, lm_head, &c_dyn_eager);  // call 1 = eager
+                check(d_dyn_graph == d_dyn_eager && c_dyn_graph == c_dyn_eager,
+                      "Ds41Dspark CUDA graph replay with changed anchor/position/context matches eager bit-for-bit");
+            }
+            sp.rewind(n_ctx);
             // Simulate a rejected verify writing 5 speculative rows at [n_ctx..n_ctx+4], then rewinding to n_ctx.
             feed(n_ctx, n_ctx, n_extra);
             sp.rewind(n_ctx);
@@ -1132,6 +1152,51 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
 
             check(d_cold.size() == 4 && d_rewound == d_cold && d_reset == d_cold && d_gap.empty(),
                   "Ds41Dspark drafts are deterministic and invariant across verify+rewind rollback");
+
+            // Bulk cuBLAS ingest_context(n=96 > kIngestTile=64) with BOS outlier (> 65504) vs tiled ingest_context().
+            {
+                const int n_bulk = 96;
+                std::vector<float> h_bulk(h_ctx.begin(), h_ctx.begin() + long(size_t(n_bulk) * size_t(hc) * size_t(H)));
+                h_bulk[0] = 80000.0f;  // BOS outlier exercising row-scale FP16 overflow guard
+                void * d_hb = nullptr;
+                if (cudaMalloc(&d_hb, h_bulk.size() * sizeof(float)) != cudaSuccess)
+                    throw std::runtime_error("test_dspark: cudaMalloc h_bulk failed");
+                if (cudaMemcpy(d_hb, h_bulk.data(), h_bulk.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                    throw std::runtime_error("test_dspark: cudaMemcpy h_bulk failed");
+                cublasHandle_t bh = nullptr;
+                if (cublasCreate(&bh) != CUBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("test_dspark: cublasCreate failed");
+                const size_t n_taps = dcfg.target_layers.size();
+                const size_t w_halfs = std::max(size_t(H) * n_taps * size_t(H), size_t(dcfg.head_dim) * size_t(H));
+                const size_t x_halfs = size_t(n_bulk) * std::max(n_taps * size_t(H), size_t(H));
+                const size_t y_floats = size_t(n_bulk) * size_t(std::max(H, dcfg.head_dim));
+                void * dw = nullptr, * dx = nullptr, * dy = nullptr, * dsc = nullptr;
+                cudaMalloc(&dw, w_halfs * sizeof(__half));
+                cudaMalloc(&dx, x_halfs * sizeof(__half));
+                cudaMalloc(&dy, y_floats * sizeof(float));
+                cudaMalloc(&dsc, size_t(n_bulk) * sizeof(float));
+                Ds41DsparkIngestScratch isc{bh, static_cast<__half *>(dw), w_halfs,
+                                            static_cast<__half *>(dx), x_halfs,
+                                            static_cast<float *>(dy), y_floats,
+                                            static_cast<float *>(dsc), size_t(n_bulk)};
+                sp.reset();
+                for (int tl : dcfg.target_layers) sp.capture_tap(tl, static_cast<const float *>(d_hb), nullptr, 0, n_bulk);
+                sp.ingest_context(0, n_bulk, &isc);
+                std::vector<float> cb, ct;
+                const auto db = sp.draft(anchor, n_bulk, 4, lm_head, &cb);
+                sp.reset();
+                for (int tl : dcfg.target_layers) sp.capture_tap(tl, static_cast<const float *>(d_hb), nullptr, 0, n_bulk);
+                sp.ingest_context(0, n_bulk, nullptr);
+                const auto dt = sp.draft(anchor, n_bulk, 4, lm_head, &ct);
+                float max_cdiff = 0.0f;
+                for (size_t i = 0; i < std::min(cb.size(), ct.size()); ++i)
+                    max_cdiff = std::max(max_cdiff, std::fabs(cb[i] - ct[i]));
+                check(db.size() == 4 && db == dt && cb.size() == 4 && ct.size() == 4 &&
+                      std::isfinite(max_cdiff) && max_cdiff < 1e-3f,
+                      "Ds41Dspark bulk cuBLAS ingest_context (n=96 + BOS outlier) matches tiled ingest_context");
+                cublasDestroy(bh);
+                cudaFree(dw); cudaFree(dx); cudaFree(dy); cudaFree(dsc); cudaFree(d_hb);
+            }
 
             // Wrap past ring_cap() in chunks and test retained rewind vs out-of-retention rewind.
             sp.reset();
@@ -1168,6 +1233,21 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
                 const auto dc2 = sp_cpu.draft(anchor, n_ctx, 4, lm_head, &cc2);
                 check(dc0.size() == 4 && dc1 == dc0 && dc2 == dc0 && cc1 == cc0 && cc2 == cc0,
                       "Ds41Dspark CPU-offloaded MXFP4 CUDA graph capture/replay is deterministic");
+                // Dynamic CPU-offloaded graph replay with changed anchor + advanced pos + new context vs fresh eager.
+                feed_cpu(n_ctx, n_ctx, 3);
+                std::vector<float> cc_dyn_g, cc_dyn_e;
+                const uint32_t anchor3 = (anchor + 9u) % V;
+                const auto dc_dyn_g = sp_cpu.draft(anchor3, n_ctx + 3, 4, lm_head, &cc_dyn_g);
+                {
+                    Ds41Dspark sp_cpu_ref(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st,
+                                          /*cpu_offload_experts=*/true);
+                    for (int tl : dcfg.target_layers) sp_cpu_ref.capture_tap(tl, p_h, nullptr, 0, n_ctx + 3);
+                    sp_cpu_ref.ingest_context(0, n_ctx + 3);
+                    const auto dc_dyn_e = sp_cpu_ref.draft(anchor3, n_ctx + 3, 4, lm_head, &cc_dyn_e);
+                    check(dc_dyn_g == dc_dyn_e && cc_dyn_g == cc_dyn_e,
+                          "Ds41Dspark CPU-offloaded MXFP4 dynamic graph replay matches eager bit-for-bit");
+                }
+                sp_cpu.rewind(n_ctx);
                 feed_cpu(n_ctx, n_ctx, n_extra);
                 sp_cpu.rewind(n_ctx);
                 const auto dc_rw = sp_cpu.draft(anchor, n_ctx, 4, lm_head);

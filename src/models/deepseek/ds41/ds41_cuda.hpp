@@ -10,11 +10,17 @@ namespace tqllm {
 struct Engine;
 class TpComm;
 
+struct Ds41TargetVram {
+    uint64_t non_expert_bytes = 0;
+    uint64_t head_bytes = 0;
+    uint64_t routed_expert_bytes = 0;
+};
+
 std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg, uint32_t context,
                                        uint64_t total_free_budget = 0, bool reference_quant = true);
-// Total device bytes needed by the target DS41 model to hold 100% of routed experts + KV + output.weight in VRAM.
-uint64_t ds41_target_full_vram_bytes(const GgufFile &g, const Ds41Config &cfg, uint32_t context,
-                                     bool reference_quant = true);
+// Breakdown of target DS41 VRAM needs (non-expert weights+KV, output.weight, 100% routed experts).
+Ds41TargetVram ds41_target_vram_bytes(const GgufFile &g, const Ds41Config &cfg, uint32_t context,
+                                      bool reference_quant = true);
 std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context,
                                         LayerRange range, std::shared_ptr<TpComm> comm = {},
                                         size_t expert_budget = 0, bool reference_quant = true,

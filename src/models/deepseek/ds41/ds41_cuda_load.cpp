@@ -173,23 +173,29 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
         make_event(mhc_done, "creating mHC done event");
     }
     allocate_state();
+    decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
     if (dspark_file) {
         if (!embedding.is_open()) embedding.open(g, "token_embd.weight");
         bool cpu_exp = dspark_cpu_experts;
         if (!cpu_exp && !tp) {
-            const Ds41DsparkSplitInfo sinfo = ds41_dspark_split_info(draft_model);
+            const Ds41DsparkSplitInfo sinfo = ds41_dspark_split_info(*dspark_file);
             const size_t free_b = device_free_bytes();
-            const uint64_t avail_b = free_b > keep_free ? uint64_t(free_b - keep_free) : 0;
-            const uint64_t target_full = ds41_target_full_vram_bytes(g, cfg, ctx, reference_quant);
-            cpu_exp = sinfo.cpu_offload_supported && sinfo.routed_expert_bytes > 0 &&
-                      target_full > avail_b &&
-                      initial_host_avail > sinfo.routed_expert_bytes * 2 + (size_t(4) << 30);
+            const uint64_t avail_after_reserve = free_b > decode_keep_free ? uint64_t(free_b - decode_keep_free) : 0;
+            const uint64_t avail_for_target =
+                avail_after_reserve > sinfo.vram_bytes ? (avail_after_reserve - sinfo.vram_bytes) : 0;
+            const Ds41TargetVram target_vram = ds41_target_vram_bytes(g, cfg, ctx, reference_quant);
+            cpu_exp = ds41_should_offload_dspark_experts(
+                sinfo.cpu_offload_supported, sinfo.vram_bytes, sinfo.routed_expert_bytes,
+                target_vram.routed_expert_bytes, avail_for_target, initial_host_avail);
         }
         dspark = std::make_unique<Ds41Dspark>(*dspark_file, std::move(dspark_cfg), cfg, embedding,
                                               *kv_memory, reference_quant, s(), cpu_exp);
+        if (dspark->cpu_experts_enabled()) {
+            const size_t cpu_b = dspark->cpu_experts_bytes();
+            initial_host_avail = initial_host_avail > cpu_b ? (initial_host_avail - cpu_b) : 0;
+        }
         dspark_file.reset();
     }
-    decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
     setup_experts(g, expert_budget, keep_free);
     apply_dspark_conf(any_partial_experts, !tp || tp->world() <= 1);
     plan_layer_major(keep_free);
@@ -307,18 +313,15 @@ Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int grou
 void Ds41Cuda::apply_dspark_conf(bool any_partial, bool log_threshold) {
     if (!dspark) return;
     dspark_policy.configure(any_partial, dspark_conf_env);
-    // In explicit mode, pass the fixed threshold directly to Ds41Dspark; in auto mode, DsparkSpecPolicy
-    // gates slot 0 early-exit and cumulative-survival depth online, so keep Ds41Dspark's static cutoff at 0.
-    const float static_thresh = dspark_conf_env >= 0.0f ? dspark_conf_env : 0.0f;
-    dspark->set_conf_thresh(static_thresh);
+    dspark->set_policy(dspark_policy);
     if (log_threshold) {
-        if (dspark_conf_env < 0.0f) {
+        if (dspark_policy.is_auto()) {
             std::fprintf(stderr, "deepseek41 dspark: survival policy slot0>=%.2f cum>=%.2f (%s)\n",
                          double(dspark_policy.slot0_threshold()), double(dspark_policy.active_threshold()),
                          any_partial ? "auto/partial-VRAM" : "auto/full-VRAM");
         } else {
             std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (explicit)\n",
-                         double(static_thresh));
+                         double(dspark_policy.slot0_threshold()));
         }
     }
 }
@@ -953,11 +956,14 @@ std::vector<uint64_t> ds41_split_costs(const GgufFile &g, const Ds41Config &cfg,
     return bd.non_expert;
 }
 
-uint64_t ds41_target_full_vram_bytes(const GgufFile &g, const Ds41Config &cfg, uint32_t context, bool reference_quant) {
+Ds41TargetVram ds41_target_vram_bytes(const GgufFile &g, const Ds41Config &cfg, uint32_t context, bool reference_quant) {
     const auto bd = ds41_cost_breakdown(g, cfg, context, reference_quant);
-    const uint64_t non_expert_bytes = std::accumulate(bd.non_expert.begin(), bd.non_expert.end(), uint64_t(0));
+    Ds41TargetVram out;
+    out.non_expert_bytes = std::accumulate(bd.non_expert.begin(), bd.non_expert.end(), uint64_t(0));
+    out.head_bytes = bd.head_bytes;
     const uint64_t slot_bytes_sum = std::accumulate(bd.exp_slot.begin(), bd.exp_slot.end(), uint64_t(0));
-    return non_expert_bytes + bd.head_bytes + slot_bytes_sum * uint64_t(cfg.n_experts);
+    out.routed_expert_bytes = slot_bytes_sum * uint64_t(cfg.n_experts);
+    return out;
 }
 
 std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint32_t context, LayerRange range,

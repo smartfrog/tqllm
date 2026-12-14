@@ -1,6 +1,6 @@
 // Auxiliary CUDA kernels for DeepSeek-V4.1 DSpark speculative drafting (`mtp.0..2`):
 //   - ds41_hc_collapse_into: collapse hc streams (pre-weighted or uniform mean) into a strided row buffer
-//   - ds41_dspark_gather_row / add_inplace / conf_dot: device-side Markov + confidence head step
+//   - ds41_dspark_gather_row / add_argmax / conf_dot: device-side Markov + confidence head step
 //   - ds41_dspark_f32_to_half_rowscale / scale_rows: power-of-two FP16 overflow guard for fc(taps_)
 #include "ds41_kernels.cuh"
 #include "common.cuh"
@@ -54,99 +54,72 @@ __global__ void k_dspark_gather_row(const void * __restrict__ table, bool is_bf1
     if (out_h) out_h[i] = __float2half_rn(v);
 }
 
-__global__ void k_dspark_add_inplace(float * __restrict__ dst, const float * __restrict__ add, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] += add[i];
-}
-
 __device__ __forceinline__ bool dspark_better_max(float v, int idx, float bv, int bi) {
     if (bi < 0) return true;
     return (v > bv) || (v == bv && idx < bi);
 }
 
-__global__ void k_dspark_add_argmax_stage1(float * __restrict__ dst, const float * __restrict__ add, int n,
+template <int WARPS>
+__device__ __forceinline__ void block_argmax_reduce(float & bv, int & bi) {
+    __shared__ float sv[WARPS];
+    __shared__ int si[WARPS];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (oi >= 0 && dspark_better_max(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < WARPS) ? sv[lane] : -INFINITY;
+        bi = (lane < WARPS) ? si[lane] : -1;
+#pragma unroll
+        for (int o = WARPS >> 1; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (oi >= 0 && dspark_better_max(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+    }
+}
+
+__global__ void k_dspark_add_argmax_stage1(const float * __restrict__ logits, const float * __restrict__ add, int n,
                                            float * __restrict__ blk_val, int * __restrict__ blk_idx) {
-    __shared__ float sv[8];
-    __shared__ int si[8];
     float bv = -INFINITY;
     int bi = -1;
     const int stride = int(gridDim.x) * int(blockDim.x);
     for (int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x); i < n; i += stride) {
-        const float v = dst[i] + add[i];
-        dst[i] = v;
+        const float v = logits[i] + add[i];
         if (!isnan(v) && dspark_better_max(v, i, bv, bi)) {
             bv = v;
             bi = i;
         }
     }
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (oi >= 0 && dspark_better_max(ov, oi, bv, bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = bi;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        bv = (lane < 8) ? sv[lane] : -INFINITY;
-        bi = (lane < 8) ? si[lane] : -1;
-        for (int o = 4; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (oi >= 0 && dspark_better_max(ov, oi, bv, bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (lane == 0) {
-            blk_val[blockIdx.x] = bv;
-            blk_idx[blockIdx.x] = bi;
-        }
+    block_argmax_reduce<8>(bv, bi);
+    if (threadIdx.x == 0) {
+        blk_val[blockIdx.x] = bv;
+        blk_idx[blockIdx.x] = bi;
     }
 }
 
 __global__ void k_dspark_argmax_stage2(const float * __restrict__ blk_val, const int * __restrict__ blk_idx,
                                        int n_blocks, int * __restrict__ out_tok) {
-    __shared__ float sv[4];
-    __shared__ int si[4];
     const int tid = int(threadIdx.x);
     float bv = (tid < n_blocks) ? blk_val[tid] : -INFINITY;
     int bi = (tid < n_blocks) ? blk_idx[tid] : -1;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    for (int o = 16; o; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (oi >= 0 && dspark_better_max(ov, oi, bv, bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = bi;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        bv = (lane < 4) ? sv[lane] : -INFINITY;
-        bi = (lane < 4) ? si[lane] : -1;
-        for (int o = 2; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (oi >= 0 && dspark_better_max(ov, oi, bv, bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (lane == 0) out_tok[0] = bi >= 0 ? bi : 0;
-    }
+    block_argmax_reduce<4>(bv, bi);
+    if (tid == 0) out_tok[0] = bi >= 0 ? bi : 0;
 }
 
 __global__ void k_dspark_conf_dot(const float * __restrict__ conf_w, const float * __restrict__ h_norm,
@@ -222,16 +195,11 @@ void ds41_dspark_gather_row(const void * table, bool is_bf16, const int * tok_id
     k_dspark_gather_row<<<unsigned((width + 255) / 256), 256, 0, s>>>(table, is_bf16, tok_id, out_f32, out_h, rows, width);
 }
 
-void ds41_dspark_add_inplace(float * dst, const float * add, int n, cudaStream_t s) {
-    if (n <= 0) return;
-    k_dspark_add_inplace<<<unsigned((n + 255) / 256), 256, 0, s>>>(dst, add, n);
-}
-
-void ds41_dspark_add_argmax(float * dst, const float * add, int n, float * tmp_vals, int * tmp_idx,
+void ds41_dspark_add_argmax(const float * logits, const float * add, int n, float * tmp_vals, int * tmp_idx,
                             int * out_tok, cudaStream_t s) {
     if (n <= 0) return;
     const int nb = std::min(kDsparkArgmaxBlocks, (n + 255) / 256);
-    k_dspark_add_argmax_stage1<<<unsigned(nb), 256, 0, s>>>(dst, add, n, tmp_vals, tmp_idx);
+    k_dspark_add_argmax_stage1<<<unsigned(nb), 256, 0, s>>>(logits, add, n, tmp_vals, tmp_idx);
     k_dspark_argmax_stage2<<<1, 128, 0, s>>>(tmp_vals, tmp_idx, nb, out_tok);
 }
 

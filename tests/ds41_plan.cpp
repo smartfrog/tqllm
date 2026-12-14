@@ -732,11 +732,26 @@ void test_adaptive_heat_policy() {
           ds41_parse_dspark_conf_env(" 0.65 ") == 0.65f &&
           ds41_parse_dspark_conf_env("1.0") == 1.0f,
           "TQLLM_DS41_DSPARK_CONF parser handles auto, off/0 and [0.0, 1.0]");
-    check(ds41_resolve_dspark_conf(-1.0f, true) == kDs41DsparkAutoConfPartial &&
-          ds41_resolve_dspark_conf(-1.0f, false) == kDs41DsparkAutoConfFull &&
-          ds41_resolve_dspark_conf(0.0f, true) == 0.0f &&
-          ds41_resolve_dspark_conf(0.5f, false) == 0.5f,
-          "ds41_resolve_dspark_conf picks hardware-aware defaults and preserves explicit overrides");
+    // Single/multi-GPU CPU-offload planner: exact VRAM boundary, host headroom, and overflow safety.
+    {
+        constexpr uint64_t GiB = uint64_t(1) << 30;
+        // 2x3090 partial VRAM + 125 GiB RAM -> offload enabled.
+        check(ds41_should_offload_dspark_experts(true, 8 * GiB, 7 * GiB, 220 * GiB, 34 * GiB, 100 * GiB),
+              "offloads DSpark experts when target routed experts exceed available VRAM and host RAM has headroom");
+        // Full-VRAM GPU where target fits with DSpark GPU-resident -> keep on GPU.
+        check(!ds41_should_offload_dspark_experts(true, 8 * GiB, 7 * GiB, 120 * GiB, 160 * GiB, 100 * GiB),
+              "keeps DSpark experts on GPU when target model fits in VRAM");
+        // Insufficient host RAM (<= 2 * routed + 4 GiB) -> keep on GPU.
+        check(!ds41_should_offload_dspark_experts(true, 8 * GiB, 7 * GiB, 220 * GiB, 34 * GiB, 18 * GiB),
+              "refuses DSpark CPU offload when host RAM headroom <= 2*routed + 4 GiB");
+        // Unsupported format or overflow guard -> keep on GPU.
+        check(!ds41_should_offload_dspark_experts(false, 8 * GiB, 7 * GiB, 220 * GiB, 34 * GiB, 100 * GiB) &&
+              !ds41_should_offload_dspark_experts(true, 7 * GiB, 7 * GiB, 220 * GiB, 34 * GiB, 100 * GiB) &&
+              !ds41_should_offload_dspark_experts(true, std::numeric_limits<uint64_t>::max(),
+                                                  std::numeric_limits<uint64_t>::max() - 1,
+                                                  220 * GiB, 34 * GiB, std::numeric_limits<uint64_t>::max()),
+              "offload planner rejects unsupported formats, invalid sizes, and uint64 overflow");
+    }
     for (const char *bad : {"-0.1", "1.01", "0.5x", "nan", "inf", "abc"}) {
         bool threw = false;
         try { (void) ds41_parse_dspark_conf_env(bad); } catch (const std::invalid_argument &) { threw = true; }
@@ -867,8 +882,12 @@ void test_adaptive_heat_policy() {
         check(p_exp.choose_depth(e_confs, 4) == 2, "explicit threshold truncates at first slot < thresh");
         DsparkSpecPolicy p_off(/*partial_vram=*/true, 0.0f);
         const float z_confs[4] = {0.01f, 0.01f, 0.01f, 0.01f};
-        check(p_off.admit_slot0(0.01f, 4) && p_off.choose_depth(z_confs, 4) == 4,
-              "explicit threshold 0 accepts all slots");
+        check(!p_off.needs_confidence() && p_off.admit_slot0(0.01f, 4) && p_off.choose_depth(z_confs, 4) == 4,
+              "explicit threshold 0 disables confidence gating and accepts all slots");
+        // NaN explicit_conf must fall back to auto instead of disabling thresholds.
+        DsparkSpecPolicy p_nan(/*partial_vram=*/true, std::numeric_limits<float>::quiet_NaN());
+        check(p_nan.is_auto() && p_nan.needs_confidence() && std::fabs(p_nan.slot0_threshold() - 0.65f) < 1e-6f,
+              "NaN explicit_conf safely falls back to hardware-aware auto policy");
     }
 }
 }  // namespace

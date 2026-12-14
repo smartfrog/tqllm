@@ -13,6 +13,7 @@
 // post waits for this layer's rows on the GPU stream).
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -38,6 +39,9 @@ public:
     // the pool owns; tests and formats without a native layout)
     void set_layer(int l, uint32_t gate_type, uint32_t up_type, uint32_t down_type, std::vector<uint8_t> gate,
                    std::vector<uint8_t> up, std::vector<uint8_t> down, int experts);
+    void set_layer_bytes(int l, uint32_t gate_type, uint32_t up_type, uint32_t down_type,
+                         const void * gate, size_t gate_bytes, const void * up, size_t up_bytes,
+                         const void * down, size_t down_bytes, int experts);
     // layer l's CPU experts read in place: CPU expert c is stored expert at[c] of g / u / d (the memory outlives the pool)
     void set_layer_view(int l, MoeCpuProj g, MoeCpuProj u, MoeCpuProj d, std::vector<int> at);
     // Optional per-layer SwiGLU activation clamp (limit > 1e-6f: gate <= limit, up in [-limit, limit]; 0 = unclamped).
@@ -95,8 +99,15 @@ private:
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> jobs_{0};
-    // per job: the plan, quantised inputs, gate / up results, activations
-    Plan plan_;
+    // Ring of job plans indexed by seq & (kPlanRing - 1) so straggler workers exiting a finished job
+    // never race with worker 0 planning the next job (heap-allocated to keep MoeCpuPool small on stack).
+    static constexpr int kPlanRing = 4;
+    struct PlanSlot {
+        Plan plan;
+        std::atomic<uint32_t> seq{0};
+        std::atomic<int> active{0};
+    };
+    std::unique_ptr<PlanSlot[]> slots_;
     std::vector<cpu::Xq> xq_;                  // per token
     std::vector<float> gu_;                    // [assignment][2F] (assignments in plan order)
     std::vector<cpu::Xq> aq_;                  // [assignment]

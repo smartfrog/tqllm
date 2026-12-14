@@ -26,6 +26,28 @@ void quantize_x(const float * x, int cols, Xq & out, int block = 256);  // block
 // K6 1011, codes in W and the per-256 header (K4 / K5: the GGUF block's 16 bytes; K6: 16 int8 scales + FP16 d + 2 pad) in
 // aux. They give bit-identical results to the GGUF block of the same values: the pinned host-expert set is read in place.
 constexpr uint32_t kK4 = 1003, kK5 = 1010, kK6 = 1011;
+constexpr int kMoeCpuMaxHidden = 8192;
+constexpr int kMoeCpuMaxFf = 4096;
+
+// Pure-CPU format traits shared by MoeCpuPool, cpu_kquant, and model planners (no CUDA headers).
+inline constexpr bool kq_gguf_supported(uint32_t type) {
+    return type == 8 || (type >= 10 && type <= 14) || type == 39 || type == 40;
+}
+inline constexpr int kq_col_align(uint32_t type) {
+    return (type == 8 || type == 39) ? 32 : (type == 40 ? 64 : 256);
+}
+inline constexpr int kq_act_block(uint32_t type) {
+    return (type == 8 || type == 39 || type == 40) ? 32 : 256;
+}
+inline constexpr int64_t kq_gguf_row_bytes(uint32_t type, int cols) {
+    if (cols <= 0 || (cols % kq_col_align(type)) != 0) return 0;
+    if (type == 8) return int64_t(cols / 32) * 34;
+    if (type == 39) return int64_t(cols / 32) * 17;
+    if (type == 40) return int64_t(cols / 64) * 36;
+    const int64_t bb = type == 10 ? 84 : type == 11 ? 110 : type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : 0;
+    return int64_t(cols / 256) * bb;
+}
+
 bool kq_supported(uint32_t type);
 int64_t kq_row_bytes(uint32_t type, int cols);
 int64_t kq_aux_row_bytes(uint32_t type, int cols);  // 0: the GGUF layouts keep their scales inside the block

@@ -1390,37 +1390,29 @@ void test_dspark_kernels() {
             }
         }
 
-        // add_inplace + conf_dot
+        // conf_dot
         constexpr int H = 5120, R = 256;
-        std::vector<float> h_a(H), h_b(H), h_cw(H + R), h_m(R);
+        std::vector<float> h_a(H), h_cw(H + R), h_m(R);
         for (float &v : h_a) v = dist(rng);
-        for (float &v : h_b) v = dist(rng);
         for (float &v : h_cw) v = dist(rng) * 0.02f;
         for (float &v : h_m) v = dist(rng);
-        DevBuf da, db, dcw, dm, dp;
+        DevBuf da, dcw, dm, dp;
         auto *p_a = da.upload(h_a);
-        auto *p_b = db.upload(h_b);
-        tqllm_cuda::ds41_dspark_add_inplace(p_a, p_b, H, nullptr);
         auto *p_cw = dcw.upload(h_cw);
         auto *p_m = dm.upload(h_m);
         auto *p_prob = dp.alloc<float>(1);
         tqllm_cuda::ds41_dspark_conf_dot(p_cw, p_a, p_m, H, R, p_prob, nullptr);
         check(cudaDeviceSynchronize());
-        std::vector<float> ga(H), gp(1);
-        da.download(ga);
+        std::vector<float> gp(1);
         dp.download(gp);
         double dot = 0.0;
-        for (int i = 0; i < H; ++i) {
-            const float ref_a = h_a[size_t(i)] + h_b[size_t(i)];
-            if (std::fabs(ga[size_t(i)] - ref_a) > 1e-6f) throw std::runtime_error("ds41_dspark_add_inplace mismatch");
-            dot += double(h_cw[size_t(i)]) * double(ref_a);
-        }
+        for (int i = 0; i < H; ++i) dot += double(h_cw[size_t(i)]) * double(h_a[size_t(i)]);
         for (int i = 0; i < R; ++i) dot += double(h_cw[size_t(H + i)]) * double(h_m[size_t(i)]);
         const float ref_p = float(1.0 / (1.0 + std::exp(-dot)));
         if (!std::isfinite(gp[0]) || std::fabs(gp[0] - ref_p) > 1e-5f)
             throw std::runtime_error("ds41_dspark_conf_dot mismatch");
 
-        // 3b) ds41_dspark_add_argmax: large vocab, cross-CTA tie-breaking to lowest index, and NaN skipping.
+        // 3b) ds41_dspark_add_argmax: large vocab, cross-CTA tie-breaking to lowest index, NaN skipping, read-only logits.
         for (int nv : {131077, 513}) {
             std::vector<float> h_l(static_cast<size_t>(nv)), h_add(static_cast<size_t>(nv));
             for (int i = 0; i < nv; ++i) {
@@ -1446,8 +1438,8 @@ void test_dspark_kernels() {
             dt.download(gtok);
             dl.download(gl);
             if (gtok[0] != tie_lo) throw std::runtime_error("ds41_dspark_add_argmax tie-break/NaN mismatch");
-            if (std::fabs(gl[size_t(tie_lo)] - 7.5f) > 1e-6f || std::fabs(gl[size_t(tie_hi)] - 7.5f) > 1e-6f)
-                throw std::runtime_error("ds41_dspark_add_argmax in-place sum mismatch");
+            if (gl[size_t(tie_lo)] != 4.0f || gl[size_t(tie_hi)] != 5.0f)
+                throw std::runtime_error("ds41_dspark_add_argmax must leave logits buffer unmodified");
         }
     }
 

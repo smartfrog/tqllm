@@ -7,13 +7,13 @@
 //     -> target LM head + sequential Markov head (R=256) + optional confidence head truncation.
 #include "ds41_dspark_config.hpp"
 #include "ds41_cuda_impl.hpp"
+#include "graph_capture.hpp"
 #include "moe_cpu_pool.hpp"
 #include "moe_kernels.cuh"
 
 #include <cublas_v2.h>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -55,9 +55,11 @@ public:
 
     size_t kv_device_bytes() const { return ctx_kv_.pool ? ctx_kv_.pool->bytes(KvTier::device) : 0; }
     bool cpu_experts_enabled() const { return cpu_pool_ != nullptr; }
+    size_t cpu_experts_bytes() const { return cpu_pool_ ? cpu_pool_->bytes() : 0; }
     int ring_cap() const { return ring_cap_; }
     int max_draft_slots() const { return cfg_.max_slots(); }
-    void set_conf_thresh(float t) { conf_thresh_ = t; }
+    void set_policy(const DsparkSpecPolicy & p) { policy_ = p; }
+    void set_conf_thresh(float t) { policy_.configure(/*partial_vram=*/true, t); }
 
     void reset();
     void rewind(int pos);
@@ -72,13 +74,14 @@ public:
 
     // Draft up to `max_draft` tokens (<= block_size) starting from `anchor` at `anchor_pos`.
     // Context rings must contain all positions < anchor_pos within the sliding window.
-    // When `admit_slot0` is set (or `conf_thresh_ > 0` without full-probe observation), slot 0's confidence
-    // is evaluated BEFORE the target LM head and Markov projections to skip ~834 MiB of reads on rejects.
+    // When `policy_.slot0_threshold() > 0`, slot 0's confidence is evaluated BEFORE the target LM head and Markov
+    // projections to skip ~834 MiB of reads on rejected steps.
     std::vector<uint32_t> draft(uint32_t anchor, int anchor_pos, int max_draft, const Mat & lm_head,
-                                std::vector<float> * confs_out = nullptr,
-                                const std::function<bool(float)> & admit_slot0 = {});
+                                std::vector<float> * confs_out = nullptr);
 
 private:
+    static constexpr int kIngestTile = 64;
+
     int tap_index(int layer) const;
     void * alloc(size_t bytes);
     const void * upload(const void * src, size_t bytes);
@@ -86,15 +89,9 @@ private:
     void project_pair(const Mat & a, const Mat & b, const float * x_f32, const __half * x_h,
                       float * ya, float * yb, int n);
     void mhc_prepare(const Ds41Mhc & w);
-    void run_trunk_ops(int anchor_pos, const int * pos_dev, bool need_conf);
+    void run_trunk_ops(const int * pos_dev, bool need_conf);
     void run_head_ops(const Mat & lm_head, int mk, bool need_conf);
 
-    struct GraphExecFree {
-        void operator()(cudaGraphExec_t e) const {
-            if (e) cudaGraphExecDestroy(e);
-        }
-    };
-    using GraphExec = std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, GraphExecFree>;
     struct GraphSlot {
         GraphExec exec;
         bool warmed = false;
@@ -102,6 +99,10 @@ private:
     };
     struct HeadGraphSlot {
         const void * head_ptr = nullptr;
+        const void * head_aux = nullptr;
+        const WeightFormat * head_fmt = nullptr;
+        int head_rows = 0;
+        int head_cols = 0;
         int mk = 0;
         bool need_conf = false;
         GraphSlot slot;
@@ -113,7 +114,7 @@ private:
     Ds41RowReader & embed_reader_;
     bool reference_quant_ = true;
     cudaStream_t stream_ = nullptr;
-    float conf_thresh_ = 0.0f;
+    DsparkSpecPolicy policy_{/*partial_vram=*/true, /*explicit_conf=*/0.0f};
     bool disable_graphs_ = false;
 
     std::vector<Ds41Allocation> memory_;
@@ -132,16 +133,15 @@ private:
 
     // Context KV rings managed through src/kv (AGENTS.md rule 4): [n_layer][ring_cap * D] FP32.
     int ring_cap_ = 0;
-    int ingest_tile_ = 64;
     int ctx_pos_ = 0;
     int ctx_valid_from_ = 0;
     Ds41Kv ctx_kv_;
 
-    // Reusable scratch (allocated once at construction; ingest buffers tiled to ingest_tile_ to save ~55 MiB)
+    // Reusable scratch (allocated once at construction; ingest buffers tiled to kIngestTile to save ~55 MiB)
     float * taps_ = nullptr;       // [ring_cap_, n_taps * H]
-    float * tap_scales_ = nullptr; // [ingest_tile_] per-row FP16 overflow guard for fc(taps_)
-    float * fused_ = nullptr;      // [ingest_tile_, H]
-    float * kv_tmp_ = nullptr;     // [ingest_tile_, D]
+    float * tap_scales_ = nullptr; // [kIngestTile] per-row FP16 overflow guard for fc(taps_)
+    float * fused_ = nullptr;      // [kIngestTile, H]
+    float * kv_tmp_ = nullptr;     // [kIngestTile, D]
     __half * x_in_half_ = nullptr; // [B, H] dedicated normalized sublayer input (never aliased by project())
     __half * proj_half_ = nullptr; // scratch half input for project() when x_h == nullptr
     size_t proj_half_elems_ = 0;
@@ -201,7 +201,6 @@ private:
     std::unique_ptr<MoeCpuPool> cpu_pool_;
     int * cpu_dev_ = nullptr;
     tqllm_cuda::MoeCpuLink cpu_link_{};
-    std::string cpu_exp_fmt_name_;
 
     // Declared last so graph execs are destroyed before device memory_ and cpu_pool_.
     GraphSlot graph_trunk_[2];        // indexed by need_conf (0 / 1)

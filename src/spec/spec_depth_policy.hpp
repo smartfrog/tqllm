@@ -155,16 +155,17 @@ public:
     static constexpr float kAutoSlot0Full = 0.25f;
     static constexpr float kAutoCumFull = 0.15f;
 
-    explicit DsparkSpecPolicy(bool partial_vram = true, float explicit_conf = -1.0f)
-        : partial_(partial_vram), explicit_conf_(explicit_conf) {}
+    explicit DsparkSpecPolicy(bool partial_vram = true, float explicit_conf = -1.0f) {
+        configure(partial_vram, explicit_conf);
+    }
 
     void configure(bool partial_vram, float explicit_conf) {
         partial_ = partial_vram;
-        explicit_conf_ = explicit_conf;
+        explicit_conf_ = (std::isfinite(explicit_conf) && explicit_conf >= 0.0f) ? explicit_conf : -1.0f;
     }
 
     bool is_auto() const { return explicit_conf_ < 0.0f; }
-    float explicit_conf() const { return explicit_conf_; }
+    bool needs_confidence() const { return slot0_threshold() > 0.0f || active_threshold() > 0.0f; }
     float slot0_threshold() const {
         if (explicit_conf_ >= 0.0f) return explicit_conf_;
         return partial_ ? kAutoSlot0Partial : kAutoSlot0Full;

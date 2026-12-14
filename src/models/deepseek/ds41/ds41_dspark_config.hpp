@@ -62,7 +62,11 @@ GgufFile ds41_open_dspark(const std::string & path);
 Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config & target);
 void ds41_validate_dspark_schema(const GgufFile & g, const Ds41DsparkConfig & cfg);
 
+// Single source of truth for whether a DSpark checkpoint's routed experts can run on MoeCpuPool.
+bool ds41_dspark_cpu_offload_supported(const GgufFile & g);
+
 // Cheap header-only VRAM footprint estimate and lowest tapped layer for agree_split() before loading weights.
+Ds41DsparkSplitInfo ds41_dspark_split_info(const GgufFile & g);
 Ds41DsparkSplitInfo ds41_dspark_split_info(const std::string & path);
 
 }  // namespace tqllm

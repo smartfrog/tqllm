@@ -8,6 +8,7 @@
 #include "ds41_split.hpp"
 #include "engine.hpp"
 #include "expert_bank_plan.hpp"
+#include "graph_capture.hpp"
 #include "host_expert_tier.hpp"
 #include "kv_store.hpp"
 #include "spec_depth_policy.hpp"
@@ -300,8 +301,6 @@ struct Ds41Cuda final : Engine {
     struct StreamFree { void operator()(cudaStream_t s) const { cudaStreamDestroy(s); } };
     struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
-    struct GraphExecFree { void operator()(cudaGraphExec_t e) const { cudaGraphExecDestroy(e); } };
-    using GraphExec = std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, GraphExecFree>;
     struct TiledExpertsGuard {
         bool active = false, on = false;
         void set(bool v);
@@ -473,7 +472,7 @@ struct Ds41Cuda final : Engine {
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);
     void seed_route_trace(uint32_t pos) noexcept;
     std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill,
-                                            int n_tokens = 1);
+                                            int n_tokens = 1, bool defer_heat = false);
     void trace_unbanked_layer(int layer, int pos, int n, const int *device_ids, bool is_prefill) noexcept;
     void trace_prefill_layer(int layer, int pos, int n, const std::vector<int> &ids,
                              const ExpertCacheStats &before) noexcept;
@@ -499,6 +498,17 @@ struct Ds41Cuda final : Engine {
     void lap(Ds41Prof::Phase phase);
     ExpertCacheStats cache_stats() const { return bank ? bank->stats() : ExpertCacheStats{}; }
     void validate(const uint32_t *ids, uint32_t pos, size_t n) const;
+};
+
+// Symmetric 1-byte cancel gate shared by forward() and prefill_layer_major_window().
+struct Ds41CancelGate {
+    TpComm *tp = nullptr;
+    bool enabled = false;
+    bool sent = false;
+    bool broadcast = false;
+    void check();
+    void commit();
+    void follow();
 };
 
 }  // namespace tqllm

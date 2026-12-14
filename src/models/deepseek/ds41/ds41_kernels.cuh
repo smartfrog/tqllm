@@ -150,11 +150,10 @@ void ds41_hc_collapse_into(const float * h, const float * pre, float * dst,
                            int col_off, int stride, int hc, int H, int n, cudaStream_t s);
 void ds41_dspark_gather_row(const void * table, bool is_bf16, const int * tok_id,
                             float * out_f32, __half * out_h, int rows, int width, cudaStream_t s);
-void ds41_dspark_add_inplace(float * dst, const float * add, int n, cudaStream_t s);
-// Fused in-place logits += bias + 2-stage multi-CTA parallel argmax (128 CTAs; tie breaks to lowest index).
+// Fused read-only logits + bias -> 2-stage multi-CTA parallel argmax (128 CTAs; tie breaks to lowest index).
 // tmp_vals and tmp_idx must each hold at least kDsparkArgmaxBlocks (128) elements.
 inline constexpr int kDsparkArgmaxBlocks = 128;
-void ds41_dspark_add_argmax(float * dst, const float * add, int n, float * tmp_vals, int * tmp_idx,
+void ds41_dspark_add_argmax(const float * logits, const float * add, int n, float * tmp_vals, int * tmp_idx,
                             int * out_tok, cudaStream_t s);
 void ds41_dspark_conf_dot(const float * conf_w, const float * h_norm, const float * m_vec,
                           int H, int R, float * out_prob, cudaStream_t s);

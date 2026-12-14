@@ -196,10 +196,10 @@ constexpr auto mxfp4_scales = [] {
     return values;
 }();
 
-template<int ActivationBlock>
 void mxfp4_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
     const int blocks = cols / 32;
     const int64_t rb = int64_t(blocks) * 17;
+    const int d_shift = x.block == 32 ? 0 : 3;
     for (int r = r0; r < r1; ++r) {
         float sum = 0.f;
         const uint8_t * row = W + int64_t(r) * rb;
@@ -211,7 +211,7 @@ void mxfp4_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1
                 const uint8_t v = blk[1 + j];
                 dot += kNvfp4Codes[v & 0x0F] * q[j] + kNvfp4Codes[v >> 4] * q[16 + j];
             }
-            sum += (mxfp4_scales[blk[0]] * x.d[size_t(b / (ActivationBlock / 32))]) * float(dot);
+            sum += (mxfp4_scales[blk[0]] * x.d[size_t(b >> d_shift)]) * float(dot);
         }
         y[r - r0] = sum;
     }
@@ -288,7 +288,7 @@ float k6_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int
 }
 
 #ifdef TQ_KQ_X86
-__attribute__((target("avx2,fma,f16c"))) inline int32_t hsum_epi32(__m256i v) {
+__attribute__((target("avx2"))) inline int32_t hsum_epi32(__m256i v) {
     __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
@@ -751,21 +751,16 @@ __attribute__((target("avx2,fma,f16c"))) void nvfp4_rows_avx2(const uint8_t * W,
         for (int j = 0; j < N; ++j) y[j][r - r0] = sum[j];
     }
 }
-__attribute__((target("avx2"))) inline int32_t hsum_epi32_avx2(__m256i v) {
-    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
-    return _mm_cvtsi128_si32(s);
-}
 __attribute__((target("avx2"))) inline __m256i mxfp4_weights32(const uint8_t * codes, __m128i lut, __m128i mask) {
     const auto q = _mm_loadu_si128(reinterpret_cast<const __m128i *>(codes));
     const auto lo = _mm_and_si128(q, mask), hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
     return _mm256_set_m128i(_mm_shuffle_epi8(lut, hi), _mm_shuffle_epi8(lut, lo));
 }
-template <int N, int ActivationBlock>
+template <int N>
 __attribute__((target("avx2"))) void mxfp4_rows_avx2(const uint8_t * W, int cols, const Xq * const * x, int r0, int r1, float * const * y) {
     const int blocks = cols / 32;
     const int64_t rb = int64_t(blocks) * 17;
+    const int d_shift = x[0]->block == 32 ? 0 : 3;
     const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kNvfp4Codes)), m4 = _mm_set1_epi8(0x0F);
     const __m256i ones = _mm256_set1_epi16(1);
     for (int r = r0; r < r1; ++r) {
@@ -776,11 +771,11 @@ __attribute__((target("avx2"))) void mxfp4_rows_avx2(const uint8_t * W, int cols
             const auto w = mxfp4_weights32(blk + 1, lut, m4);
             const auto abs_w = _mm256_abs_epi8(w);
             const float d = mxfp4_scales[blk[0]];
-            const size_t xdi = size_t(b / (ActivationBlock / 32));
+            const size_t xdi = size_t(b >> d_shift);
             for (int j = 0; j < N; ++j) {
                 const auto xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[j]->q.data() + b * 32));
                 const auto p = _mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(xv, w)), ones);
-                sum[j] += (d * x[j]->d[xdi]) * float(hsum_epi32_avx2(p));
+                sum[j] += (d * x[j]->d[xdi]) * float(hsum_epi32(p));
             }
         }
         for (int j = 0; j < N; ++j) y[j][r - r0] = sum[j];
@@ -917,7 +912,7 @@ void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int
         return;
     }
     if (type == kMXFP4) {
-        (x.block == 32 ? mxfp4_rows_scalar<32> : mxfp4_rows_scalar<256>)(W, cols, x, r0, r1, y);
+        mxfp4_rows_scalar(W, cols, x, r0, r1, y);
         return;
     }
     if (type == kNVFP4) {
@@ -942,7 +937,7 @@ void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int
 }
 
 void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y) {
-    if (x.block != 256 && type != kNVFP4 && type != kMXFP4 && type != kQ8)
+    if (x.block != 256 && kq_act_block(type) != 32)
         throw std::invalid_argument("K-quant weights require 256-column activation blocks");
 #ifdef TQ_KQ_X86
     if (have_avx2() && type == kQ8) {
@@ -951,7 +946,7 @@ void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, 
     }
     if (have_avx2() && type == kMXFP4) {
         const Xq * x_ptr = &x;
-        (x.block == 32 ? mxfp4_rows_avx2<1, 32> : mxfp4_rows_avx2<1, 256>)(W, cols, &x_ptr, r0, r1, &y);
+        mxfp4_rows_avx2<1>(W, cols, &x_ptr, r0, r1, &y);
         return;
     }
     if (have_avx2() && type == kNVFP4) {
@@ -971,23 +966,17 @@ void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, 
 
 void kq_matmul(uint32_t type, const uint8_t * W, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y) {
     for (int j = 0; j < m; ++j) {
-        if (x[j]->block != x[0]->block || (x[j]->block != 256 && type != kNVFP4 && type != kMXFP4 && type != kQ8))
+        if (x[j]->block != x[0]->block || (x[j]->block != 256 && kq_act_block(type) != 32))
             throw std::invalid_argument("incompatible activation quant blocks in expert matmul");
     }
 #ifdef TQ_KQ_X86
     if (have_avx2() && type == kMXFP4) {
-        const bool short_block = m > 0 && x[0]->block == 32;
-        const auto mat5 = short_block ? mxfp4_rows_avx2<5, 32> : mxfp4_rows_avx2<5, 256>;
-        const auto mat4 = short_block ? mxfp4_rows_avx2<4, 32> : mxfp4_rows_avx2<4, 256>;
-        const auto mat3 = short_block ? mxfp4_rows_avx2<3, 32> : mxfp4_rows_avx2<3, 256>;
-        const auto mat2 = short_block ? mxfp4_rows_avx2<2, 32> : mxfp4_rows_avx2<2, 256>;
-        const auto mat1 = short_block ? mxfp4_rows_avx2<1, 32> : mxfp4_rows_avx2<1, 256>;
-        if (m == 5) { mat5(W, cols, x, r0, r1, y); return; }
+        if (m == 5) { mxfp4_rows_avx2<5>(W, cols, x, r0, r1, y); return; }
         int j = 0;
-        for (; j + 4 <= m; j += 4) mat4(W, cols, x + j, r0, r1, y + j);
-        if (m - j == 3) { mat3(W, cols, x + j, r0, r1, y + j); return; }
-        if (m - j == 2) { mat2(W, cols, x + j, r0, r1, y + j); return; }
-        if (j < m) mat1(W, cols, x + j, r0, r1, y + j);
+        for (; j + 4 <= m; j += 4) mxfp4_rows_avx2<4>(W, cols, x + j, r0, r1, y + j);
+        if (m - j == 3) { mxfp4_rows_avx2<3>(W, cols, x + j, r0, r1, y + j); return; }
+        if (m - j == 2) { mxfp4_rows_avx2<2>(W, cols, x + j, r0, r1, y + j); return; }
+        if (j < m) mxfp4_rows_avx2<1>(W, cols, x + j, r0, r1, y + j);
         return;
     }
     if (have_avx2() && type == kNVFP4) {

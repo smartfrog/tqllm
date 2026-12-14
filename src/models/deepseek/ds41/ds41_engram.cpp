@@ -186,7 +186,7 @@ void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, 
             std::fill(dst, dst + cols_, 0.0f);
             return;
         }
-        uint8_t stack_buf[16384];
+        alignas(16) uint8_t stack_buf[16384];
         std::vector<uint8_t> heap_buf;
         uint8_t * raw_ptr = stack_buf;
         if (row_bytes_ > sizeof(stack_buf)) {

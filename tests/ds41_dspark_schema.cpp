@@ -281,6 +281,54 @@ int main(int argc, char ** argv) {
         expect_throw([&] { ds41_validate_dspark_schema(bad, c); }, "rejects wrong conf_proj shape");
     }
 
+    // 3. Unified CPU-offload eligibility predicate (ds41_dspark_cpu_offload_supported / ds41_dspark_split_info).
+    {
+        auto set_exact_exp_bytes = [](GgufFile & g, uint32_t tg, uint32_t tu, uint32_t td) {
+            const uint64_t H = uint64_t(g.num("dflash.embedding_length"));
+            const uint64_t F = uint64_t(g.num("dflash.expert_feed_forward_length"));
+            const uint64_t E = uint64_t(g.num("dflash.expert_count"));
+            auto rb = [](uint32_t t, uint64_t cols) -> uint64_t {
+                if (t == GGML_MXFP4) return (cols / 32) * 17;
+                if (t == GGML_Q8_0) return (cols / 32) * 34;
+                if (t == GGML_Q4_K) return (cols / 256) * 144;
+                return cols * 2;
+            };
+            for (int l = 0; l < 2; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                g.tensors[p + "ffn_gate_exps.weight"].type = tg;
+                g.tensors[p + "ffn_gate_exps.weight"].bytes = rb(tg, H) * F * E;
+                g.tensors[p + "ffn_up_exps.weight"].type = tu;
+                g.tensors[p + "ffn_up_exps.weight"].bytes = rb(tu, H) * F * E;
+                g.tensors[p + "ffn_down_exps.weight"].type = td;
+                g.tensors[p + "ffn_down_exps.weight"].bytes = rb(td, F) * H * E;
+            }
+        };
+        GgufFile ok = make_mock_dspark(target, false, true);
+        set_exact_exp_bytes(ok, GGML_MXFP4, GGML_MXFP4, GGML_MXFP4);
+        check(ds41_dspark_cpu_offload_supported(ok) && ds41_dspark_split_info(ok).cpu_offload_supported,
+              "accepts valid MXFP4 DSpark checkpoint for CPU offload");
+
+        // Rejects K-quant with F=32 (not a multiple of 256).
+        GgufFile bad_align = make_mock_dspark(target, false, true);
+        set_exact_exp_bytes(bad_align, GGML_Q4_K, GGML_Q4_K, GGML_Q4_K);
+        check(!ds41_dspark_cpu_offload_supported(bad_align), "rejects Q4_K offload when H/F not multiple of 256");
+
+        // Rejects mismatched gate/up row byte widths (Q8_0 vs MXFP4).
+        GgufFile bad_mismatch = make_mock_dspark(target, false, true);
+        set_exact_exp_bytes(bad_mismatch, GGML_Q8_0, GGML_MXFP4, GGML_MXFP4);
+        check(!ds41_dspark_cpu_offload_supported(bad_mismatch), "rejects mismatched gate/up row widths for CPU offload");
+
+        // Rejects non-CPU-supported format (X3).
+        GgufFile bad_x3 = make_mock_dspark(target, true, true);
+        set_exact_exp_bytes(bad_x3, GGML_X3, GGML_X3, GGML_X3);
+        check(!ds41_dspark_cpu_offload_supported(bad_x3), "rejects X3 DSpark checkpoint for CPU offload");
+
+        // Rejects oversized hidden (> 8192).
+        GgufFile bad_dim = ok;
+        bad_dim.kv["dflash.embedding_length"].num = 8224.0;
+        check(!ds41_dspark_cpu_offload_supported(bad_dim), "rejects hidden > 8192 for CPU offload");
+    }
+
     std::puts("ds41_dspark_schema: ok");
     return 0;
 }

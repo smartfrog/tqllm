@@ -346,15 +346,8 @@ inline int ds41_parse_suffix_draft_env(const char *val) {
                                 "' (expected auto, off, or integer 0.." + std::to_string(kDs41VerifyMax - 1) + ")");
 }
 
-// Hardware-aware default confidence thresholds for DSpark neural drafting:
-// - Partial-VRAM expert banks: wrong draft tokens trigger extra PCIe expert misses across all layers,
-//   so only high-confidence slots (>= 0.65) should invoke verify(n>1); low-confidence steps fall back to n=1.
-// - Full-VRAM expert banks: all experts are resident (zero miss penalty), so verifying down to 0.25 is cheap.
-inline constexpr float kDs41DsparkAutoConfPartial = 0.65f;
-inline constexpr float kDs41DsparkAutoConfFull = 0.25f;
-
-// Parse TQLLM_DS41_DSPARK_CONF (empty/"auto" -> -1.0f hardware-aware auto, "off"/"0"/"false"/"no" -> 0.0f disabled,
-// or explicit float in [0.0, 1.0]).
+// Parse TQLLM_DS41_DSPARK_CONF (empty/"auto" -> -1.0f hardware-aware survival policy, "off"/"0"/"false"/"no" -> 0.0f
+// disabled, or explicit float in [0.0, 1.0]).
 inline float ds41_parse_dspark_conf_env(const char *val) {
     const std::string s = ds41_norm_env_ascii(val);
     if (s.empty() || s == "auto") return -1.0f;
@@ -366,10 +359,23 @@ inline float ds41_parse_dspark_conf_env(const char *val) {
                                 "' (expected auto, off, 0, or float in [0.0, 1.0])");
 }
 
-// Resolve a parsed TQLLM_DS41_DSPARK_CONF value (< 0 = auto) given whether any rank has partial-VRAM expert banks.
-inline float ds41_resolve_dspark_conf(float parsed, bool any_partial_experts) {
-    if (parsed >= 0.0f) return parsed;
-    return any_partial_experts ? kDs41DsparkAutoConfPartial : kDs41DsparkAutoConfFull;
+// Decide whether DSpark's routed experts should offload to pageable CPU RAM (MoeCpuPool) so the target DS41 model
+// reclaims VRAM expert slots.
+// - `need_target_vram`: remaining target VRAM required for 100% routed-expert residency (multi-GPU: non_expert + routed;
+//                       single-GPU after dense/KV/head load: routed only).
+// - `avail_target_vram`: VRAM available for `need_target_vram` if DSpark stays 100% GPU-resident (already deducts
+//                        decode reserve, output.weight, and full `dspark_vram_bytes`).
+inline bool ds41_should_offload_dspark_experts(bool cpu_offload_supported,
+                                               uint64_t dspark_vram_bytes,
+                                               uint64_t dspark_routed_bytes,
+                                               uint64_t need_target_vram,
+                                               uint64_t avail_target_vram,
+                                               uint64_t host_avail_bytes) {
+    constexpr uint64_t kMinHostHeadroom = uint64_t(4) << 30;
+    if (!cpu_offload_supported || !dspark_routed_bytes || dspark_routed_bytes >= dspark_vram_bytes) return false;
+    if (need_target_vram <= avail_target_vram) return false;
+    if (dspark_routed_bytes > (std::numeric_limits<uint64_t>::max() - kMinHostHeadroom) / 2u) return false;
+    return host_avail_bytes > dspark_routed_bytes * 2u + kMinHostHeadroom;
 }
 
 // Adaptive SuffixCopy draft budget from longest-match length, occurrence count, unanimous continuation
