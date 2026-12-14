@@ -305,6 +305,24 @@ __global__ __launch_bounds__(XwGeom::THREADS, xw_gemv_min_blocks<Codec>()) void 
     for (int item = blockIdx.x; item < L.items; item += gridDim.x) xw_item<Codec, NB>(L, item, xw_smem);
 }
 
+constexpr int kXwMaxDevices = 16;
+
+inline int xw_current_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kXwMaxDevices) return 0;
+    return dev;
+}
+
+inline int xw_device_sms(int dev) {
+    static int sms[kXwMaxDevices] = {};
+    if (sms[dev] <= 0) {
+        int v = 1;
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev] = max(1, v);
+    }
+    return sms[dev];
+}
+
 // Per-kernel fixed-size cache of resident block counts keyed by dynamic shared memory size (caller holds Scratch::mtx).
 struct XwOccCache {
     static constexpr int kCap = 16;
@@ -329,15 +347,15 @@ struct XwOccCache {
 // One gemv launch with NB batch halves; the resident grid is sized from the shared memory this launch asks for.
 template <class Codec, int NB>
 void xw_gemv_launch(const XwList& L, size_t smem, cudaStream_t s) {
-    static const int sms = [] {
+    const int dev = xw_current_device();
+    static bool attr_set[kXwMaxDevices] = {};
+    if (!attr_set[dev]) {
         const size_t most = xw_gemv_smem(8 * NB, XW_MAX_ITEM_SLICES, NB);   // NB = 2: above the 48 KB default
         tqllm_dev::set_dyn_smem(xw_gemv<Codec, NB>, int(most), "xw_gemv<Codec, NB>");
-        int v = 1;
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, 0);
-        return max(1, v);
-    }();
-    static XwOccCache occ;
-    const int resident = occ.resident(xw_gemv<Codec, NB>, smem, sms);
+        attr_set[dev] = true;
+    }
+    static XwOccCache occ[kXwMaxDevices];
+    const int resident = occ[dev].resident(xw_gemv<Codec, NB>, smem, xw_device_sms(dev));
     xw_gemv<Codec, NB><<<min(L.items, resident), XwGeom::THREADS, smem, s>>>(L);
 }
 

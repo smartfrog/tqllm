@@ -150,6 +150,14 @@ struct PluginPatch final : WeightFormat {
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
         return base->gemm_ld(m, x, y, n, ldy, s);
     }
+    bool expert_slot_layout(uint32_t t, int r, int c, size_t b, size_t & slot) const override {
+        return base->expert_slot_layout(t, r, c, b, slot);
+    }
+    void validate_expert_slot(const char * slot, size_t b, int r, int c) const override {
+        base->validate_expert_slot(slot, b, r, c);
+    }
+    void check_expert_support() const override { base->check_expert_support(); }
+    void warm_expert_bank(int r, int c) const override { base->warm_expert_bank(r, c); }
     const std::vector<Mat> * parts() const override { return base->parts(); }
 };
 

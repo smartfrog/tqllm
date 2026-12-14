@@ -16,6 +16,7 @@
 
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,7 +29,9 @@ struct HfBlockOrder { std::vector<uint32_t> order; uint64_t block = 0, offset = 
 
 class HfFolder {
 public:
+    struct ShardMaps;
     explicit HfFolder(const std::string & path, const fitq::File * fitq = nullptr);
+    ~HfFolder();
     HfFolder(const HfFolder &) = delete;  // cfg_ points into root_
     HfFolder & operator=(const HfFolder &) = delete;
     const std::filesystem::path & dir() const { return dir_; }
@@ -81,6 +84,7 @@ private:
     Json root_;
     const Json * cfg_ = nullptr;
     std::map<std::string, SafeTensor> index_;
+    mutable std::shared_ptr<ShardMaps> shard_maps_;
 };
 
 // The HF value conversion also applies to exact FITQ tensors stored as byte ranges.

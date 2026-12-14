@@ -80,6 +80,21 @@ struct XwExpert {
     int codec;
 };
 
+// Uniformly strided device bank of routed experts (all slots share one codec and byte stride, e.g. MixedExpertCache).
+struct XwUniformBank {
+    const char* base;
+    size_t stride;
+    size_t tb;
+    size_t sb;
+    __host__ __device__ __forceinline__ XwExpert operator[](int slot) const {
+        const char* p = base + size_t(slot) * stride;
+        return {reinterpret_cast<const uint32_t*>(p),
+                reinterpret_cast<const half*>(p + tb),
+                reinterpret_cast<const half*>(p + tb + sb),
+                0};
+    }
+};
+
 inline int xw_moe_kparts(int cols) {
     int kp = 1;
     while (cols / 16 / kp > XW_MOE_MAX_ITEM_SLICES && (cols / 16) % (2 * kp) == 0) kp *= 2;

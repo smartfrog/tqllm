@@ -814,8 +814,12 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
                                   cudaMemcpyHostToDevice, s()), "uploading verify expert slot IDs");
         bank->wait_misses();
         lap(Ds41Prof::load);
-        g.fmt->expert_matvec(g, xh, gate_b, F, expert_ids, n, K, false, s());
-        u.fmt->expert_matvec(u, xh, up_b, F, expert_ids, n, K, false, s());
+        if (g.fmt && g.fmt->can_expert_matvec2(g, u, F)) {
+            g.fmt->expert_matvec2(g, u, xh, gate_b, up_b, F, expert_ids, n, K, s());
+        } else {
+            g.fmt->expert_matvec(g, xh, gate_b, F, expert_ids, n, K, false, s());
+            u.fmt->expert_matvec(u, xh, up_b, F, expert_ids, n, K, false, s());
+        }
         moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, total_asg * F, limit, s());
         d.fmt->expert_matvec(d, expert_act, down_b, H, expert_ids, n, K, true, s());
         moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
@@ -845,8 +849,12 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
         bank->wait_misses();
         lap(Ds41Prof::load);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
-        g.fmt->expert_matvec(g, xh + size_t(first) * H, gate_b, F, wave_ids, count, K, false, s());
-        u.fmt->expert_matvec(u, xh + size_t(first) * H, up_b, F, wave_ids, count, K, false, s());
+        if (g.fmt && g.fmt->can_expert_matvec2(g, u, F)) {
+            g.fmt->expert_matvec2(g, u, xh + size_t(first) * H, gate_b, up_b, F, wave_ids, count, K, s());
+        } else {
+            g.fmt->expert_matvec(g, xh + size_t(first) * H, gate_b, F, wave_ids, count, K, false, s());
+            u.fmt->expert_matvec(u, xh + size_t(first) * H, up_b, F, wave_ids, count, K, false, s());
+        }
         if (count * K * F > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * K * F, limit, s());
         d.fmt->expert_matvec(d, expert_act, down_b, H, wave_ids, count, K, true, s());
         moe_common::moe_sum(down_b, route_weights + first * K,

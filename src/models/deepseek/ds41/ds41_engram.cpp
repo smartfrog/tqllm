@@ -158,15 +158,24 @@ void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, 
             valid_pos.push_back(i);
         }
         if (!valid_rows.empty()) {
-            std::vector<float> tmp(valid_rows.size() * static_cast<size_t>(cols_));
-            gather_(valid_rows, tmp.data());
-            for (size_t k = 0; k < valid_pos.size(); ++k) {
-                float * out = dst + valid_pos[k] * static_cast<size_t>(cols_);
-                const float * src = tmp.data() + k * static_cast<size_t>(cols_);
+            const size_t cols = static_cast<size_t>(cols_);
+            if (valid_rows.size() == count) {
+                gather_(valid_rows, dst);
                 if (bf16_round) {
-                    for (int j = 0; j < cols_; ++j) out[j] = round_bf16(src[j]);
-                } else {
-                    std::memcpy(out, src, static_cast<size_t>(cols_) * sizeof(float));
+                    const size_t total = count * cols;
+                    for (size_t idx = 0; idx < total; ++idx) dst[idx] = round_bf16(dst[idx]);
+                }
+            } else {
+                std::vector<float> tmp(valid_rows.size() * cols);
+                gather_(valid_rows, tmp.data());
+                for (size_t k = 0; k < valid_pos.size(); ++k) {
+                    float * out = dst + valid_pos[k] * cols;
+                    const float * src = tmp.data() + k * cols;
+                    if (bf16_round) {
+                        for (size_t j = 0; j < cols; ++j) out[j] = round_bf16(src[j]);
+                    } else {
+                        std::memcpy(out, src, cols * sizeof(float));
+                    }
                 }
             }
         }

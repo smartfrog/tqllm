@@ -67,8 +67,13 @@ float e4m3_value(uint8_t b) {
     return s ? -v : v;
 }
 
-// exl3 (exllamav3, mul1 codebook): trellis int16 [in/16][out/16][16 K] (the X3 tile order), suh [in], svh [out]
-void add_trellis(const HfFolder & h, GgufTensor & t, const std::string & m) {
+struct X3SliceMeta {
+    SafeTensor tr, suh, svh;
+    X3Record rec;
+    uint64_t bytes = 0;
+};
+
+X3SliceMeta make_x3_slice_meta(const HfFolder & h, const std::string & m) {
     const auto & tr = h.at(m + ".trellis");
     if (!h.has(m + ".mul1")) throw std::runtime_error("hf: " + m + " is a trellis matrix without the mul1 codebook marker");
     if (tr.dtype != "I16" || tr.shape.size() != 3) throw std::runtime_error("hf: " + m + ".trellis is not I16 [k/16][n/16][16K]");
@@ -76,12 +81,18 @@ void add_trellis(const HfFolder & h, GgufTensor & t, const std::string & m) {
     const auto & suh = h.at(m + ".suh");
     const auto & svh = h.at(m + ".svh");
     if (suh.bytes != uint64_t(cols) * 2 || svh.bytes != uint64_t(rows) * 2) throw std::runtime_error("hf: " + m + " suh / svh size");
-    GgufTensor rec;
     const X3Record r = x3_record_make(rows, cols, words, X3_CODEC_MUL1);
-    rec.header.assign(reinterpret_cast<const char *>(&r), reinterpret_cast<const char *>(&r) + sizeof r);
+    return {tr, suh, svh, r, sizeof r + tr.bytes + suh.bytes + svh.bytes};
+}
+
+// exl3 (exllamav3, mul1 codebook): trellis int16 [in/16][out/16][16 K] (the X3 tile order), suh [in], svh [out]
+void add_trellis(const HfFolder & h, GgufTensor & t, const std::string & m) {
+    const X3SliceMeta s = make_x3_slice_meta(h, m);
+    GgufTensor rec;
+    rec.header.assign(reinterpret_cast<const char *>(&s.rec), reinterpret_cast<const char *>(&s.rec) + sizeof s.rec);
     t.parts.push_back(std::move(rec));
-    for (const SafeTensor * s : {&tr, &suh, &svh}) t.parts.push_back(range(*s, GGML_I16, {s->bytes / 2}));
-    t.bytes += sizeof r + tr.bytes + suh.bytes + svh.bytes;
+    for (const SafeTensor * p : {&s.tr, &s.suh, &s.svh}) t.parts.push_back(range(*p, GGML_I16, {p->bytes / 2}));
+    t.bytes += s.bytes;
 }
 
 // [rows][cols] BF16 of an MXFP8 matrix (E4M3 values, one E8M0 scale per 32 along a row): exact in BF16
@@ -108,6 +119,18 @@ GgufTensor mxfp8(const SafeTensor & w, const SafeTensor & sc) {
 
 }  // namespace
 
+// read-only mappings of shard files, shared across all stacked expert tensors of one HfFolder
+struct HfFolder::ShardMaps {
+    std::mutex lock;  // the bank build's workers slice experts concurrently
+    std::map<std::string, std::unique_ptr<tqllm::os::MappedFile>> maps;
+    const char * at(const SafeTensor & t) {
+        std::lock_guard<std::mutex> hold(lock);
+        auto & m = maps[t.file];
+        if (!m) { m = std::make_unique<tqllm::os::MappedFile>(t.file); m->advise_random(); }
+        return m->data() + t.begin;
+    }
+};
+
 HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(path) {
     config_text_ = fitq ? fitq->read_source_file("config.json") : slurp(dir_ / "config.json");
     root_ = Parser(config_text_).parse();
@@ -115,6 +138,8 @@ HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(pat
     cfg_ = tc && tc->kind == Json::Object ? tc : &root_;
     if (!fitq) index_ = safetensors_index(dir_);
 }
+
+HfFolder::~HfFolder() = default;
 
 std::string HfFolder::architecture() const {
     const Json * a = root_.get("architectures");
@@ -217,15 +242,44 @@ GgufTensor HfFolder::matrix(const std::string & m) const {
 }
 
 GgufTensor HfFolder::stack(const std::vector<std::string> & modules) const {
+    if (modules.empty()) throw std::runtime_error("hf: empty expert stack");
     const auto & tr = at(modules.front() + ".trellis");  // stacks of the published packs are trellis banks
     GgufTensor t;
     t.type = GGML_X3;
     t.ne = {tr.shape[0] * 16, tr.shape[1] * 16, modules.size()};
+    auto slices = std::make_shared<std::vector<X3SliceMeta>>();
+    slices->reserve(modules.size());
     for (const auto & m : modules) {
         const auto & p = at(m + ".trellis");
         if (p.shape[0] != tr.shape[0] || p.shape[1] != tr.shape[1]) throw std::runtime_error("hf: expert " + m + " shape differs");
-        add_trellis(*this, t, m);
+        slices->push_back(make_x3_slice_meta(*this, m));
+        t.bytes += slices->back().bytes;
     }
+    if (!shard_maps_) shard_maps_ = std::make_shared<ShardMaps>();
+    auto maps = shard_maps_;
+    t.make_slice = [slices, maps](uint64_t e) {
+        if (e >= slices->size()) throw std::runtime_error("hf: expert index");
+        const X3SliceMeta & s = (*slices)[size_t(e)];
+        std::vector<char> out(size_t(s.bytes));
+        size_t off = 0;
+        std::memcpy(out.data() + off, &s.rec, sizeof s.rec); off += sizeof s.rec;
+        std::memcpy(out.data() + off, maps->at(s.tr), size_t(s.tr.bytes)); off += size_t(s.tr.bytes);
+        std::memcpy(out.data() + off, maps->at(s.suh), size_t(s.suh.bytes)); off += size_t(s.suh.bytes);
+        std::memcpy(out.data() + off, maps->at(s.svh), size_t(s.svh.bytes));
+        return out;
+    };
+    const uint64_t total_bytes = t.bytes;
+    t.make = [slices, maps, total_bytes] {
+        std::vector<char> out(static_cast<size_t>(total_bytes));
+        size_t off = 0;
+        for (const X3SliceMeta & s : *slices) {
+            std::memcpy(out.data() + off, &s.rec, sizeof s.rec); off += sizeof s.rec;
+            std::memcpy(out.data() + off, maps->at(s.tr), size_t(s.tr.bytes)); off += size_t(s.tr.bytes);
+            std::memcpy(out.data() + off, maps->at(s.suh), size_t(s.suh.bytes)); off += size_t(s.suh.bytes);
+            std::memcpy(out.data() + off, maps->at(s.svh), size_t(s.svh.bytes)); off += size_t(s.svh.bytes);
+        }
+        return out;
+    };
     return t;
 }
 
@@ -391,17 +445,7 @@ std::vector<char> reorder(std::vector<char> src, const HfFolder::BlockOrder & o,
     return out;
 }
 
-// read-only mappings of shard files, shared by the gather / warm hooks of one tensor
-struct ShardMaps {
-    std::mutex lock;  // the bank build's workers slice experts concurrently
-    std::map<std::string, std::unique_ptr<tqllm::os::MappedFile>> maps;
-    const char * at(const SafeTensor & t) {
-        std::lock_guard<std::mutex> hold(lock);
-        auto & m = maps[t.file];
-        if (!m) { m = std::make_unique<tqllm::os::MappedFile>(t.file); m->advise_random(); }
-        return m->data() + t.begin;
-    }
-};
+// (ShardMaps moved above for shared use by stack() and expert/row builders)
 
 }  // namespace
 
@@ -448,7 +492,8 @@ GgufTensor HfFolder::q4_experts(const std::string & m) const {
     const Affine a = affine_of(*this, m);
     const uint64_t per = a.rows * (a.cols / 32) * kQ41;
     GgufTensor t; t.type = GGML_Q4_1; t.ne = {a.cols, a.rows, a.experts}; t.bytes = a.experts * per;
-    auto maps = std::make_shared<ShardMaps>();
+    if (!shard_maps_) shard_maps_ = std::make_shared<ShardMaps>();
+    auto maps = shard_maps_;
     t.make_slice = [a, per, m, maps](uint64_t e) {
         if (e >= a.experts) throw std::runtime_error("hf: expert index");
         std::vector<char> out(per);
@@ -479,7 +524,8 @@ GgufTensor HfFolder::nvfp4_experts(const std::string & m, uint64_t row0, uint64_
         throw std::runtime_error("hf: " + m + " NVFP4 scale shapes");
     const uint64_t nb = r.cols / 128, per = r.nrows * nb * 76;
     GgufTensor t; t.type = GGML_NVFP4G; t.ne = {r.cols, r.nrows, r.experts}; t.bytes = r.experts * per;
-    auto maps = std::make_shared<ShardMaps>();
+    if (!shard_maps_) shard_maps_ = std::make_shared<ShardMaps>();
+    auto maps = shard_maps_;
     t.make_slice = [r, w, sc, amax, den, per, nb, maps](uint64_t e) {
         if (e >= r.experts) throw std::runtime_error("hf: expert index");
         float a, d;
@@ -511,7 +557,8 @@ GgufTensor HfFolder::mxfp8_experts(const std::string & m, uint64_t row0, uint64_
         throw std::runtime_error("hf: " + m + " MXFP8 scale shapes (one E8M0 per 32 along a row)");
     const uint64_t rb = r.cols + r.cols / 32, per = r.nrows * rb;
     GgufTensor t; t.type = GGML_MXFP8; t.ne = {r.cols, r.nrows, r.experts}; t.bytes = r.experts * per;
-    auto maps = std::make_shared<ShardMaps>();
+    if (!shard_maps_) shard_maps_ = std::make_shared<ShardMaps>();
+    auto maps = shard_maps_;
     t.make_slice = [r, w, sc, rb, per, maps](uint64_t e) {
         if (e >= r.experts) throw std::runtime_error("hf: expert index");
         const char * wq = maps->at(w) + e * r.rows * r.cols, * ws = maps->at(sc) + e * r.rows * (r.cols / 32);
@@ -537,7 +584,8 @@ GgufTensor HfFolder::q4_rows(const std::vector<std::string> & ms) const {
     }
     const uint64_t cols = as->front().cols;
     GgufTensor t; t.type = GGML_Q4_1; t.ne = {cols, rows}; t.bytes = rows * (cols / 32) * kQ41;
-    auto maps = std::make_shared<ShardMaps>();
+    if (!shard_maps_) shard_maps_ = std::make_shared<ShardMaps>();
+    auto maps = shard_maps_;
     t.gather = [as, starts, maps, cols](const std::vector<uint64_t> & want, float * out) {
         for (size_t i = 0; i < want.size(); ++i) {
             const size_t k = size_t(std::upper_bound(starts->begin(), starts->end(), want[i]) - starts->begin()) - 1;

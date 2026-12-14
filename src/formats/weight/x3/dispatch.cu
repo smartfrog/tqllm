@@ -37,8 +37,7 @@ bool x3_use_sq() {
 }
 
 int dispatch_num_sms() {
-    static const int n = [] { int v = 0; cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, 0); return v > 0 ? v : 82; }();
-    return n;
+    return xw_device_sms(xw_current_device());
 }
 
 template <class Codec, int MMODE, int CFG>
@@ -212,6 +211,46 @@ void x3_moe_build(const int* ids, int count, int topk, bool per_slot_input, cons
     if (count > XW_MOE_MAX_PARTS) throw std::runtime_error("x3 moe: more than XW_MOE_MAX_PARTS routed slots");
     xw_moe_build<<<1, 32, 0, stream>>>(ids, count, topk, per_slot_input, static_cast<const XwExpert*>(bank), rows, cols,
                                         kparts, ncodec, x, A, P, lists);
+}
+
+void x3_moe_build_uniform(const int* ids, int count, int topk, bool per_slot_input,
+                          const void* base, size_t stride, size_t tb, size_t sb,
+                          int rows, int cols, int kparts, const half* x, half* A, float* P,
+                          XwMoeList* lists, cudaStream_t stream) {
+    if (count > XW_MOE_MAX_PARTS) throw std::runtime_error("x3 moe: more than XW_MOE_MAX_PARTS routed slots");
+    const XwUniformBank bank{static_cast<const char*>(base), stride, tb, sb};
+    xw_moe_build<<<1, 32, 0, stream>>>(ids, count, topk, per_slot_input, bank, rows, cols, kparts, 1, x, A, P, lists);
+}
+
+void x3_moe_build_dedup_uniform(const int* ids, int n, int topk,
+                                const void* base, size_t stride, size_t tb, size_t sb,
+                                int rows, int cols, int kparts, const half* x, bool per_slot_input,
+                                half* A, float* P, int* aindex, XwMoeList* lists, cudaStream_t stream) {
+    if (n * topk > XW_MOE_MAX_PARTS || n > XW_MAX_N) throw std::runtime_error("x3 moe: verify block too wide");
+    const XwUniformBank bank{static_cast<const char*>(base), stride, tb, sb};
+    xw_moe_build_dedup<<<1, XW_DEDUP_THREADS, 0, stream>>>(ids, n, topk, bank, rows, cols, kparts, 1, x,
+                                                           per_slot_input, A, P, aindex, lists);
+}
+
+void x3_moe_build2_uniform(const int* ids, int count, int topk,
+                           const void* baseA, const void* baseB, size_t stride, size_t tb, size_t sb,
+                           int rows, int cols, int kparts, const half* x, int up_base,
+                           half* A, float* P, XwMoeList* lists, cudaStream_t stream) {
+    if (2 * count > XW_MOE_MAX_PARTS) throw std::runtime_error("x3 moe: paired slots exceed XW_MOE_MAX_PARTS");
+    const XwUniformBank bankA{static_cast<const char*>(baseA), stride, tb, sb};
+    const XwUniformBank bankB{static_cast<const char*>(baseB), stride, tb, sb};
+    xw_moe_build2<<<1, 32, 0, stream>>>(ids, count, topk, bankA, bankB, rows, cols, kparts, 1, x, up_base, A, P, lists);
+}
+
+void x3_moe_build_dedup2_uniform(const int* ids, int n, int topk,
+                                 const void* baseA, const void* baseB, size_t stride, size_t tb, size_t sb,
+                                 int rows, int cols, int kparts, const half* x, int up_base,
+                                 half* A, float* P, int* aindex, XwMoeList* lists, cudaStream_t stream) {
+    if (2 * n * topk > XW_MOE_MAX_PARTS || n > XW_MAX_N) throw std::runtime_error("x3 moe: paired verify block too wide");
+    const XwUniformBank bankA{static_cast<const char*>(baseA), stride, tb, sb};
+    const XwUniformBank bankB{static_cast<const char*>(baseB), stride, tb, sb};
+    xw_moe_build_dedup2<<<1, XW_DEDUP_THREADS, 0, stream>>>(ids, n, topk, bankA, bankB, rows, cols, kparts, 1, x,
+                                                            up_base, A, P, aindex, lists);
 }
 
 const X3Codec* x3_codec_table(int& count) {

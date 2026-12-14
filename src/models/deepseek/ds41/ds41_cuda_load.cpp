@@ -37,12 +37,16 @@ size_t elements(const GgufTensor &t) {
 }
 
 // Bytes of one expert in a bank; 0 for a type the routed path does not serve. Only the types with a tested decode
-// matvec and prefill MMQ are banked: another format may load and then fail on its first request.
+// matvec and prefill grouped GEMM are banked: another format may load and then fail on its first request.
 size_t bank_slot_bytes(const GgufTensor &t) {
-    if (t.type != GGML_IQ1_S && t.type != GGML_IQ2_XXS) return 0;
+    if (t.type != GGML_IQ1_S && t.type != GGML_IQ2_XXS && t.type != GGML_X3) return 0;
     const auto *format = expert_weight_format(t.type);
     if (!format) return 0;
-    const int cols = int(t.ne[0]);
+    const int cols = int(t.ne[0]), rows = int(t.ne[1]);
+    size_t slot = 0;
+    if (t.ne.size() == 3 && t.ne[2] && (t.bytes % t.ne[2]) == 0 &&
+        format->expert_slot_layout(t.type, rows, cols, size_t(t.bytes / t.ne[2]), slot))
+        return slot;
     const size_t row = format->row_bytes(cols);
     if (!row) return 0;
     return (row + format->aux_row_bytes(cols)) * t.ne[1];
@@ -352,7 +356,14 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
         w.qa = matrix(p + "attn_q_a.weight");
         w.qb = matrix(p + "attn_q_b.weight");
         w.kv = matrix(p + "attn_kv.weight");
-        w.oa = matrix(p + "attn_output_a.weight", cfg.o_groups);
+        if (g.tensors.count(p + "attn_output_a.slice.0.weight")) {
+            w.oa.groups.reserve(size_t(cfg.o_groups));
+            for (int grp = 0; grp < cfg.o_groups; ++grp)
+                w.oa.groups.push_back(matrix(p + "attn_output_a.slice." + std::to_string(grp) + ".weight").mat);
+            if (cfg.o_groups == 1) w.oa.mat = w.oa.groups.front();
+        } else {
+            w.oa = matrix(p + "attn_output_a.weight", cfg.o_groups);
+        }
         w.ob = matrix(p + "attn_output_b.weight");
         w.qa_norm = vector(p + "attn_q_a_norm.weight");
         w.kv_norm = vector(p + "attn_kv_a_norm.weight");
@@ -383,14 +394,22 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
 }
 
 void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free) {
+    struct ExpertProjSource {
+        const MappedGguf *map = nullptr;
+        std::function<std::vector<char>(uint64_t)> make_slice;
+        std::string name;
+        uint32_t type = 0;
+    };
     std::vector<size_t> slot_bytes(local.size());
     std::map<std::string, const MappedGguf *> shard;
-    std::vector<std::array<const MappedGguf *, 3>> layer_shards(local.size());
+    std::vector<std::array<ExpertProjSource, 3>> layer_projs(local.size());
+    bool any_mmq = false;
     for (int l = lo; l < hi; ++l) {
         const std::string prefix = "blk." + std::to_string(l) + ".";
         const bool fp32 = float_expert(g.tensors.at(prefix + kGlmExpertProjection[0]).type);
         for (int p = 0; p < 3; ++p) {
-            const auto &t = g.tensors.at(prefix + kGlmExpertProjection[p]);
+            const std::string tname = prefix + kGlmExpertProjection[p];
+            const auto &t = g.tensors.at(tname);
             if (fp32 && float_expert(t.type)) {
                 auto raw = g.read(t);
                 std::vector<float> values(elements(t));
@@ -401,23 +420,36 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             }
             const size_t bytes = bank_slot_bytes(t);
             if (fp32 || !bytes)
-                throw std::runtime_error("deepseek41: unsupported routed weight layout for " + prefix +
-                                         kGlmExpertProjection[p] + " (GGML type " + std::to_string(t.type) +
-                                         "; routed experts support IQ1_S and IQ2_XXS, or F32 / MXFP4 for all three projections of a layer)");
-            const auto &path = t.file.empty() ? g.path : t.file;
-            auto &mapping = shard[path];
-            if (!mapping) {
-                maps.push_back(std::make_unique<MappedGguf>(path));
-                mapping = maps.back().get();
+                throw std::runtime_error("deepseek41: unsupported routed weight layout for " + tname +
+                                         " (GGML type " + std::to_string(t.type) +
+                                         "; routed experts support IQ1_S, IQ2_XXS and X3, or F32 / MXFP4 for all three projections of a layer)");
+            const auto *wf = expert_weight_format(t.type);
+            const int cols = int(t.ne[0]), rows = int(t.ne[1]);
+            size_t slot_sz = 0;
+            if (wf && t.ne.size() == 3 && t.ne[2] && (t.bytes % t.ne[2]) == 0 &&
+                wf->expert_slot_layout(t.type, rows, cols, size_t(t.bytes / t.ne[2]), slot_sz)) {
+                wf->warm_expert_bank(rows, cols);
             }
-            layer_shards[l - lo][p] = mapping;
-            slot_bytes[l - lo] += bytes;
+            const int mmq_id = wf ? (wf->gemm_f32_id() >= 0 ? wf->gemm_f32_id() : wf->expert_kernel_id()) : -1;
+            if (mmq_id >= 0 && tqllm_cuda::mmq_supports(mmq_id, cols)) any_mmq = true;
+            if (t.make_slice) {
+                layer_projs[size_t(l - lo)][size_t(p)] = {nullptr, t.make_slice, tname, t.type};
+            } else {
+                const auto &path = t.file.empty() ? g.path : t.file;
+                auto &mapping = shard[path];
+                if (!mapping) {
+                    maps.push_back(std::make_unique<MappedGguf>(path));
+                    mapping = maps.back().get();
+                }
+                layer_projs[size_t(l - lo)][size_t(p)] = {mapping, {}, tname, t.type};
+            }
+            slot_bytes[size_t(l - lo)] += bytes;
         }
     }
     const size_t slot_total = std::accumulate(slot_bytes.begin(), slot_bytes.end(), size_t(0));
     if (!slot_total) return;
     // Warm MMQ runtime state before measuring free VRAM so its module allocations do not eat into keep_free.
-    tqllm_cuda::mmq_warm();
+    if (any_mmq) tqllm_cuda::mmq_warm();
     // Both first builds and rebuilds charge packed bytes only; leave their physical tails outside the slot plan.
     const size_t padding = std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }) * kExpertBankMaxPadding;
 
@@ -426,6 +458,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     // reserve the estimated CUDA host-mapping page-table VRAM upfront in `padding` so --fit stays exact.
     struct TierProj {
         const MappedGguf *map = nullptr;
+        std::function<std::vector<char>(uint64_t)> make_slice;
         std::string name;
         const WeightFormat *wf = nullptr;
         int rows = 0, cols = 0;
@@ -453,11 +486,18 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             const int bpb = wf ? tqllm_cuda::tiled_block_bytes(wf->expert_kernel_id()) : 0;
             if (bpb <= 0 || (rows % 16) != 0 || (cols % 128) != 0) all_banked_tileable = false;
             if (!tier_ok) continue;
-            if (!wf || !wf->has_load_into() || !layer_shards[size_t(ll)][p]) { tier_ok = false; continue; }
-            const size_t st = wf->row_bytes(cols) * size_t(rows);
-            const size_t ax = wf->aux_row_bytes(cols) * size_t(rows);
+            const auto &src = layer_projs[size_t(ll)][size_t(p)];
+            if (!wf || !wf->has_load_into() || (!src.map && !src.make_slice)) { tier_ok = false; continue; }
+            size_t st = 0, ax = 0;
+            if (t.ne.size() == 3 && t.ne[2] && (t.bytes % t.ne[2]) == 0 &&
+                wf->expert_slot_layout(t.type, rows, cols, size_t(t.bytes / t.ne[2]), st)) {
+                ax = 0;
+            } else {
+                st = wf->row_bytes(cols) * size_t(rows);
+                ax = wf->aux_row_bytes(cols) * size_t(rows);
+            }
             if (!st) { tier_ok = false; continue; }
-            tier_projs[size_t(ll)][size_t(p)] = {layer_shards[size_t(ll)][p], tname, wf, rows, cols, st, ax, bpb};
+            tier_projs[size_t(ll)][size_t(p)] = {src.map, src.make_slice, tname, wf, rows, cols, st, ax, bpb};
         }
     }
     size_t model_all_experts_b = 0;
@@ -542,13 +582,18 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     for (size_t ll = 0; ll < local.size(); ++ll)
         if (layer_slot_bytes[ll] && plan.slots[ll] < cfg.n_experts) any_partial = true;
     any_partial_experts = any_partial;
-    const MixedExpertCache::Source source = [this, layer_shards = std::move(layer_shards)](int l, int expert) {
-        const std::string prefix = "blk." + std::to_string(l + lo) + ".";
-        return stacked_expert_payload(prefix, [&](const std::string &name) -> const MappedGguf & {
-            for (int p = 0; p < 3; ++p)
-                if (name == prefix + kGlmExpertProjection[p]) return *layer_shards[l][p];
-            throw std::logic_error("deepseek41: unknown expert projection " + name);
-        }, expert);
+    const MixedExpertCache::Source source = [layer_projs = std::move(layer_projs)](int l, int expert) {
+        std::array<ExpertPayload, 3> out{};
+        for (int p = 0; p < 3; ++p) {
+            const auto &src = layer_projs[size_t(l)][size_t(p)];
+            if (src.make_slice) {
+                auto buf = std::make_shared<std::vector<char>>(src.make_slice(uint64_t(expert)));
+                out[size_t(p)] = {src.type, {buf->data(), buf->size()}, std::move(buf)};
+            } else {
+                out[size_t(p)] = {src.type, src.map->expert(src.name, uint64_t(expert)), {}};
+            }
+        }
+        return out;
     };
     bank = std::make_unique<MixedExpertCache>(int(local.size()), cfg.n_experts, cfg.hidden, cfg.ff_exp, max_slots, budget, source, s());
     auto caps = plan.slots;
@@ -573,11 +618,17 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         auto load_fn = [projs = std::move(tier_projs), tiled = tiled_experts,
                         discard = host_tier_discard_pages](int l, int expert, char *dst) {
             size_t off = 0;
-            std::vector<char> scratch;
+            std::vector<char> scratch, slice_buf;
             const bool drop_pages = discard && discard->load(std::memory_order_relaxed);
             for (int p = 0; p < 3; ++p) {
                 const auto &pr = projs[size_t(l)][size_t(p)];
-                const auto raw = pr.map->expert(pr.name, uint64_t(expert));
+                GgufBytes raw{};
+                if (pr.make_slice) {
+                    slice_buf = pr.make_slice(uint64_t(expert));
+                    raw = {slice_buf.data(), slice_buf.size()};
+                } else {
+                    raw = pr.map->expert(pr.name, uint64_t(expert));
+                }
                 char *dst_p = dst + off;
                 char *dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;
                 Mat m{};
@@ -590,7 +641,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                     if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols, dst_p, pr.stride, dst_aux, pr.aux_stride, m))
                         throw std::logic_error("deepseek41: host tier load_into refused " + pr.name);
                 }
-                if (drop_pages) (void) pr.map->discard_pages(raw);
+                if (drop_pages && pr.map) (void) pr.map->discard_pages(raw);
                 off += pr.stride + pr.aux_stride;
             }
         };
@@ -871,8 +922,9 @@ void Ds41Cuda::allocate_state() {
     shared = alloc(size_t(chunk) * H);
     const size_t f_scratch = std::max(size_t(chunk) * Fsh, size_t(assign) * F);
     gate_f = alloc(f_scratch); up_f = alloc(f_scratch); act_f = alloc(f_scratch); down_f = alloc(size_t(assign) * H);
-    gate_b = alloc<__nv_bfloat16>(size_t(assign) * F);
-    up_b = alloc<__nv_bfloat16>(size_t(assign) * F);
+    // Allocate gate_b and up_b contiguously so formats with one-pass paired gate/up (e.g. X3) can address up_b - gate_b.
+    gate_b = alloc<__nv_bfloat16>(2 * size_t(assign) * F);
+    up_b = gate_b + size_t(assign) * F;
     down_b = alloc<__nv_bfloat16>(size_t(assign) * H);
     decode_tmp_b = alloc<__nv_bfloat16>(size_t(cfg.n_experts_used) * H);
     expert_input = alloc<__half>(size_t(chunk) * H); expert_act = alloc<__half>(size_t(assign) * F);
@@ -883,12 +935,13 @@ void Ds41Cuda::allocate_state() {
     input_half = alloc<__half>(input_half_elems);
     size_t dequant = 0;
     for (const auto &w : local) {
-        const Mat &a = w.oa.groups.empty() ? w.oa.mat : w.oa.groups.front();
         for (const Mat *m : {&w.attn.fn.mat, &w.ffn.fn.mat, &w.router.mat,
-                            &w.qa.mat, &w.qb.mat, &w.kv.mat, &a, &w.ob.mat, &w.engram.mat,
+                            &w.qa.mat, &w.qb.mat, &w.kv.mat, &w.oa.mat, &w.ob.mat, &w.engram.mat,
                             &w.compressor.mat, &w.compressor_gate.mat, &w.ik.mat, &w.iq.mat, &w.iw.mat,
                             &w.shared_gate.mat, &w.shared_up.mat, &w.shared_down.mat})
             if (m->fmt) dequant = std::max(dequant, size_t(m->rows) * m->cols);
+        for (const Mat &gm : w.oa.groups)
+            if (gm.fmt) dequant = std::max(dequant, size_t(gm.rows) * gm.cols);
     }
     dequant_half = alloc<__half>(dequant);
     if (hi == cfg.n_layer) scores = alloc(size_t(kDs41VerifyMax) * size_t(cfg.vocab));

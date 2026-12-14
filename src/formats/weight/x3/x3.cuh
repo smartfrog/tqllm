@@ -84,6 +84,24 @@ void x3_moe_build_dedup2(const int* ids, int n, int topk, const void* bankA, con
 void x3_moe_build(const int* ids, int count, int topk, bool per_slot_input, const void* bank, int rows, int cols,
                   int kparts, int ncodec, const half* x, half* A, float* P, XwMoeList* lists, cudaStream_t stream);
 
+// Same builders for a uniformly strided device expert bank (single codec, MixedExpertCache slots).
+void x3_moe_build_uniform(const int* ids, int count, int topk, bool per_slot_input,
+                          const void* base, size_t stride, size_t tb, size_t sb,
+                          int rows, int cols, int kparts, const half* x, half* A, float* P,
+                          XwMoeList* lists, cudaStream_t stream);
+void x3_moe_build_dedup_uniform(const int* ids, int n, int topk,
+                                const void* base, size_t stride, size_t tb, size_t sb,
+                                int rows, int cols, int kparts, const half* x, bool per_slot_input,
+                                half* A, float* P, int* aindex, XwMoeList* lists, cudaStream_t stream);
+void x3_moe_build2_uniform(const int* ids, int count, int topk,
+                           const void* baseA, const void* baseB, size_t stride, size_t tb, size_t sb,
+                           int rows, int cols, int kparts, const half* x, int up_base,
+                           half* A, float* P, XwMoeList* lists, cudaStream_t stream);
+void x3_moe_build_dedup2_uniform(const int* ids, int n, int topk,
+                                 const void* baseA, const void* baseB, size_t stride, size_t tb, size_t sb,
+                                 int rows, int cols, int kparts, const half* x, int up_base,
+                                 half* A, float* P, int* aindex, XwMoeList* lists, cudaStream_t stream);
+
 // The full table (null-terminated count). Defined in dispatch.cu.
 const X3Codec* x3_codec_table(int& count);
 

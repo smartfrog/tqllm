@@ -10,10 +10,12 @@
 #include "ds41_fp4_kv.cuh"
 #include "engine.hpp"
 #include "gguf.hpp"
+#include "hf_folder.hpp"
 #include "platform/os_file.hpp"
 #include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
 #include "tqllm/model.hpp"
+#include "x3_record.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -27,6 +29,8 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <map>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1441,6 +1445,245 @@ int ds41_cuda_split_verify_test(Model &model, const Ds41Config &cfg) {
     return g_failures - before;
 }
 
+std::string write_synth_exl3_target_folder(const std::string &parent_dir) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(parent_dir) / "synth-ds41-exl3";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    struct ST { std::string dtype; std::vector<uint64_t> shape; std::vector<char> data; };
+    auto write_st = [](const fs::path &p, const std::map<std::string, ST> &ts) {
+        std::string hdr = "{";
+        uint64_t off = 0;
+        for (const auto &[n, t] : ts) {
+            if (hdr.size() > 1) hdr += ",";
+            hdr += "\"" + n + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[";
+            for (size_t i = 0; i < t.shape.size(); ++i) hdr += (i ? "," : "") + std::to_string(t.shape[i]);
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + t.data.size()) + "]}";
+            off += t.data.size();
+        }
+        hdr += "}";
+        while (hdr.size() % 8) hdr += " ";
+        std::ofstream o(p, std::ios::binary);
+        const uint64_t n = hdr.size();
+        o.write(reinterpret_cast<const char *>(&n), 8);
+        o.write(hdr.data(), std::streamsize(hdr.size()));
+        for (const auto &[name, t] : ts) o.write(t.data.data(), std::streamsize(t.data.size()));
+    };
+    auto f32_bytes = [](size_t n, uint32_t seed, float scale, float bias = 0.0f) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> d(-scale, scale);
+        std::vector<char> out(n * 4);
+        for (size_t i = 0; i < n; ++i) {
+            const float v = bias + d(rng);
+            std::memcpy(out.data() + 4 * i, &v, 4);
+        }
+        return out;
+    };
+    auto bf16_bytes = [](size_t n, uint32_t seed, float scale, float bias = 0.0f) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> d(-scale, scale);
+        std::vector<char> out(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            const float v = bias + d(rng);
+            uint32_t u = 0; std::memcpy(&u, &v, 4);
+            const uint16_t b = uint16_t(u >> 16);
+            std::memcpy(out.data() + 2 * i, &b, 2);
+        }
+        return out;
+    };
+    auto f16_bytes = [](size_t n, uint32_t seed, float scale) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> d(-scale, scale);
+        std::vector<char> out(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            const __half h = __float2half(d(rng));
+            std::memcpy(out.data() + 2 * i, &h, 2);
+        }
+        return out;
+    };
+    auto add_x3 = [](std::map<std::string, ST> &ts, const std::string &m, uint64_t in, uint64_t out, uint32_t seed) {
+        constexpr uint64_t words = 32;
+        std::mt19937 rng(seed);
+        std::uniform_int_distribution<int> bd(0, 255);
+        std::vector<char> tr((in / 16) * (out / 16) * words * 2);
+        for (char &c : tr) c = char(uint8_t(bd(rng)));
+        std::vector<char> suh(in * 2), svh(out * 2);
+        const __half hp = __float2half(0.25f), hn = __float2half(-0.25f);
+        const __half vp = __float2half(0.08f), vn = __float2half(-0.08f);
+        for (uint64_t i = 0; i < in; ++i) { const __half v = (rng() & 1u) ? hp : hn; std::memcpy(suh.data() + 2 * i, &v, 2); }
+        for (uint64_t i = 0; i < out; ++i) { const __half v = (rng() & 1u) ? vp : vn; std::memcpy(svh.data() + 2 * i, &v, 2); }
+        ts[m + ".trellis"] = {"I16", {in / 16, out / 16, words}, std::move(tr)};
+        ts[m + ".suh"] = {"F16", {in}, std::move(suh)};
+        ts[m + ".svh"] = {"F16", {out}, std::move(svh)};
+        ts[m + ".mul1"] = {"I32", {}, {'\x2d', '\xd1', '\xdc', '\x83'}};
+    };
+
+    constexpr uint64_t L = 4, H = 128, F = 128, V = 128, nh = 8, D = 32, qr = 128;
+    constexpr uint64_t og = 2, orank = 128, hc = 4, E = 8, ih = 4, idim = 32, edim = 32;
+    {
+        std::ofstream(dir / "config.json") << R"({"architectures":["DeepseekV41ForCausalLM"],
+"vocab_size":128,"hidden_size":128,"num_hidden_layers":4,"num_attention_heads":8,"head_dim":32,"qk_rope_head_dim":8,
+"q_lora_rank":128,"o_groups":2,"o_lora_rank":128,"sliding_window":32,"max_position_embeddings":4096,
+"rope_theta":10000,"compress_rope_theta":100000,"rms_norm_eps":1e-6,"hc_mult":4,"hc_sinkhorn_iters":10,"hc_eps":1e-6,
+"n_routed_experts":8,"num_experts_per_tok":2,"n_shared_experts":1,"moe_intermediate_size":128,
+"routed_scaling_factor":1.0,"norm_topk_prob":true,"swiglu_limit":10.0,
+"index_n_heads":4,"index_head_dim":32,"index_topk":8,"candidate_block_size":4,"candidate_topk_blocks":8,"candidate_source_layer_id":0,
+"compress_ratios":[2,0,2,0],"kv_source_layer_ids":[0,2],"index_source_layer_ids":[0,2],
+"engram_layer_ids":[1],"engram_max_ngram_size":3,"engram_n_heads":2,"engram_head_dim":32,
+"engram_pad_token_id":2,"engram_vocab_size":16,"bos_token_id":0,"eos_token_id":1,"pad_token_id":2})";
+        std::string vocab = R"({"a":3,"b":4)";
+        for (int i = 5; i < 128; ++i) vocab += ",\"t" + std::to_string(i) + "\":" + std::to_string(i);
+        vocab += "}";
+        std::ofstream(dir / "tokenizer.json") << R"({"model":{"vocab":)" << vocab
+            << R"(,"merges":["a b"]},"added_tokens":[{"id":0,"content":"<bos>","special":true},{"id":1,"content":"<eos>","special":true},{"id":2,"content":"<pad>","special":true}]})";
+        std::ofstream(dir / "tokenizer_config.json") << R"({"bos_token":"<bos>","eos_token":"<eos>","pad_token":"<pad>"})";
+    }
+    std::map<std::string, ST> ts;
+    ts["embed.weight"] = {"BF16", {V, H}, bf16_bytes(V * H, 101, 0.25f)};
+    ts["norm.weight"] = {"BF16", {H}, bf16_bytes(H, 102, 0.05f, 1.0f)};
+    add_x3(ts, "head", H, V, 103);
+    for (uint64_t l = 0; l < L; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        const uint32_t s0 = uint32_t(200 + l * 100);
+        ts[p + "attn_norm.weight"] = {"BF16", {H}, bf16_bytes(H, s0 + 1, 0.05f, 1.0f)};
+        ts[p + "ffn_norm.weight"] = {"BF16", {H}, bf16_bytes(H, s0 + 2, 0.05f, 1.0f)};
+        add_x3(ts, p + "attn.wq_a", H, qr, s0 + 3);
+        ts[p + "attn.q_norm.weight"] = {"BF16", {qr}, bf16_bytes(qr, s0 + 4, 0.05f, 1.0f)};
+        add_x3(ts, p + "attn.wq_b", qr, nh * D, s0 + 5);
+        ts[p + "attn.wkv.weight"] = {"F16", {D, H}, f16_bytes(D * H, s0 + 6, 0.1f)};
+        ts[p + "attn.kv_norm.weight"] = {"BF16", {D}, bf16_bytes(D, s0 + 7, 0.05f, 1.0f)};
+        ts[p + "attn.attn_sink"] = {"F32", {nh}, f32_bytes(nh, s0 + 8, 0.1f)};
+        for (uint64_t gr = 0; gr < og; ++gr)
+            add_x3(ts, p + "attn.wo_a.slice." + std::to_string(gr), (nh * D) / og, orank, s0 + 10 + uint32_t(gr));
+        add_x3(ts, p + "attn.wo_b", og * orank, H, s0 + 15);
+        for (const char * k : {"attn", "ffn"}) {
+            const uint64_t mix = (2 + hc) * hc;
+            const uint32_t ks = s0 + (std::strcmp(k, "attn") == 0 ? 20u : 25u);
+            ts[p + "hc_" + k + "_fn"] = {"F32", {mix, hc * H}, f32_bytes(mix * hc * H, ks, 0.02f)};
+            ts[p + "hc_" + k + "_base"] = {"F32", {mix}, f32_bytes(mix, ks + 1, 0.05f)};
+            ts[p + "hc_" + k + "_scale"] = {"F32", {3}, f32_bytes(3, ks + 2, 0.02f, 0.1f)};
+        }
+        if (l == 0 || l == 2) {
+            ts[p + "attn.compressor.wkv.weight"] = {"F16", {D, H}, f16_bytes(D * H, s0 + 30, 0.1f)};
+            ts[p + "attn.compressor.norm.weight"] = {"BF16", {D}, bf16_bytes(D, s0 + 31, 0.05f, 1.0f)};
+            ts[p + "attn.compressor.wgate.weight"] = {"F16", {D, H}, f16_bytes(D * H, s0 + 32, 0.1f)};
+            ts[p + "attn.indexer.wk.weight"] = {"F16", {idim, D}, f16_bytes(idim * D, s0 + 33, 0.1f)};
+            ts[p + "attn.indexer.k_norm.weight"] = {"BF16", {idim}, bf16_bytes(idim, s0 + 34, 0.05f, 1.0f)};
+            add_x3(ts, p + "attn.indexer.wq_b", qr, ih * idim, s0 + 35);
+            ts[p + "attn.indexer.weights_proj.weight"] = {"F16", {ih, H}, f16_bytes(ih * H, s0 + 36, 0.1f)};
+        }
+        if (l == 1) {
+            ts[p + "engram.wkv.weight"] = {"F16", {H * (hc + 1), 4 * edim}, f16_bytes(H * (hc + 1) * 4 * edim, s0 + 40, 0.08f)};
+            ts[p + "engram.k_weight"] = {"F32", {hc, H}, f32_bytes(hc * H, s0 + 41, 0.2f)};
+            ts[p + "engram.q_weight"] = {"F32", {hc, H}, f32_bytes(hc * H, s0 + 42, 0.2f)};
+        }
+        ts[p + "ffn.gate.weight"] = {"F16", {E, H}, f16_bytes(E * H, s0 + 50, 0.15f)};
+        ts[p + "ffn.gate.bias"] = {"F32", {E}, f32_bytes(E, s0 + 51, 0.05f)};
+        add_x3(ts, p + "ffn.shared_experts.w1", H, F, s0 + 52);
+        add_x3(ts, p + "ffn.shared_experts.w3", H, F, s0 + 53);
+        add_x3(ts, p + "ffn.shared_experts.w2", F, H, s0 + 54);
+        for (uint64_t e = 0; e < E; ++e) {
+            const std::string ep = p + "ffn.experts." + std::to_string(e) + ".";
+            add_x3(ts, ep + "w1", H, F, s0 + 60 + uint32_t(e * 3));
+            add_x3(ts, ep + "w3", H, F, s0 + 61 + uint32_t(e * 3));
+            add_x3(ts, ep + "w2", F, H, s0 + 62 + uint32_t(e * 3));
+        }
+    }
+    write_st(dir / "model.safetensors", ts);
+
+    const uint64_t erows = 17 + 19 + 23 + 29;
+    std::mt19937 erng(9001);
+    std::uniform_int_distribution<int> e4(0, 120);
+    std::vector<char> eq(erows * edim), es(erows * (edim / 32), char(125));
+    for (char &c : eq) c = char(uint8_t(e4(erng)));
+    std::map<std::string, ST> ets;
+    ets["layers.1.engram.embed.weight"] = {"F8_E4M3", {erows, edim}, std::move(eq)};
+    ets["layers.1.engram.embed.scale"] = {"U8", {erows, edim / 32}, std::move(es)};
+    write_st(dir / "ngram_embedding.safetensors", ets);
+    return dir.string();
+}
+
+void test_exl3_target_end_to_end(const std::string &parent_dir) {
+    if (!device_caps(0).mma_m16n8) return;
+    const std::string exl3_dir = write_synth_exl3_target_folder(parent_dir);
+    const GgufFile g = gguf_open(exl3_dir);
+    const Ds41Config cfg = ds41_parse_config(g);
+    ds41_validate_schema(g, cfg);
+
+    const uint32_t ctx = 512, V = uint32_t(cfg.vocab);
+    std::vector<uint32_t> short_p(20), long_p(140);
+    for (size_t i = 0; i < short_p.size(); ++i) short_p[i] = uint32_t((i * 5 + 3) % V);
+    for (size_t i = 0; i < long_p.size(); ++i) long_p[i] = uint32_t((i * 7 + (i / 13) * 3 + 3) % V);
+
+    // 1) Model registry loads HF EXL3 folder directly; short chunked prefill + layer-major prefill + prefix reuse.
+    EngineOptions opt;
+    opt.fit = false;
+    Model full(exl3_dir, "", ctx, 1, opt);
+    full.set_ignore_eos(true);
+    const auto tok_short = full.generate_spec(short_p, 8, -1, nullptr);
+    const auto tok_long = full.generate_spec(long_p, 8, -1, nullptr);
+    check(tok_short.size() == 8 && tok_long.size() == 8, "1-GPU EXL3 target generates full output");
+
+    // Prefix reuse + SuffixCopy verify/commit on EXL3 target must match baseline token-for-token.
+    std::vector<uint32_t> turn2 = long_p;
+    turn2.insert(turn2.end(), tok_long.begin(), tok_long.begin() + 4);
+    turn2.push_back((tok_long[4] + 1) % V);
+    const auto t2_off = full.generate_spec(turn2, 6, -1, nullptr);
+    full.spec_abort(0);
+    const auto t2_on = full.generate_spec(turn2, 6, 4, nullptr);
+    check(t2_on == t2_off, "1-GPU EXL3 target prefix reuse + verify matches baseline");
+
+    // 2) Bounded partial expert bank (4/8 slots, forces eviction during prefill + decode) matches full bank.
+    {
+        const auto &gt = g.tensors.at("blk.0.ffn_gate_exps.weight");
+        const size_t per_exp_layer = 3 * (size_t(gt.bytes / gt.ne[2]) - sizeof(X3Record));
+        const size_t cap4_budget = size_t(cfg.n_layer) * 4 * per_exp_layer + size_t(cfg.n_layer) * (256u << 10);
+        auto bounded = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, cap4_budget, true, 0);
+        bounded->set_ignore_eos(true);
+        check(ds41_bank_capacity(*bounded, 0) < cfg.n_experts, "EXL3 bounded engine exercises partial bank");
+        const auto b_short = bounded->generate_spec(short_p, 8, -1, nullptr);
+        const auto b_long = bounded->generate_spec(long_p, 8, -1, nullptr);
+        check(b_short == tok_short && b_long == tok_long,
+              "1-GPU EXL3 partial-bank (evictions) matches full-bank token-for-token");
+    }
+
+    // 3) 2-GPU split parity on EXL3 target (exercises per-device X3 scratch + sliced OA + streamed banks).
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) == cudaSuccess && devices >= 2 && device_caps(1).mma_m16n8) {
+        const int port = 51500 + int(os::process_id() % 8000);
+        auto open_split = [&](int id) {
+            EngineOptions sopt;
+            sopt.split_layers = true;
+            sopt.tp_world = 2;
+            sopt.tp_rank = id;
+            sopt.tp_peer = "127.0.0.1";
+            sopt.tp_port = port;
+            sopt.fit = false;
+            const auto st = cudaSetDevice(id);
+            if (st != cudaSuccess) throw std::runtime_error(cudaGetErrorString(st));
+            return std::make_unique<Model>(exl3_dir, "", ctx, 1, sopt);
+        };
+        auto peer = std::async(std::launch::async, [&] {
+            auto m1 = open_split(1);
+            m1->follow();
+        });
+        {
+            auto m0 = open_split(0);
+            m0->set_ignore_eos(true);
+            const auto s_short = m0->generate_spec(short_p, 8, -1, nullptr);
+            const auto s_long = m0->generate_spec(long_p, 8, 4, nullptr);
+            check(s_short == tok_short && s_long == tok_long,
+                  "2-GPU auto-split EXL3 target matches 1-GPU token-for-token (short + layer-major + verify)");
+            const auto s_t2 = m0->generate_spec(turn2, 6, 4, nullptr);
+            check(s_t2 == t2_off, "2-GPU auto-split EXL3 target prefix reuse matches 1-GPU");
+        }
+        peer.get();
+        std::puts("ds41 test: 2-GPU EXL3 target parity OK");
+    }
+    std::filesystem::remove_all(exl3_dir);
+}
+
 int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_chunked_prefill_and_sampling(iq_path);
     test_cuda_borrow_and_cancel(iq_path);
@@ -1448,6 +1691,7 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_decode_graphs_and_fallback(std::filesystem::path(iq_path).parent_path().string());
     test_verify_commit_and_suffix_copy(iq_path);
     test_dspark_end_to_end_parity(iq_path);
+    test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
     test_prefill_attn_chunk_and_hoist(iq_path);
     {
         const auto g = gguf_open(iq_path);
