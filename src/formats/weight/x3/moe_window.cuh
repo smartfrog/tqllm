@@ -10,9 +10,8 @@ namespace tqllm {
 namespace x3 {
 
 // Single thread: parts in (token, slot) order, so each list's item order is fixed for a given routing.
-template <class Bank>
 static __global__ void xw_moe_build(const int* __restrict__ ids, int count, int topk, bool per_slot_input,
-                                    Bank bank, int rows, int cols, int kparts, int ncodec,
+                                    XwBank bank, int rows, int cols, int kparts, int ncodec,
                                     const half* __restrict__ x, half* A, float* P, XwMoeList* lists) {
     if (threadIdx.x != 0) return;
     for (int c = 0; c < ncodec; ++c) {
@@ -63,9 +62,9 @@ struct XwDedupPlan {
 // Pair == false: one bank (the down projection), one part per distinct expert. With Pair == true, gate and up append
 // two parts per expert to the codec lists (the same codec for both whenever the banks are pairable), so a part's slot
 // counts both halves of every earlier expert. Everything below is shared-memory ALU over at most 64 slots.
-template <bool Pair, class Bank>
+template <bool Pair>
 __device__ __forceinline__ void xw_dedup_plan(const int* __restrict__ ids, int n, int topk,
-                                              Bank bank0, Bank bank1, XwDedupPlan& pl) {
+                                              XwBank bank0, XwBank bank1, XwDedupPlan& pl) {
     const int t = threadIdx.x, slots = n * topk;
     if (t < slots) pl.ids[t] = ids[t];
     __syncthreads();
@@ -109,8 +108,7 @@ __device__ __forceinline__ void xw_dedup_plan(const int* __restrict__ ids, int n
     __syncthreads();
 }
 
-template <class Bank>
-static __global__ void xw_moe_build_dedup(const int* __restrict__ ids, int n, int topk, Bank bank,
+static __global__ void xw_moe_build_dedup(const int* __restrict__ ids, int n, int topk, XwBank bank,
                                           int rows, int cols, int kparts, int ncodec, const half* __restrict__ x,
                                           bool per_slot_input, half* A, float* P, int* aindex, XwMoeList* lists) {
     __shared__ XwDedupPlan pl;
@@ -141,9 +139,8 @@ static __global__ void xw_moe_build_dedup(const int* __restrict__ ids, int n, in
 // parts per routed slot, the up part's out_off addressing the up half of the caller's one output allocation
 // (up_base = yb - ya in elements). The A / P slots of a pair are adjacent (2i + m). Bit-identical to two calls: every
 // part keeps its own items, k split and partials, and the out launch sums each part's own P.
-template <class Bank>
 static __global__ void xw_moe_build2(const int* __restrict__ ids, int count, int topk,
-                                     Bank bankA, Bank bankB,
+                                     XwBank bankA, XwBank bankB,
                                      int rows, int cols, int kparts, int ncodec, const half* __restrict__ x, int up_base,
                                      half* A, float* P, XwMoeList* lists) {
     if (threadIdx.x != 0) return;
@@ -170,9 +167,8 @@ static __global__ void xw_moe_build2(const int* __restrict__ ids, int count, int
 
 // The same pair for a verify block: one part per (distinct expert, matrix) with all n columns. Gate and up read x
 // [n][cols] directly (never a staged input), so the pair shares one aindex row and writes the two halves of y.
-template <class Bank>
 static __global__ void xw_moe_build_dedup2(const int* __restrict__ ids, int n, int topk,
-                                           Bank bankA, Bank bankB,
+                                           XwBank bankA, XwBank bankB,
                                            int rows, int cols, int kparts, int ncodec, const half* __restrict__ x,
                                            int up_base, half* A, float* P, int* aindex, XwMoeList* lists) {
     __shared__ XwDedupPlan pl;
@@ -332,10 +328,6 @@ static __global__ void xw_pmoe_out(const XwMoeList* __restrict__ Lg, __nv_bfloat
 // decode path's 4 tiles x 2 batch halves per warp) and every warp runs the item's whole k range, so one staged A slice
 // feeds 512 columns (the decode geometry splits k across the warps and feeds 64; there the 49 KB A stage outweighed the
 // 24 KB of K4 weights it served). No cross-warp reduction: each warp writes its columns' partial sums.
-struct XwOnePart {
-    XwPart p[1];
-    int count, cols, n;
-};
 template <class Codec>
 __device__ __forceinline__ void xw_pmoe_item(const XwPart& P, int cols, int n, int item) {
     using G = XwGeom;
@@ -499,12 +491,6 @@ static __global__ void xw_moe_gather(const half* __restrict__ x, const int* __re
     const int a = group[r], src = per_slot_input ? a : a / topk;
     for (int c = (blockIdx.x * blockDim.x + threadIdx.x) * 8; c < cols; c += gridDim.x * blockDim.x * 8)
         *reinterpret_cast<uint4*>(out + (size_t) r * cols + c) = *reinterpret_cast<const uint4*>(x + (size_t) src * cols + c);
-}
-static __global__ void xw_moe_scatter_bf16(const __nv_bfloat16* __restrict__ in, const int* __restrict__ group, int rows,
-                                           __nv_bfloat16* __restrict__ y) {
-    const int r = blockIdx.y, a = group[r];
-    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < rows; c += gridDim.x * blockDim.x)
-        y[(size_t) a * rows + c] = in[(size_t) r * rows + c];
 }
 static __global__ void xw_moe_scatter(const float* __restrict__ in, const int* __restrict__ group, int rows,
                                       __nv_bfloat16* __restrict__ y) {

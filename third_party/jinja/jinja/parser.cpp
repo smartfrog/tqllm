@@ -397,19 +397,18 @@ private:
             } else if (is(token::comparison_binary_operator)) {
                 op = next();
             } else break;
-            if (ops.empty()) first_pos = start_pos;
+            if (ops.empty()) {
+                first_pos = start_pos;
+                operands.push_back(std::move(left));
+            }
             ops.push_back(op);
             operands.push_back(parse_additive_expression());
         }
         if (ops.empty()) return left;
         if (ops.size() == 1) {
-            return mk_stmt<binary_expression>(first_pos, ops[0], std::move(left), std::move(operands[0]));
+            return mk_stmt<binary_expression>(first_pos, ops[0], std::move(operands[0]), std::move(operands[1]));
         }
-        statements all;
-        all.reserve(operands.size() + 1);
-        all.push_back(std::move(left));
-        for (auto & o : operands) all.push_back(std::move(o));
-        return mk_stmt<chained_comparison_expression>(first_pos, std::move(ops), std::move(all));
+        return mk_stmt<chained_comparison_expression>(first_pos, std::move(ops), std::move(operands));
     }
 
     statement_ptr parse_additive_expression() {
@@ -487,8 +486,9 @@ private:
                 size_t start_pos = current;
                 ++current; // consume *
                 bool is_kwargs = false;
-                if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
-                    ++current; // consume second *
+                if (peek().t == token::multiplicative_binary_operator && peek().value == "*" &&
+                    peek().pos == tokens[start_pos].pos + 1) {
+                    ++current; // consume second adjacent *
                     is_kwargs = true;
                 }
                 arg = mk_stmt<spread_expression>(start_pos, parse_expression(), is_kwargs);

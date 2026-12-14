@@ -2,7 +2,7 @@
 
 The experimental CUDA engine targets the text path of DeepSeek-V4.1-Flash-1017 from either the Unsloth
 `UD-IQ1_S` GGUF or a Hugging Face EXL3 checkpoint folder (`config.json` + safetensors shards +
-`ngram_embedding.safetensors`). The `ds41-ref` tool runs a separate CPU reference on the same weights and token IDs.
+`ngram_embedding.safetensors`). The `ds41-ref` tool runs a separate CPU reference on GGUF weights and token IDs.
 
 ## CUDA bring-up
 
@@ -21,7 +21,7 @@ CUDA_VISIBLE_DEVICES=1 tqserve --model "$MODEL" --context 4096 --np 1 \
 
 By default the ranks choose the layer split from available VRAM. To put the first 22 layers on rank 0
 and the remaining 18 on rank 1, add `--split-at 22` to both commands. The engine sizes expert banks from
-free VRAM and reads missing expert slices from the GGUF shards. Engram is read row by row.
+free VRAM and reads missing expert slices from the GGUF or EXL3 shards. Engram is read row by row.
 
 The engine serves one slot (`--np 1`). It honours the client's `temperature`, `top_p`, `top_k`, `seed` and the
 repeat / frequency / presence penalties; with `temperature: 0` it is greedy and ignores the penalties. SuffixCopy
@@ -37,7 +37,8 @@ for automatically by `--split layer`, and confidence truncation is configured vi
 Routed experts of the target model support IQ1_S, IQ2_XXS, and streamed uniform EXL3 (`GGML_X3`) banks (or F32 / MXFP4
 for a whole layer); another type is refused at load. An EXL3 checkpoint folder can serve both the target model and its
 bundled `mtp.0..2` DSpark drafter (`--model <folder> -md <folder>`), reading `ngram_embedding.safetensors` row by row
-on demand and streaming cold experts through the elastic pinned host tier. GGUF routed experts run int8-activation MMQ,
+on demand and streaming cold experts through the elastic pinned host tier. Neither the GGUF nor EXL3 CUDA path has a
+bit-exact reference path yet (GGUF routed experts run int8-activation MMQ, and EXL3 weights use quantized trellis kernels),
 so `--exact on` logs that this engine has no exact path. Vision is outside this milestone.
 Chunked and incremental inference can round differently. The CUDA engine has not passed the release coherence gate.
 

@@ -18,12 +18,14 @@
 // Rounding matches the f32 path of gemv_x3v.cu: x rounded to half, half * suh, fp32 butterfly, half
 // A; fp16 mma accumulation folded to fp32 every FOLD k slices; fp32 epilogue Hadamard and svh.
 #include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
+#include "device_caps.hpp"
 #include "had128.cuh"
 #include "ptx.cuh"
 #include "window.hpp"
 #include "x3_layout.hpp"
 
 #include <cuda_bf16.h>
+#include <stdexcept>
 
 namespace tqllm {
 namespace x3 {
@@ -84,7 +86,7 @@ __device__ __forceinline__ void xw_had_in_body(const List& L, const half* __rest
     xw_had_row((P.x ? P.x : x) + (size_t) row * L.cols, P.suh, a, w.c0);
 }
 
-static __global__ void xw_had_in(XwList L, const half* __restrict__ x) { xw_had_in_body(L, x); }
+[[maybe_unused]] static __global__ void xw_had_in(XwList L, const half* __restrict__ x) { xw_had_in_body(L, x); }
 
 // The store of one output element. The f32 form keeps the bf16 rounding: an engine that asked for f32 used to get
 // bf16 here and widen it itself, so this is the same value with the bf16 buffer and the widening pass left out.
@@ -119,8 +121,8 @@ __device__ __forceinline__ void xw_out_body(const List& L, Out* __restrict__ y, 
     xw_out_row(P, L.n, w.t, w.c0, y + (size_t) w.t * ldy + P.out_off + w.c0);
 }
 
-static __global__ void xw_out(XwList L, __nv_bfloat16* __restrict__ y, int ldy) { xw_out_body(L, y, ldy); }
-static __global__ void xw_out_f32(XwList L, float* __restrict__ y, int ldy) { xw_out_body(L, y, ldy); }
+[[maybe_unused]] static __global__ void xw_out(XwList L, __nv_bfloat16* __restrict__ y, int ldy) { xw_out_body(L, y, ldy); }
+[[maybe_unused]] static __global__ void xw_out_f32(XwList L, float* __restrict__ y, int ldy) { xw_out_body(L, y, ldy); }
 
 // ---------------------------------------------------------------------------------------------------------
 // gemv: a persistent grid walks the items (XwGeom: WK k-split warps x WNT tiles, PF slices in flight).
@@ -309,18 +311,14 @@ constexpr int kXwMaxDevices = 16;
 
 inline int xw_current_device() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kXwMaxDevices) return 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kXwMaxDevices)
+        throw std::runtime_error("x3: invalid or unsupported CUDA device");
     return dev;
 }
 
 inline int xw_device_sms(int dev) {
-    static int sms[kXwMaxDevices] = {};
-    if (sms[dev] <= 0) {
-        int v = 1;
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-        sms[dev] = max(1, v);
-    }
-    return sms[dev];
+    const int sm = tqllm::device_caps(dev).sm_count;
+    return sm > 0 ? sm : 1;
 }
 
 // Per-kernel fixed-size cache of resident block counts keyed by dynamic shared memory size (caller holds Scratch::mtx).

@@ -1650,16 +1650,6 @@ static void run_x3_streamed_bank() {
     check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
     try {
-        std::array<Mat, 3> ref_m{};
-        for (int p = 0; p < 3; ++p) {
-            std::vector<char> cat;
-            for (int e = 0; e < experts; ++e)
-                cat.insert(cat.end(), raw[size_t(e)][size_t(p)].begin(), raw[size_t(e)][size_t(p)].end());
-            const int rows = p == 2 ? hidden : ff, cols = p == 2 ? ff : hidden;
-            ref_m[size_t(p)] = wf->load(cat, experts * rows, cols, up_fn, st);
-        }
-        check(cudaStreamSynchronize(st));
-
         // Inputs for n=1, n=3 dedup, n=18 (> XW_MAX_N sub-chunk), and grouped expert_gemm.
         constexpr int kMaxN = 18, topk = 2;
         std::vector<__half> hx(size_t(kMaxN) * hidden), ha(size_t(kMaxN * topk) * ff);
@@ -1676,6 +1666,76 @@ static void run_x3_streamed_bank() {
                      {GGML_X3, {r[1].data(), r[1].size()}},
                      {GGML_X3, {r[2].data(), r[2].size()}}}};
         };
+
+        // 0) CUDA graph capture safety on uniform X3 bank BEFORE any warm_expert_bank / MixedExpertCache::create / load:
+        //    unwarmed capture must throw rather than cudaMalloc inside capture; MixedExpertCache auto-warms and replays
+        //    bit-identically.
+        {
+            const size_t gu_off = size_t(kMaxN * topk) * ff;
+            Device<int> dids0{size_t(topk)};
+            dids0.put(std::vector<int>{0, 0});
+            const void * d_raw0 = up_fn(raw[0][0].data() + sizeof(X3Record), gu_body);
+            const Mat unwarmed{d_raw0, GGML_X3, ff, hidden, nullptr, wf, nullptr, uint32_t(gu_body)};
+
+            bool threw_unwarmed = false;
+            check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            try {
+                unwarmed.fmt->expert_matvec(unwarmed, dx.p, dgu_got.p, ff, dids0.p, 1, topk, false, st);
+            } catch (const std::exception & e) {
+                threw_unwarmed = std::string(e.what()).find("not warmed before CUDA graph capture") != std::string::npos;
+            }
+            cudaGraph_t bad_gr = nullptr;
+            (void) cudaStreamEndCapture(st, &bad_gr);
+            if (bad_gr) cudaGraphDestroy(bad_gr);
+            (void) cudaGetLastError();
+            require(threw_unwarmed, "X3 uniform bank capture without warm_expert_bank must throw");
+
+            MixedExpertCache gcache(layers, experts, hidden, ff, slots, size_t(256) << 20, src, st);
+            const auto sl0 = gcache.prepare_for_compute(0, {0, 1});
+            const Mat g0 = gcache.gate(), u0 = gcache.up(), d0 = gcache.down();
+            dids0.put(sl0);
+            g0.fmt->expert_matvec2(g0, u0, dx.p, dgu_ref.p, dgu_ref.p + gu_off, ff, dids0.p, 1, topk, st);
+            d0.fmt->expert_matvec(d0, da.p, ddn_ref.p, hidden, dids0.p, 1, topk, true, st);
+            check(cudaStreamSynchronize(st));
+
+            check(cudaMemsetAsync(dgu_got.p, 0, 2 * size_t(kMaxN * topk) * ff * sizeof(__nv_bfloat16), st));
+            check(cudaMemsetAsync(ddn_got.p, 0, size_t(kMaxN * topk) * hidden * sizeof(__nv_bfloat16), st));
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            try {
+                g0.fmt->expert_matvec2(g0, u0, dx.p, dgu_got.p, dgu_got.p + gu_off, ff, dids0.p, 1, topk, st);
+                d0.fmt->expert_matvec(d0, da.p, ddn_got.p, hidden, dids0.p, 1, topk, true, st);
+            } catch (...) {
+                (void) cudaStreamEndCapture(st, &gr);
+                if (gr) cudaGraphDestroy(gr);
+                throw;
+            }
+            check(cudaStreamEndCapture(st, &gr));
+            check(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
+            check(cudaGraphLaunch(exec, st));
+            check(cudaStreamSynchronize(st));
+            check(cudaGraphExecDestroy(exec));
+            check(cudaGraphDestroy(gr));
+
+            const auto ga_ref = dgu_ref.get(size_t(topk) * ff), ga_got = dgu_got.get(size_t(topk) * ff);
+            const auto gb_ref = dgu_ref.get(gu_off + size_t(topk) * ff), gb_got = dgu_got.get(gu_off + size_t(topk) * ff);
+            const auto dn_ref = ddn_ref.get(size_t(topk) * hidden), dn_got = ddn_got.get(size_t(topk) * hidden);
+            require(std::memcmp(ga_ref.data(), ga_got.data(), size_t(topk) * ff * 2) == 0 &&
+                    std::memcmp(gb_ref.data() + gu_off, gb_got.data() + gu_off, size_t(topk) * ff * 2) == 0 &&
+                    std::memcmp(dn_ref.data(), dn_got.data(), size_t(topk) * hidden * 2) == 0,
+                    "X3 warmed uniform bank CUDA graph replay differs from eager");
+        }
+
+        std::array<Mat, 3> ref_m{};
+        for (int p = 0; p < 3; ++p) {
+            std::vector<char> cat;
+            for (int e = 0; e < experts; ++e)
+                cat.insert(cat.end(), raw[size_t(e)][size_t(p)].begin(), raw[size_t(e)][size_t(p)].end());
+            const int rows = p == 2 ? hidden : ff, cols = p == 2 ? ff : hidden;
+            ref_m[size_t(p)] = wf->load(cat, experts * rows, cols, up_fn, st);
+        }
+        check(cudaStreamSynchronize(st));
         auto verify_cache = [&](MixedExpertCache & cache, const char * tag) {
             // Force eviction across 8 experts in 4-slot bank first.
             cache.prepare_for_compute(0, {0, 1, 2, 3});

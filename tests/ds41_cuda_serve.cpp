@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "gguf.hpp"
 #include "hf_folder.hpp"
+#include "hf_test_util.hpp"
 #include "platform/os_file.hpp"
 #include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
@@ -1445,152 +1446,102 @@ int ds41_cuda_split_verify_test(Model &model, const Ds41Config &cfg) {
     return g_failures - before;
 }
 
-std::string write_synth_exl3_target_folder(const std::string &parent_dir) {
+std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool graph_eligible = false) {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::path(parent_dir) / "synth-ds41-exl3";
+    using ST = tqllm_test::SafetensorEntry;
+    const fs::path dir = fs::path(parent_dir) / (graph_eligible ? "synth-ds41-exl3-graph" : "synth-ds41-exl3");
     fs::remove_all(dir);
     fs::create_directories(dir);
 
-    struct ST { std::string dtype; std::vector<uint64_t> shape; std::vector<char> data; };
-    auto write_st = [](const fs::path &p, const std::map<std::string, ST> &ts) {
-        std::string hdr = "{";
-        uint64_t off = 0;
-        for (const auto &[n, t] : ts) {
-            if (hdr.size() > 1) hdr += ",";
-            hdr += "\"" + n + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[";
-            for (size_t i = 0; i < t.shape.size(); ++i) hdr += (i ? "," : "") + std::to_string(t.shape[i]);
-            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + t.data.size()) + "]}";
-            off += t.data.size();
-        }
-        hdr += "}";
-        while (hdr.size() % 8) hdr += " ";
-        std::ofstream o(p, std::ios::binary);
-        const uint64_t n = hdr.size();
-        o.write(reinterpret_cast<const char *>(&n), 8);
-        o.write(hdr.data(), std::streamsize(hdr.size()));
-        for (const auto &[name, t] : ts) o.write(t.data.data(), std::streamsize(t.data.size()));
-    };
-    auto f32_bytes = [](size_t n, uint32_t seed, float scale, float bias = 0.0f) {
-        std::mt19937 rng(seed);
-        std::uniform_real_distribution<float> d(-scale, scale);
-        std::vector<char> out(n * 4);
-        for (size_t i = 0; i < n; ++i) {
-            const float v = bias + d(rng);
-            std::memcpy(out.data() + 4 * i, &v, 4);
-        }
-        return out;
-    };
-    auto bf16_bytes = [](size_t n, uint32_t seed, float scale, float bias = 0.0f) {
-        std::mt19937 rng(seed);
-        std::uniform_real_distribution<float> d(-scale, scale);
-        std::vector<char> out(n * 2);
-        for (size_t i = 0; i < n; ++i) {
-            const float v = bias + d(rng);
-            uint32_t u = 0; std::memcpy(&u, &v, 4);
-            const uint16_t b = uint16_t(u >> 16);
-            std::memcpy(out.data() + 2 * i, &b, 2);
-        }
-        return out;
-    };
-    auto f16_bytes = [](size_t n, uint32_t seed, float scale) {
-        std::mt19937 rng(seed);
-        std::uniform_real_distribution<float> d(-scale, scale);
-        std::vector<char> out(n * 2);
-        for (size_t i = 0; i < n; ++i) {
-            const __half h = __float2half(d(rng));
-            std::memcpy(out.data() + 2 * i, &h, 2);
-        }
-        return out;
-    };
-    auto add_x3 = [](std::map<std::string, ST> &ts, const std::string &m, uint64_t in, uint64_t out, uint32_t seed) {
-        constexpr uint64_t words = 32;
-        std::mt19937 rng(seed);
-        std::uniform_int_distribution<int> bd(0, 255);
-        std::vector<char> tr((in / 16) * (out / 16) * words * 2);
-        for (char &c : tr) c = char(uint8_t(bd(rng)));
-        std::vector<char> suh(in * 2), svh(out * 2);
-        const __half hp = __float2half(0.25f), hn = __float2half(-0.25f);
-        const __half vp = __float2half(0.08f), vn = __float2half(-0.08f);
-        for (uint64_t i = 0; i < in; ++i) { const __half v = (rng() & 1u) ? hp : hn; std::memcpy(suh.data() + 2 * i, &v, 2); }
-        for (uint64_t i = 0; i < out; ++i) { const __half v = (rng() & 1u) ? vp : vn; std::memcpy(svh.data() + 2 * i, &v, 2); }
-        ts[m + ".trellis"] = {"I16", {in / 16, out / 16, words}, std::move(tr)};
-        ts[m + ".suh"] = {"F16", {in}, std::move(suh)};
-        ts[m + ".svh"] = {"F16", {out}, std::move(svh)};
-        ts[m + ".mul1"] = {"I32", {}, {'\x2d', '\xd1', '\xdc', '\x83'}};
-    };
-
-    constexpr uint64_t L = 4, H = 128, F = 128, V = 128, nh = 8, D = 32, qr = 128;
-    constexpr uint64_t og = 2, orank = 128, hc = 4, E = 8, ih = 4, idim = 32, edim = 32;
+    const uint64_t L = graph_eligible ? 2 : 4;
+    const uint64_t H = 128, F = 128, V = 128, qr = 128, og = 2, orank = 128, hc = 4, edim = 32;
+    const uint64_t nh = graph_eligible ? 16 : 8;
+    const uint64_t D = graph_eligible ? 512 : 32;
+    const uint64_t rd = graph_eligible ? 64 : 8;
+    const uint64_t E = graph_eligible ? 4 : 8;
+    const uint64_t ih = graph_eligible ? 32 : 4;
+    const uint64_t idim = graph_eligible ? 128 : 32;
+    const uint64_t swa_w = graph_eligible ? 128 : 32;
+    const uint64_t idx_topk = graph_eligible ? 16 : 8;
+    const uint64_t cblk = graph_eligible ? 8 : 4;
     {
-        std::ofstream(dir / "config.json") << R"({"architectures":["DeepseekV41ForCausalLM"],
-"vocab_size":128,"hidden_size":128,"num_hidden_layers":4,"num_attention_heads":8,"head_dim":32,"qk_rope_head_dim":8,
-"q_lora_rank":128,"o_groups":2,"o_lora_rank":128,"sliding_window":32,"max_position_embeddings":4096,
-"rope_theta":10000,"compress_rope_theta":100000,"rms_norm_eps":1e-6,"hc_mult":4,"hc_sinkhorn_iters":10,"hc_eps":1e-6,
-"n_routed_experts":8,"num_experts_per_tok":2,"n_shared_experts":1,"moe_intermediate_size":128,
-"routed_scaling_factor":1.0,"norm_topk_prob":true,"swiglu_limit":10.0,
-"index_n_heads":4,"index_head_dim":32,"index_topk":8,"candidate_block_size":4,"candidate_topk_blocks":8,"candidate_source_layer_id":0,
-"compress_ratios":[2,0,2,0],"kv_source_layer_ids":[0,2],"index_source_layer_ids":[0,2],
-"engram_layer_ids":[1],"engram_max_ngram_size":3,"engram_n_heads":2,"engram_head_dim":32,
-"engram_pad_token_id":2,"engram_vocab_size":16,"bos_token_id":0,"eos_token_id":1,"pad_token_id":2})";
+        std::ofstream(dir / "config.json")
+            << R"({"architectures":["DeepseekV41ForCausalLM"],"vocab_size":)" << V
+            << R"(,"hidden_size":)" << H << R"(,"num_hidden_layers":)" << L
+            << R"(,"num_attention_heads":)" << nh << R"(,"head_dim":)" << D
+            << R"(,"qk_rope_head_dim":)" << rd << R"(,"q_lora_rank":)" << qr
+            << R"(,"o_groups":)" << og << R"(,"o_lora_rank":)" << orank
+            << R"(,"sliding_window":)" << swa_w << R"(,"max_position_embeddings":4096)"
+            << R"(,"rope_theta":10000,"compress_rope_theta":100000,"rms_norm_eps":1e-6)"
+            << R"(,"hc_mult":)" << hc << R"(,"hc_sinkhorn_iters":10,"hc_eps":1e-6)"
+            << R"(,"n_routed_experts":)" << E << R"(,"num_experts_per_tok":2,"n_shared_experts":1)"
+            << R"(,"moe_intermediate_size":)" << F << R"(,"routed_scaling_factor":1.0,"norm_topk_prob":true,"swiglu_limit":10.0)"
+            << R"(,"index_n_heads":)" << ih << R"(,"index_head_dim":)" << idim
+            << R"(,"index_topk":)" << idx_topk << R"(,"candidate_block_size":)" << cblk
+            << R"(,"candidate_topk_blocks":8,"candidate_source_layer_id":0)"
+            << (graph_eligible ? R"(,"compress_ratios":[2,0],"kv_source_layer_ids":[0],"index_source_layer_ids":[0])"
+                               : R"(,"compress_ratios":[2,0,2,0],"kv_source_layer_ids":[0,2],"index_source_layer_ids":[0,2])")
+            << R"(,"engram_layer_ids":[1],"engram_max_ngram_size":3,"engram_n_heads":2,"engram_head_dim":)" << edim
+            << R"(,"engram_pad_token_id":2,"engram_vocab_size":16,"bos_token_id":0,"eos_token_id":1,"pad_token_id":2})";
         std::string vocab = R"({"a":3,"b":4)";
-        for (int i = 5; i < 128; ++i) vocab += ",\"t" + std::to_string(i) + "\":" + std::to_string(i);
+        for (uint64_t i = 5; i < V; ++i) vocab += ",\"t" + std::to_string(i) + "\":" + std::to_string(i);
         vocab += "}";
         std::ofstream(dir / "tokenizer.json") << R"({"model":{"vocab":)" << vocab
             << R"(,"merges":["a b"]},"added_tokens":[{"id":0,"content":"<bos>","special":true},{"id":1,"content":"<eos>","special":true},{"id":2,"content":"<pad>","special":true}]})";
         std::ofstream(dir / "tokenizer_config.json") << R"({"bos_token":"<bos>","eos_token":"<eos>","pad_token":"<pad>"})";
     }
     std::map<std::string, ST> ts;
-    ts["embed.weight"] = {"BF16", {V, H}, bf16_bytes(V * H, 101, 0.25f)};
-    ts["norm.weight"] = {"BF16", {H}, bf16_bytes(H, 102, 0.05f, 1.0f)};
-    add_x3(ts, "head", H, V, 103);
+    ts["embed.weight"] = {"BF16", {V, H}, tqllm_test::bf16_rand_bytes(V * H, 101, 0.25f)};
+    ts["norm.weight"] = {"BF16", {H}, tqllm_test::bf16_rand_bytes(H, 102, 0.05f, 1.0f)};
+    tqllm_test::add_rand_trellis(ts, "head", H, V, 103);
     for (uint64_t l = 0; l < L; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
         const uint32_t s0 = uint32_t(200 + l * 100);
-        ts[p + "attn_norm.weight"] = {"BF16", {H}, bf16_bytes(H, s0 + 1, 0.05f, 1.0f)};
-        ts[p + "ffn_norm.weight"] = {"BF16", {H}, bf16_bytes(H, s0 + 2, 0.05f, 1.0f)};
-        add_x3(ts, p + "attn.wq_a", H, qr, s0 + 3);
-        ts[p + "attn.q_norm.weight"] = {"BF16", {qr}, bf16_bytes(qr, s0 + 4, 0.05f, 1.0f)};
-        add_x3(ts, p + "attn.wq_b", qr, nh * D, s0 + 5);
-        ts[p + "attn.wkv.weight"] = {"F16", {D, H}, f16_bytes(D * H, s0 + 6, 0.1f)};
-        ts[p + "attn.kv_norm.weight"] = {"BF16", {D}, bf16_bytes(D, s0 + 7, 0.05f, 1.0f)};
-        ts[p + "attn.attn_sink"] = {"F32", {nh}, f32_bytes(nh, s0 + 8, 0.1f)};
+        ts[p + "attn_norm.weight"] = {"BF16", {H}, tqllm_test::bf16_rand_bytes(H, s0 + 1, 0.05f, 1.0f)};
+        ts[p + "ffn_norm.weight"] = {"BF16", {H}, tqllm_test::bf16_rand_bytes(H, s0 + 2, 0.05f, 1.0f)};
+        tqllm_test::add_rand_trellis(ts, p + "attn.wq_a", H, qr, s0 + 3);
+        ts[p + "attn.q_norm.weight"] = {"BF16", {qr}, tqllm_test::bf16_rand_bytes(qr, s0 + 4, 0.05f, 1.0f)};
+        tqllm_test::add_rand_trellis(ts, p + "attn.wq_b", qr, nh * D, s0 + 5);
+        ts[p + "attn.wkv.weight"] = {"F16", {D, H}, tqllm_test::f16_rand_bytes(D * H, s0 + 6, 0.1f)};
+        ts[p + "attn.kv_norm.weight"] = {"BF16", {D}, tqllm_test::bf16_rand_bytes(D, s0 + 7, 0.05f, 1.0f)};
+        ts[p + "attn.attn_sink"] = {"F32", {nh}, tqllm_test::f32_rand_bytes(nh, s0 + 8, 0.1f)};
         for (uint64_t gr = 0; gr < og; ++gr)
-            add_x3(ts, p + "attn.wo_a.slice." + std::to_string(gr), (nh * D) / og, orank, s0 + 10 + uint32_t(gr));
-        add_x3(ts, p + "attn.wo_b", og * orank, H, s0 + 15);
+            tqllm_test::add_rand_trellis(ts, p + "attn.wo_a.slice." + std::to_string(gr), (nh * D) / og, orank, s0 + 10 + uint32_t(gr));
+        tqllm_test::add_rand_trellis(ts, p + "attn.wo_b", og * orank, H, s0 + 15);
         for (const char * k : {"attn", "ffn"}) {
             const uint64_t mix = (2 + hc) * hc;
             const uint32_t ks = s0 + (std::strcmp(k, "attn") == 0 ? 20u : 25u);
-            ts[p + "hc_" + k + "_fn"] = {"F32", {mix, hc * H}, f32_bytes(mix * hc * H, ks, 0.02f)};
-            ts[p + "hc_" + k + "_base"] = {"F32", {mix}, f32_bytes(mix, ks + 1, 0.05f)};
-            ts[p + "hc_" + k + "_scale"] = {"F32", {3}, f32_bytes(3, ks + 2, 0.02f, 0.1f)};
+            ts[p + "hc_" + k + "_fn"] = {"F32", {mix, hc * H}, tqllm_test::f32_rand_bytes(mix * hc * H, ks, 0.02f)};
+            ts[p + "hc_" + k + "_base"] = {"F32", {mix}, tqllm_test::f32_rand_bytes(mix, ks + 1, 0.05f)};
+            ts[p + "hc_" + k + "_scale"] = {"F32", {3}, tqllm_test::f32_rand_bytes(3, ks + 2, 0.02f, 0.1f)};
         }
         if (l == 0 || l == 2) {
-            ts[p + "attn.compressor.wkv.weight"] = {"F16", {D, H}, f16_bytes(D * H, s0 + 30, 0.1f)};
-            ts[p + "attn.compressor.norm.weight"] = {"BF16", {D}, bf16_bytes(D, s0 + 31, 0.05f, 1.0f)};
-            ts[p + "attn.compressor.wgate.weight"] = {"F16", {D, H}, f16_bytes(D * H, s0 + 32, 0.1f)};
-            ts[p + "attn.indexer.wk.weight"] = {"F16", {idim, D}, f16_bytes(idim * D, s0 + 33, 0.1f)};
-            ts[p + "attn.indexer.k_norm.weight"] = {"BF16", {idim}, bf16_bytes(idim, s0 + 34, 0.05f, 1.0f)};
-            add_x3(ts, p + "attn.indexer.wq_b", qr, ih * idim, s0 + 35);
-            ts[p + "attn.indexer.weights_proj.weight"] = {"F16", {ih, H}, f16_bytes(ih * H, s0 + 36, 0.1f)};
+            ts[p + "attn.compressor.wkv.weight"] = {"F16", {D, H}, tqllm_test::f16_rand_bytes(D * H, s0 + 30, 0.1f)};
+            ts[p + "attn.compressor.norm.weight"] = {"BF16", {D}, tqllm_test::bf16_rand_bytes(D, s0 + 31, 0.05f, 1.0f)};
+            ts[p + "attn.compressor.wgate.weight"] = {"F16", {D, H}, tqllm_test::f16_rand_bytes(D * H, s0 + 32, 0.1f)};
+            ts[p + "attn.indexer.wk.weight"] = {"F16", {idim, D}, tqllm_test::f16_rand_bytes(idim * D, s0 + 33, 0.1f)};
+            ts[p + "attn.indexer.k_norm.weight"] = {"BF16", {idim}, tqllm_test::bf16_rand_bytes(idim, s0 + 34, 0.05f, 1.0f)};
+            tqllm_test::add_rand_trellis(ts, p + "attn.indexer.wq_b", qr, ih * idim, s0 + 35);
+            ts[p + "attn.indexer.weights_proj.weight"] = {"F16", {ih, H}, tqllm_test::f16_rand_bytes(ih * H, s0 + 36, 0.1f)};
         }
         if (l == 1) {
-            ts[p + "engram.wkv.weight"] = {"F16", {H * (hc + 1), 4 * edim}, f16_bytes(H * (hc + 1) * 4 * edim, s0 + 40, 0.08f)};
-            ts[p + "engram.k_weight"] = {"F32", {hc, H}, f32_bytes(hc * H, s0 + 41, 0.2f)};
-            ts[p + "engram.q_weight"] = {"F32", {hc, H}, f32_bytes(hc * H, s0 + 42, 0.2f)};
+            ts[p + "engram.wkv.weight"] = {"F16", {H * (hc + 1), 4 * edim}, tqllm_test::f16_rand_bytes(H * (hc + 1) * 4 * edim, s0 + 40, 0.08f)};
+            ts[p + "engram.k_weight"] = {"F32", {hc, H}, tqllm_test::f32_rand_bytes(hc * H, s0 + 41, 0.2f)};
+            ts[p + "engram.q_weight"] = {"F32", {hc, H}, tqllm_test::f32_rand_bytes(hc * H, s0 + 42, 0.2f)};
         }
-        ts[p + "ffn.gate.weight"] = {"F16", {E, H}, f16_bytes(E * H, s0 + 50, 0.15f)};
-        ts[p + "ffn.gate.bias"] = {"F32", {E}, f32_bytes(E, s0 + 51, 0.05f)};
-        add_x3(ts, p + "ffn.shared_experts.w1", H, F, s0 + 52);
-        add_x3(ts, p + "ffn.shared_experts.w3", H, F, s0 + 53);
-        add_x3(ts, p + "ffn.shared_experts.w2", F, H, s0 + 54);
+        ts[p + "ffn.gate.weight"] = {"F16", {E, H}, tqllm_test::f16_rand_bytes(E * H, s0 + 50, 0.15f)};
+        ts[p + "ffn.gate.bias"] = {"F32", {E}, tqllm_test::f32_rand_bytes(E, s0 + 51, 0.05f)};
+        tqllm_test::add_rand_trellis(ts, p + "ffn.shared_experts.w1", H, F, s0 + 52);
+        tqllm_test::add_rand_trellis(ts, p + "ffn.shared_experts.w3", H, F, s0 + 53);
+        tqllm_test::add_rand_trellis(ts, p + "ffn.shared_experts.w2", F, H, s0 + 54);
         for (uint64_t e = 0; e < E; ++e) {
             const std::string ep = p + "ffn.experts." + std::to_string(e) + ".";
-            add_x3(ts, ep + "w1", H, F, s0 + 60 + uint32_t(e * 3));
-            add_x3(ts, ep + "w3", H, F, s0 + 61 + uint32_t(e * 3));
-            add_x3(ts, ep + "w2", F, H, s0 + 62 + uint32_t(e * 3));
+            tqllm_test::add_rand_trellis(ts, ep + "w1", H, F, s0 + 60 + uint32_t(e * 3));
+            tqllm_test::add_rand_trellis(ts, ep + "w3", H, F, s0 + 61 + uint32_t(e * 3));
+            tqllm_test::add_rand_trellis(ts, ep + "w2", F, H, s0 + 62 + uint32_t(e * 3));
         }
     }
-    write_st(dir / "model.safetensors", ts);
+    tqllm_test::write_safetensors(dir / "model.safetensors", ts);
 
     const uint64_t erows = 17 + 19 + 23 + 29;
     std::mt19937 erng(9001);
@@ -1600,7 +1551,7 @@ std::string write_synth_exl3_target_folder(const std::string &parent_dir) {
     std::map<std::string, ST> ets;
     ets["layers.1.engram.embed.weight"] = {"F8_E4M3", {erows, edim}, std::move(eq)};
     ets["layers.1.engram.embed.scale"] = {"U8", {erows, edim / 32}, std::move(es)};
-    write_st(dir / "ngram_embedding.safetensors", ets);
+    tqllm_test::write_safetensors(dir / "ngram_embedding.safetensors", ets);
     return dir.string();
 }
 
@@ -1627,23 +1578,27 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
 
     // Prefix reuse + SuffixCopy verify/commit on EXL3 target must match baseline token-for-token.
     std::vector<uint32_t> turn2 = long_p;
-    turn2.insert(turn2.end(), tok_long.begin(), tok_long.begin() + 4);
-    turn2.push_back((tok_long[4] + 1) % V);
-    const auto t2_off = full.generate_spec(turn2, 6, -1, nullptr);
-    full.spec_abort(0);
-    const auto t2_on = full.generate_spec(turn2, 6, 4, nullptr);
-    check(t2_on == t2_off, "1-GPU EXL3 target prefix reuse + verify matches baseline");
+    std::vector<uint32_t> t2_off;
+    if (tok_long.size() >= 5) {
+        turn2.insert(turn2.end(), tok_long.begin(), tok_long.begin() + 4);
+        turn2.push_back((tok_long[4] + 1) % V);
+        t2_off = full.generate_spec(turn2, 6, -1, nullptr);
+        full.spec_abort(0);
+        const auto t2_on = full.generate_spec(turn2, 6, 4, nullptr);
+        check(t2_on == t2_off, "1-GPU EXL3 target prefix reuse + verify matches baseline");
+    }
 
-    // 2) Bounded partial expert bank (4/8 slots, forces eviction during prefill + decode) matches full bank.
+    // 2) Bounded partial expert bank (exact 4/8 slots, forces eviction during prefill + decode) matches full bank.
     {
         const auto &gt = g.tensors.at("blk.0.ffn_gate_exps.weight");
         const size_t per_exp_layer = 3 * (size_t(gt.bytes / gt.ne[2]) - sizeof(X3Record));
-        const size_t cap4_budget = size_t(cfg.n_layer) * 4 * per_exp_layer + size_t(cfg.n_layer) * (256u << 10);
+        const size_t cap4_budget = size_t(cfg.n_layer) * 4 * per_exp_layer;
         auto bounded = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, cap4_budget, true, 0);
         bounded->set_ignore_eos(true);
-        check(ds41_bank_capacity(*bounded, 0) < cfg.n_experts, "EXL3 bounded engine exercises partial bank");
         const auto b_short = bounded->generate_spec(short_p, 8, -1, nullptr);
         const auto b_long = bounded->generate_spec(long_p, 8, -1, nullptr);
+        for (int l = 0; l < cfg.n_layer; ++l)
+            check(ds41_bank_capacity(*bounded, l) == 4, "EXL3 bounded engine allocates exact 4/8 partial bank slots");
         check(b_short == tok_short && b_long == tok_long,
               "1-GPU EXL3 partial-bank (evictions) matches full-bank token-for-token");
     }
@@ -1675,13 +1630,60 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
             const auto s_long = m0->generate_spec(long_p, 8, 4, nullptr);
             check(s_short == tok_short && s_long == tok_long,
                   "2-GPU auto-split EXL3 target matches 1-GPU token-for-token (short + layer-major + verify)");
-            const auto s_t2 = m0->generate_spec(turn2, 6, 4, nullptr);
-            check(s_t2 == t2_off, "2-GPU auto-split EXL3 target prefix reuse matches 1-GPU");
+            if (!t2_off.empty()) {
+                const auto s_t2 = m0->generate_spec(turn2, 6, 4, nullptr);
+                check(s_t2 == t2_off, "2-GPU auto-split EXL3 target prefix reuse matches 1-GPU");
+            }
         }
         peer.get();
         std::puts("ds41 test: 2-GPU EXL3 target parity OK");
     }
     std::filesystem::remove_all(exl3_dir);
+
+    // 4) Graph-eligible EXL3 target (head_dim=512, n_heads=16, idx=32x128 B8): captured decode graphs (incl. bank
+    //    rebuild / moe_hit recapture) match eager bit-for-bit on tokens and logits.
+    {
+        const std::string gdir = write_synth_exl3_target_folder(parent_dir, /*graph_eligible=*/true);
+        const GgufFile gg = gguf_open(gdir);
+        const Ds41Config gcfg = ds41_parse_config(gg);
+        ds41_validate_schema(gg, gcfg);
+        const uint32_t gctx = 512, gV = uint32_t(gcfg.vocab);
+        std::vector<uint32_t> gp(140);
+        for (size_t i = 0; i < gp.size(); ++i) gp[i] = uint32_t((i * 7 + (i / 11) * 5 + 3) % gV);
+        auto run_g = [&](bool disable_graphs, bool drop_bank_mid, std::vector<float> &out_logits) {
+            auto eng = make_ds41_engine(gg, gcfg, gctx, {0, uint32_t(gcfg.n_layer)}, {}, 0, /*reference_quant=*/true,
+                                        0, nullptr, false);
+            eng->set_ignore_eos(true);
+            auto &ds = static_cast<Ds41Cuda &>(*eng);
+            if (disable_graphs) ds.disable_decode_graphs = true;
+            ds.spec_begin(gp, 1, 0);
+            uint32_t cur = ds.spec_tokens(0).at(0);
+            std::vector<uint32_t> toks = {cur};
+            for (int s = 0; s < 6; ++s) {
+                if (drop_bank_mid && s == 3 && ds.bank) {
+                    ds.synchronize();
+                    ds.bank->release_bank(0);
+                }
+                cur = ds.step(cur, uint32_t(gp.size()) + uint32_t(s), true, nullptr);
+                toks.push_back(cur);
+            }
+            if (!disable_graphs) {
+                const auto &dg0 = ds.decode_graphs.at(0);
+                check(dg0.pre[0] && dg0.pre[1] && dg0.shared && dg0.moe_hit,
+                      "EXL3 graph-eligible decode captured pre[0], pre[1], shared, and moe_hit graphs");
+            }
+            out_logits.resize(size_t(gV));
+            ds41_check(cudaMemcpy(out_logits.data(), eng->logits(), size_t(gV) * sizeof(float), cudaMemcpyDeviceToHost),
+                       "reading EXL3 decode graph logits");
+            return toks;
+        };
+        std::vector<float> lg_eager, lg_graph;
+        const auto tg_eager = run_g(true, false, lg_eager);
+        const auto tg_graph = run_g(false, true, lg_graph);
+        check(tg_graph == tg_eager && std::memcmp(lg_graph.data(), lg_eager.data(), size_t(gV) * sizeof(float)) == 0,
+              "EXL3 graphed decode matches eager bitwise across parity flip and bank rebuild");
+        std::filesystem::remove_all(gdir);
+    }
 }
 
 int ds41_cuda_serve_tests(const std::string &iq_path) {

@@ -80,13 +80,16 @@ struct XwExpert {
     int codec;
 };
 
-// Uniformly strided device bank of routed experts (all slots share one codec and byte stride, e.g. MixedExpertCache).
-struct XwUniformBank {
-    const char* base;
-    size_t stride;
-    size_t tb;
-    size_t sb;
+// Routed-expert bank descriptor: either a device XwExpert table (`table != nullptr`, mixed codecs)
+// or a uniformly strided device bank (`table == nullptr`, single codec at slot 0, e.g. MixedExpertCache).
+struct XwBank {
+    const XwExpert* table = nullptr;
+    const char* base = nullptr;
+    size_t stride = 0;
+    size_t tb = 0;
+    size_t sb = 0;
     __host__ __device__ __forceinline__ XwExpert operator[](int slot) const {
+        if (table) return table[slot];
         const char* p = base + size_t(slot) * stride;
         return {reinterpret_cast<const uint32_t*>(p),
                 reinterpret_cast<const half*>(p + tb),

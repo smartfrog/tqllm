@@ -17,7 +17,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -132,16 +131,8 @@ void* grow(void** p, size_t& cap, size_t need) {
 }
 
 int num_sms() {
-    static std::atomic<int> sms[kMaxX3Devices]{};
-    const int dev = current_device();
-    int n = sms[dev].load(std::memory_order_relaxed);
-    if (n <= 0) {
-        int v = 0;
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-        n = v > 0 ? v : 82;
-        sms[dev].store(n, std::memory_order_relaxed);
-    }
-    return n;
+    const int sm = tqllm::device_caps(current_device()).sm_count;
+    return sm > 0 ? sm : 1;
 }
 
 // Decode a uniform single-expert slot payload (stripped of X3Record: trellis + suh + svh).
@@ -164,28 +155,59 @@ bool decode_uniform_slot(int rows, int cols, size_t body_bytes,
 
 bool parse_uniform_record(const char* raw, size_t raw_bytes, int rows, int cols,
                           const x3::X3Codec*& codec, size_t& body_bytes) {
-    if (!raw || raw_bytes <= sizeof(X3Record) || rows <= 0 || cols <= 0 || (rows % 128) != 0 || (cols % 128) != 0)
-        return false;
+    if (!raw || raw_bytes <= sizeof(X3Record)) return false;
     X3Record rec{};
     std::memcpy(&rec, raw, sizeof(rec));
     if (!x3_record_valid(rec) || int(rec.rows) != rows || int(rec.cols) != cols ||
         rec.codec != X3_CODEC_MUL1 || rec.flags != 0 || rec.words > size_t(INT_MAX))
         return false;
-    codec = x3_codec_lookup(rec.codec, int(rec.words));
-    if (!codec || !codec->moe) return false;
-    const size_t tb = size_t(rows / 16) * size_t(cols / 16) * size_t(rec.words) * 2;
-    const size_t sb = size_t(cols) * 2, vb = size_t(rows) * 2;
-    body_bytes = tb + sb + vb;
-    return body_bytes <= UINT32_MAX && raw_bytes == sizeof(X3Record) + body_bytes;
+    size_t tb = 0, sb = 0;
+    body_bytes = raw_bytes - sizeof(X3Record);
+    return decode_uniform_slot(rows, cols, body_bytes, codec, tb, sb) && codec->words == int(rec.words);
+}
+
+void require_or_grow_moe_scratch(Scratch& sc, int rows, int cols, size_t ncodec, bool captured) {
+    const size_t slots = x3::XW_MOE_MAX_PARTS, cols_n = slots * x3::XW_MAX_N;
+    const size_t need_a = cols_n * size_t(cols) * sizeof(half);
+    const size_t need_p = cols_n * size_t(x3::xw_moe_kparts(cols)) * size_t(rows) * sizeof(float);
+    const size_t need_l = ncodec * sizeof(x3::XwMoeList);
+    const size_t need_ai = slots * x3::XW_MAX_N * sizeof(int);
+    if (need_a <= sc.moe_a_cap && need_p <= sc.moe_p_cap && need_l <= sc.moe_l_cap && need_ai <= sc.moe_ai_cap)
+        return;
+    if (captured)
+        throw std::runtime_error("x3: MoE scratch not warmed before CUDA graph capture");
+    grow(reinterpret_cast<void**>(&sc.moe_a), sc.moe_a_cap, need_a);
+    grow(reinterpret_cast<void**>(&sc.moe_p), sc.moe_p_cap, need_p);
+    grow(reinterpret_cast<void**>(&sc.moe_l), sc.moe_l_cap, need_l);
+    grow(reinterpret_cast<void**>(&sc.moe_ai), sc.moe_ai_cap, need_ai);
 }
 
 void ensure_moe_scratch(Scratch& sc, int rows, int cols, size_t ncodec) {
-    const size_t slots = x3::XW_MOE_MAX_PARTS, cols_n = slots * x3::XW_MAX_N;
-    grow(reinterpret_cast<void**>(&sc.moe_a), sc.moe_a_cap, cols_n * size_t(cols) * sizeof(half));
-    grow(reinterpret_cast<void**>(&sc.moe_p), sc.moe_p_cap,
-         cols_n * size_t(x3::xw_moe_kparts(cols)) * size_t(rows) * sizeof(float));
-    grow(reinterpret_cast<void**>(&sc.moe_l), sc.moe_l_cap, ncodec * sizeof(x3::XwMoeList));
-    grow(reinterpret_cast<void**>(&sc.moe_ai), sc.moe_ai_cap, slots * x3::XW_MAX_N * sizeof(int));
+    require_or_grow_moe_scratch(sc, rows, cols, ncodec, false);
+}
+
+struct ResolvedBank {
+    x3::XwBank bank{};
+    const x3::X3Codec* single = nullptr;
+    const x3::X3Codec* const* codecs = nullptr;
+    size_t ncodecs = 0;
+    const x3::X3Codec* codec_at(size_t i) const { return codecs ? codecs[i] : single; }
+};
+
+bool resolve_expert_bank(const Mat& m, int rows, ResolvedBank& out) {
+    if (m.aux) {
+        const auto* d = static_cast<const X3Desc*>(m.aux);
+        if (!d->bank || rows != d->parts.front().rows) return false;
+        out = {{d->bank, nullptr, 0, 0, 0}, nullptr, d->codecs.data(), d->codecs.size()};
+        return true;
+    }
+    const x3::X3Codec* codec = nullptr;
+    size_t tb = 0, sb = 0;
+    if (!m.p || !m.layout || rows <= 0 || (m.rows % rows) != 0 ||
+        !decode_uniform_slot(rows, m.cols, m.layout, codec, tb, sb))
+        return false;
+    out = {{nullptr, static_cast<const char*>(m.p), size_t(m.layout), tb, sb}, codec, nullptr, 1};
+    return true;
 }
 
 // Runs of consecutive parts with one codec, at most XW_MAX_PARTS each: one window call per run.
@@ -401,7 +423,20 @@ struct X3Format final : WeightFormat {
         if (rows <= 0 || cols <= 0 || (rows % 128) != 0 || (cols % 128) != 0) return;
         Scratch& sc = scratch();
         std::lock_guard<std::mutex> lock(sc.mtx);
+        if (!sc.done && cudaEventCreateWithFlags(&sc.done, cudaEventDisableTiming) != cudaSuccess)
+            throw std::runtime_error("x3: scratch event creation failed");
         ensure_moe_scratch(sc, rows, cols, 1);
+        // Reserve prompt-path scratch / cuBLAS workspace before device_free_bytes() sizes expert banks.
+        if (x3::x3_window_enabled() && (rows % x3::XW_PMOE_COLS) == 0) {
+            constexpr size_t kMp = 16;
+            const size_t kp = size_t(x3::xw_pmoe_kparts(cols));
+            grow(reinterpret_cast<void**>(&sc.pm_a), sc.pm_a_cap, kMp * x3::XW_MAX_N * size_t(cols) * sizeof(half));
+            grow(reinterpret_cast<void**>(&sc.pm_p), sc.pm_p_cap, kMp * kp * x3::XW_MAX_N * size_t(rows) * sizeof(float));
+        } else {
+            grow(reinterpret_cast<void**>(&sc.gw), sc.gw_cap, size_t(rows) * size_t(cols) * sizeof(half));
+            if (!sc.blas && cublasCreate(&sc.blas) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("x3: cuBLAS init failed");
+        }
     }
 
     bool has_expert_matvec() const override { return true; }
@@ -434,48 +469,26 @@ struct X3Format final : WeightFormat {
             return;
         }
         const int count = n * topk;
-        if (!m.aux) {
-            const x3::X3Codec* codec = nullptr;
-            size_t tb = 0, sb = 0;
-            if (!m.p || !m.layout || rows <= 0 || (m.rows % rows) != 0 ||
-                !decode_uniform_slot(rows, m.cols, m.layout, codec, tb, sb))
-                throw std::runtime_error("x3: invalid uniform routed-expert bank");
-            const int kp = x3::xw_moe_kparts(m.cols);
-            Scratch& sc = scratch();
-            std::lock_guard<std::mutex> lock(sc.mtx);
-            ScratchStream on_stream(sc, s);
-            if (!on_stream.captured) ensure_moe_scratch(sc, rows, m.cols, 1);
-            if (n == 1) {
-                x3::x3_moe_build_uniform(ids, count, topk, per_slot_input, m.p, m.layout, tb, sb,
-                                         rows, m.cols, kp, x, sc.moe_a, sc.moe_p, sc.moe_l, s);
-                codec->moe(sc.moe_l, count, 1, rows, m.cols, kp, y, 0, s);
-                return;
-            }
-            x3::x3_moe_build_dedup_uniform(ids, n, topk, m.p, m.layout, tb, sb, rows, m.cols, kp, x,
-                                           per_slot_input, sc.moe_a, sc.moe_p, sc.moe_ai, sc.moe_l, s);
-            codec->moe(sc.moe_l, count, n, rows, m.cols, kp, y, 0, s);
-            return;
-        }
-        const auto* d = static_cast<const X3Desc*>(m.aux);
-        if (!d->bank || rows != d->parts.front().rows) throw std::runtime_error("x3: not a routed-expert bank");
-        const int kp = x3::xw_moe_kparts(d->cols);
+        ResolvedBank rb{};
+        if (!resolve_expert_bank(m, rows, rb))
+            throw std::runtime_error("x3: not a routed-expert bank");
+        const int kp = x3::xw_moe_kparts(m.cols);
         Scratch& sc = scratch();
         std::lock_guard<std::mutex> lock(sc.mtx);
         ScratchStream on_stream(sc, s);
+        require_or_grow_moe_scratch(sc, rows, m.cols, rb.ncodecs, on_stream.captured);
         if (n == 1) {  // decode: one part per routed slot
-            x3::x3_moe_build(ids, count, topk, per_slot_input, d->bank, rows, d->cols, kp, int(d->codecs.size()), x,
+            x3::x3_moe_build(ids, count, topk, per_slot_input, rb.bank, rows, m.cols, kp, int(rb.ncodecs), x,
                              sc.moe_a, sc.moe_p, sc.moe_l, s);
-            for (size_t c = 0; c < d->codecs.size(); ++c)
-                d->codecs[c]->moe(sc.moe_l + c, count, 1, rows, d->cols, kp, y, 0, s);
-            return;
+        } else {
+            // verify block: each distinct expert read once for all n columns (bit-identical per column to n = 1). The
+            // build's assignment map lets had_in read a per-slot input straight from x and the out launch write
+            // y [assignment][rows] itself: no staged input, no part scratch, no unslot.
+            x3::x3_moe_build_dedup(ids, n, topk, rb.bank, rows, m.cols, kp, int(rb.ncodecs), x, per_slot_input,
+                                   sc.moe_a, sc.moe_p, sc.moe_ai, sc.moe_l, s);
         }
-        // verify block: each distinct expert read once for all n columns (bit-identical per column to n = 1). The
-        // build's assignment map lets had_in read a per-slot input straight from x and the out launch write
-        // y [assignment][rows] itself: no staged input, no part scratch, no unslot.
-        x3::x3_moe_build_dedup(ids, n, topk, d->bank, rows, d->cols, kp, int(d->codecs.size()), x, per_slot_input,
-                               sc.moe_a, sc.moe_p, sc.moe_ai, sc.moe_l, s);
-        for (size_t c = 0; c < d->codecs.size(); ++c)
-            d->codecs[c]->moe(sc.moe_l + c, count, n, rows, d->cols, kp, y, 0, s);
+        for (size_t c = 0; c < rb.ncodecs; ++c)
+            rb.codec_at(c)->moe(sc.moe_l + c, count, n, rows, m.cols, kp, y, 0, s);
     }
 
     // gate and up of one layer in ONE pass over the routing: one build and one had_in / gemv / out per codec for both
@@ -492,37 +505,24 @@ struct X3Format final : WeightFormat {
             expert_matvec(b, x, yb, rows, ids, n, topk, false, s);
             return;
         }
+        ResolvedBank rba{}, rbb{};
+        if (!resolve_expert_bank(a, rows, rba) || !resolve_expert_bank(b, rows, rbb))
+            throw std::runtime_error("x3: gate / up banks are not pairable (one pass)");
         const int count = n * topk, kp = x3::xw_moe_kparts(a.cols);
         const int up_base = int(yb - ya);   // elements: the up half of the caller's single [2 * count][rows] buffer
         Scratch& sc = scratch();
         std::lock_guard<std::mutex> lock(sc.mtx);
         ScratchStream on_stream(sc, s);
-        if (!a.aux) {
-            const x3::X3Codec* codec = nullptr;
-            size_t tb = 0, sb = 0;
-            (void) decode_uniform_slot(rows, a.cols, a.layout, codec, tb, sb);
-            if (!on_stream.captured) ensure_moe_scratch(sc, rows, a.cols, 1);
-            if (n == 1) {
-                x3::x3_moe_build2_uniform(ids, count, topk, a.p, b.p, a.layout, tb, sb,
-                                          rows, a.cols, kp, x, up_base, sc.moe_a, sc.moe_p, sc.moe_l, s);
-            } else {
-                x3::x3_moe_build_dedup2_uniform(ids, n, topk, a.p, b.p, a.layout, tb, sb,
-                                                rows, a.cols, kp, x, up_base, sc.moe_a, sc.moe_p, sc.moe_ai, sc.moe_l, s);
-            }
-            codec->moe(sc.moe_l, 2 * count, n, rows, a.cols, kp, ya, 0, s);
-            return;
-        }
-        const auto* da = static_cast<const X3Desc*>(a.aux);
-        const auto* db = static_cast<const X3Desc*>(b.aux);
+        require_or_grow_moe_scratch(sc, rows, a.cols, rba.ncodecs, on_stream.captured);
         if (n == 1) {
-            x3::x3_moe_build2(ids, count, topk, da->bank, db->bank, rows, da->cols, kp, int(da->codecs.size()), x,
+            x3::x3_moe_build2(ids, count, topk, rba.bank, rbb.bank, rows, a.cols, kp, int(rba.ncodecs), x,
                               up_base, sc.moe_a, sc.moe_p, sc.moe_l, s);
         } else {
-            x3::x3_moe_build_dedup2(ids, n, topk, da->bank, db->bank, rows, da->cols, kp, int(da->codecs.size()), x,
+            x3::x3_moe_build_dedup2(ids, n, topk, rba.bank, rbb.bank, rows, a.cols, kp, int(rba.ncodecs), x,
                                     up_base, sc.moe_a, sc.moe_p, sc.moe_ai, sc.moe_l, s);
         }
-        for (size_t c = 0; c < da->codecs.size(); ++c)
-            da->codecs[c]->moe(sc.moe_l + c, 2 * count, n, rows, da->cols, kp, ya, 0, s);
+        for (size_t c = 0; c < rba.ncodecs; ++c)
+            rba.codec_at(c)->moe(sc.moe_l + c, 2 * count, n, rows, a.cols, kp, ya, 0, s);
     }
 
     // The pair needs the same shape, the same codec per expert and one codec index space. The part lists bound the
@@ -735,15 +735,38 @@ public:
         }
     }
 
-    // F32 output through the window GEMV. The out stage holds the f32 value it rounds to bf16, so storing that value as
-    // f32 is exactly what an engine got from matvec plus its own bf16 -> f32 pass, without the bf16 scratch round trip
-    // and without that pass (minimax pays two of them per layer for the shared expert). Throws when a part has no
-    // window kernel (TQLLM_DEBUG=x3v), which is how callers learn to use matvec.
+    // F32 output through the window GEMV, falling back to legacy f32 gemv when window_f32 is disabled (x3v / K1.0).
     void matvec_f32(const Mat& m, const __half* x, float* y, int n, cudaStream_t s) const override {
         if (n < 1 || n > max_matvec_cols()) throw std::runtime_error("x3: matvec batch out of range");
         const auto* d = static_cast<const X3Desc*>(m.aux);
-        if (!d || !window_f32_ok(*d)) throw std::runtime_error("x3: no f32-output window GEMV for this matrix");
-        run_window(*d, x, y, n, m.rows, s);
+        if (!d) throw std::runtime_error("x3: missing descriptor for matvec_f32");
+        if (window_f32_ok(*d)) {
+            run_window(*d, x, y, n, m.rows, s);
+            return;
+        }
+        Scratch& sc = scratch();
+        std::lock_guard<std::mutex> lock(sc.mtx);
+        ScratchStream on_stream(sc, s);
+        const size_t k = size_t(m.cols);
+        float* a = static_cast<float*>(grow(reinterpret_cast<void**>(&sc.a), sc.a_cap, size_t(n) * k * sizeof(float)));
+        half* had = static_cast<half*>(grow(reinterpret_cast<void**>(&sc.had), sc.had_cap, size_t(n) * k * sizeof(half)));
+        x3::x3_cast_h_f32(x, a, int(size_t(n) * k), s);
+        int off = 0;
+        for (const X3Part& p : d->parts) {
+            int* locks = nullptr;
+            const size_t lb = p.codec->ws_bytes(p.cols, p.rows);
+            if (lb) locks = static_cast<int*>(grow(reinterpret_cast<void**>(&sc.locks), sc.locks_cap, lb));
+            if (d->parts.size() == 1) {
+                p.codec->gemv(a, p.trellis, y, n, p.cols, p.rows, p.suh, had, p.svh, locks, s);
+                return;
+            }
+            float* c = static_cast<float*>(grow(reinterpret_cast<void**>(&sc.c), sc.c_cap, size_t(p.rows) * n * sizeof(float)));
+            p.codec->gemv(a, p.trellis, c, n, p.cols, p.rows, p.suh, had, p.svh, locks, s);
+            if (cudaMemcpy2DAsync(y + off, size_t(m.rows) * sizeof(float), c, size_t(p.rows) * sizeof(float),
+                                  size_t(p.rows) * sizeof(float), size_t(n), cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+                throw std::runtime_error("x3: matvec_f32 part copy failed");
+            off += p.rows;
+        }
     }
 
     // The engine wants [rows][cols] (cuBLAS OP_T, lda = cols): each part is reconstructed straight into its

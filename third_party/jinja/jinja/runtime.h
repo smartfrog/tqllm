@@ -663,6 +663,9 @@ struct spread_expression : public expression {
         chk_type<expression>(this->argument);
     }
     std::string type() const override { return "SpreadExpression"; }
+    value execute_impl(context &) override {
+        throw std::runtime_error("Cannot evaluate spread expression outside argument list");
+    }
     void visit(context & ctx) override {
         ctx.visitor(false, this, {
             {"argument", {argument.get()}}

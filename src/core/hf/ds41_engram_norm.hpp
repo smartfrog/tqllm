@@ -18,8 +18,7 @@ std::vector<int32_t> ds41_build_engram_token_map(const std::vector<std::string> 
 // Finds the first `count` prime numbers strictly greater than `base_vocab`.
 std::vector<uint64_t> ds41_engram_head_primes(uint64_t base_vocab, size_t count);
 
-// Generates `max_ngram_size` odd hash multipliers for `layer_id` matching NumPy PCG64(seed + 10007 * layer_id).
-std::vector<int64_t> ds41_engram_layer_multipliers(int layer_id, int max_ngram_size, int64_t compressed_vocab_size,
-                                                   uint64_t seed = 0);
+// Generates `max_ngram_size` odd hash multipliers for `layer_id` matching NumPy PCG64(10007 * layer_id).
+std::vector<uint64_t> ds41_engram_layer_multipliers(int layer_id, int max_ngram_size, int64_t compressed_vocab_size);
 
 }  // namespace tqllm

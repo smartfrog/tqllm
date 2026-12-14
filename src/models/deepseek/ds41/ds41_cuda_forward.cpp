@@ -562,17 +562,18 @@ void Ds41Cuda::partition_decode_slots(const std::vector<int> &slots, const std::
     }
 }
 
-void Ds41Cuda::project_decode_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
-                                      const int *slot_ids, int count, float limit, __nv_bfloat16 *out_b) {
+void Ds41Cuda::project_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
+                               const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b) {
     const int F = cfg.ff_exp, H = cfg.hidden;
-    if (g.fmt && (g.fmt->can_expert_matvec2(g, u, F) || (g.fmt == u.fmt && g.fmt->expert_kernel_id() >= 0))) {
-        g.fmt->expert_matvec2(g, u, xh, gate_b, up_b, F, slot_ids, 1, count, s());
+    if (g.fmt && g.fmt->can_expert_matvec2(g, u, F)) {
+        g.fmt->expert_matvec2(g, u, xh, gate_b, up_b, F, slot_ids, n, topk, s());
     } else {
-        g.fmt->expert_matvec(g, xh, gate_b, F, slot_ids, 1, count, false, s());
-        u.fmt->expert_matvec(u, xh, up_b, F, slot_ids, 1, count, false, s());
+        g.fmt->expert_matvec(g, xh, gate_b, F, slot_ids, n, topk, false, s());
+        u.fmt->expert_matvec(u, xh, up_b, F, slot_ids, n, topk, false, s());
     }
-    moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * F, limit, s());
-    d.fmt->expert_matvec(d, expert_act, out_b, H, slot_ids, 1, count, true, s());
+    const int elements = n * topk * F;
+    if (elements > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, elements, limit, s());
+    d.fmt->expert_matvec(d, expert_act, out_b, H, slot_ids, n, topk, true, s());
 }
 
 void Ds41Cuda::seed_route_trace(uint32_t pos) noexcept {
@@ -689,7 +690,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
             auto run_split = [&](int offset, int count) {
-                project_decode_experts(g, u, d, xh, expert_ids + offset, count, limit, decode_tmp_b);
+                project_experts(g, u, d, xh, expert_ids + offset, 1, count, limit, decode_tmp_b);
                 ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + offset, down_b, count, H, s());
             };
             run_split(0, n_hit);
@@ -703,7 +704,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
                                       cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
             if (n_miss > 0) bank->wait_misses();
             lap(Ds41Prof::load);
-            project_decode_experts(g, u, d, xh, expert_ids, K, limit, down_b);
+            project_experts(g, u, d, xh, expert_ids, 1, K, limit, down_b);
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             lap(Ds41Prof::expert);
         }
@@ -763,15 +764,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         bank->wait_misses();
         lap(Ds41Prof::load);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
-        if (g.fmt && g.fmt->can_expert_matvec2(g, u, F)) {
-            g.fmt->expert_matvec2(g, u, expert_input + size_t(first) * H, gate_b, up_b, F, wave_ids, count, K, s());
-        } else {
-            g.fmt->expert_matvec(g, expert_input + size_t(first) * H, gate_b, F, wave_ids, count, K, false, s());
-            u.fmt->expert_matvec(u, expert_input + size_t(first) * H, up_b, F, wave_ids, count, K, false, s());
-        }
-        const int elements = count * K * F;
-        if (elements > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, elements, limit, s());
-        d.fmt->expert_matvec(d, expert_act, down_b, H, wave_ids, count, K, true, s());
+        project_experts(g, u, d, expert_input + size_t(first) * H, wave_ids, count, K, limit, down_b);
         moe_common::moe_sum(down_b, route_weights + first * K, shared_output ? shared_output + size_t(first) * H : nullptr,
                             y + size_t(first) * H, K, H, s(), count);
         lap(Ds41Prof::expert);
