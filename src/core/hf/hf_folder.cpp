@@ -119,15 +119,39 @@ GgufTensor mxfp8(const SafeTensor & w, const SafeTensor & sc) {
 
 }  // namespace
 
-// read-only mappings of shard files, shared across all stacked expert tensors of one HfFolder
+// Read-only shard handles shared across stacked expert tensors and row tables of one HfFolder:
+// - `maps` / `at()` serves small random row/block gathers (q4_rows, q4_experts, nvfp4_experts, mxfp8_experts).
+// - `files` / `read_into()` serves multi-megabyte contiguous expert slices (X3 stack()) via positioned pread(),
+//   issuing large sequential NVMe I/O instead of faulting 4 KiB at a time under MADV_RANDOM mmap.
 struct HfFolder::ShardMaps {
-    std::mutex lock;  // the bank build's workers slice experts concurrently
+    std::mutex lock;  // protects `maps` / `files` tables only; concurrent read_at() runs outside the lock
     std::map<std::string, std::unique_ptr<tqllm::os::MappedFile>> maps;
+    std::map<std::string, std::shared_ptr<tqllm::os::ReadFile>> files;
+
     const char * at(const SafeTensor & t) {
         std::lock_guard<std::mutex> hold(lock);
         auto & m = maps[t.file];
         if (!m) { m = std::make_unique<tqllm::os::MappedFile>(t.file); m->advise_random(); }
         return m->data() + t.begin;
+    }
+
+    std::shared_ptr<tqllm::os::ReadFile> open(const std::string & path) {
+        std::lock_guard<std::mutex> hold(lock);
+        auto & f = files[path];
+        if (!f) {
+            auto opened = std::make_shared<tqllm::os::ReadFile>(path);
+            if (!opened->ok()) throw std::runtime_error("hf: cannot open " + path);
+            f = std::move(opened);
+        }
+        return f;
+    }
+
+    void read_into(const SafeTensor & t, char * dst) {
+        if (!t.bytes) return;
+        auto f = open(t.file);
+        const int64_t got = f->read_at(dst, size_t(t.bytes), t.begin);
+        if (got < 0 || uint64_t(got) != t.bytes)
+            throw std::runtime_error("hf: short read from " + t.file);
     }
 };
 
@@ -263,9 +287,9 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules) const {
         std::vector<char> out(size_t(s.bytes));
         size_t off = 0;
         std::memcpy(out.data() + off, &s.rec, sizeof s.rec); off += sizeof s.rec;
-        std::memcpy(out.data() + off, maps->at(s.tr), size_t(s.tr.bytes)); off += size_t(s.tr.bytes);
-        std::memcpy(out.data() + off, maps->at(s.suh), size_t(s.suh.bytes)); off += size_t(s.suh.bytes);
-        std::memcpy(out.data() + off, maps->at(s.svh), size_t(s.svh.bytes));
+        maps->read_into(s.tr, out.data() + off); off += size_t(s.tr.bytes);
+        maps->read_into(s.suh, out.data() + off); off += size_t(s.suh.bytes);
+        maps->read_into(s.svh, out.data() + off);
         return out;
     };
     const uint64_t total_bytes = t.bytes;
@@ -274,9 +298,9 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules) const {
         size_t off = 0;
         for (const X3SliceMeta & s : *slices) {
             std::memcpy(out.data() + off, &s.rec, sizeof s.rec); off += sizeof s.rec;
-            std::memcpy(out.data() + off, maps->at(s.tr), size_t(s.tr.bytes)); off += size_t(s.tr.bytes);
-            std::memcpy(out.data() + off, maps->at(s.suh), size_t(s.suh.bytes)); off += size_t(s.suh.bytes);
-            std::memcpy(out.data() + off, maps->at(s.svh), size_t(s.svh.bytes)); off += size_t(s.svh.bytes);
+            maps->read_into(s.tr, out.data() + off); off += size_t(s.tr.bytes);
+            maps->read_into(s.suh, out.data() + off); off += size_t(s.suh.bytes);
+            maps->read_into(s.svh, out.data() + off); off += size_t(s.svh.bytes);
         }
         return out;
     };
