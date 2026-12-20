@@ -58,6 +58,8 @@ void Ds41Cuda::set_sampling(float temperature, float top_p, int top_k, uint64_t 
     samp.top_k = top_k > 0 ? top_k : 0;
     samp.seed = seed;
     samp.presence = presence > 0.f ? presence : 0.f;
+    dspark_policy.set_sampled(samp.temperature > 0.f);
+    if (dspark) dspark->set_policy(dspark_policy);
 }
 
 void Ds41Cuda::set_penalties(float repeat, float frequency) {
@@ -162,7 +164,8 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     }
     first_logits_ready = false;
     prof.begin_request();
-    tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
+    tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr,
+                           engram.cache_hits(), engram.cache_misses());
     if (use_layer_major(ids.size())) {
         prefill_layer_major(ids.data(), int(pos), int(ids.size()));
     } else {
@@ -175,7 +178,8 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
         }
     }
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
-    tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
+    tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr,
+                         engram.cache_hits(), engram.cache_misses());
     if (route_trace.on) {
         route_trace.flush();
         route_trace.seed_pending = route_trace.on;
@@ -239,50 +243,6 @@ uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids,
         if (at && swa_points.find(at, win)) return at;
     }
     return 0;
-}
-
-uint32_t Ds41Cuda::compress_align() const {
-    uint32_t align = 1;
-    for (int r : cfg.compress_ratios)
-        if (r > 1) align = std::lcm(align, uint32_t(r));
-    return align;
-}
-
-// Rows [from, end) of every local layer between the device ring and a host point (at most one ring wrap). The host
-// layers sit at a fixed pitch, so a point clipped by a rewind still finds each layer.
-void Ds41Cuda::copy_swa_rows(char *point, uint32_t from, uint32_t end, bool to_host) {
-    const size_t pitch = size_t(Ds41SwaPoints::rows(cfg.sliding_window, compress_align())) * swa_row_bytes;
-    for (int l = 0; l < hi - lo; ++l) {
-        char *host = point + size_t(l) * pitch;
-        for (uint32_t at = from; at < end;) {
-            const uint32_t slot = at % uint32_t(ring_rows);
-            const uint32_t n = std::min(end - at, uint32_t(ring_rows) - slot);
-            void *dev = static_cast<char *>(swa.row_raw(l, true, 0)) + size_t(slot) * swa_row_bytes;
-            const size_t bytes = size_t(n) * swa_row_bytes;
-            ds41_check(to_host ? cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, s())
-                               : cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, s()), "copying SWA save point");
-            host += bytes;
-            at += n;
-        }
-    }
-    ds41_check(cudaStreamSynchronize(s()), "waiting for the SWA save point");
-}
-
-void Ds41Cuda::save_swa_point(uint32_t end) {
-    if (swa_point_rows.empty()) return;
-    const uint32_t rows = uint32_t(Ds41SwaPoints::rows(cfg.sliding_window, compress_align()));
-    const uint32_t from = std::max(swa_retained_from, end > rows ? end - rows : 0u);
-    if (from >= end) return;
-    copy_swa_rows(swa_point_rows[size_t(swa_points.add(from, end))].data(), from, end, /*to_host=*/true);
-}
-
-void Ds41Cuda::restore_swa_point(uint32_t resume) {
-    const uint32_t win = uint32_t(cfg.sliding_window);
-    if (Ds41SwaPoints::oldest_needed(resume, win) >= swa_retained_from) return;
-    const auto *p = swa_points.find(resume, win);
-    if (!p) throw std::logic_error("deepseek41: no save point for the reused prefix");
-    copy_swa_rows(swa_point_rows[size_t(p->slot)].data(), p->from, p->end, /*to_host=*/false);
-    swa_retained_from = p->from;
 }
 
 void Ds41Cuda::set_prompt_images(const std::vector<PromptImage> &ims) {
@@ -532,11 +492,13 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
     first_logits_ready = false;
     generation_limit = uint32_t(std::min<size_t>(limit, capacity - ids.size() + 1));
     prof.begin_request();
-    tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
+    tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr,
+                           engram.cache_hits(), engram.cache_misses());
 
     // From here a failure (including rank-local host/image/device allocation) can hit one rank only:
     // fail_prefill_setup() tears down the split link, marks split ranks unusable, and resets session state.
     try {
+        rebalance_host_tier_across_ranks();
         std::vector<ImageSpanKey> active_keys;
         active_keys.reserve(active_images.size());
         for (const auto &im : active_images)
@@ -668,7 +630,8 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     prefill_done = Clock::now();
     prefill_us = elapsed_us(done.start, prefill_done);
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
-    tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
+    tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr,
+                         engram.cache_hits(), engram.cache_misses());
     save_swa_point(full_total);  // after the first token went out, before decode overwrites the ring
     if (hook_error && defer_hook_error) deferred_hook_error = hook_error;
     else if (hook_error) std::rethrow_exception(hook_error);
@@ -751,13 +714,15 @@ bool Ds41Cuda::spec_advance() {
             const size_t cap_b = std::min(est, size_t(2) * max_layer_slot_bytes);
             if (cap_b >= max_layer_slot_bytes) drip_refill_quietly(cap_b);
         }
+        const bool want_dspark_confs = dspark_probe_log || tier_log.on;
+        const auto t_dspark_all0 = tier_log.on ? Clock::now() : Clock::time_point{};
         try {
             if (dspark) {
                 attempted_dspark = true;
-                const auto t_d0 = dspark_probe_log ? Clock::now() : Clock::time_point{};
+                const auto t_d0 = want_dspark_confs ? Clock::now() : Clock::time_point{};
                 draft = dspark->draft(pending_token, int(position), dspark_cap, head.mat,
-                                      dspark_probe_log ? &dspark_confs : nullptr);
-                if (dspark_probe_log) dspark_draft_ms = double(elapsed_us(t_d0, Clock::now())) * 1e-3;
+                                      want_dspark_confs ? &dspark_confs : nullptr);
+                if (want_dspark_confs) dspark_draft_ms = double(elapsed_us(t_d0, Clock::now())) * 1e-3;
             }
             if (tp && tp->world() > 1) {
                 std::array<int32_t, kDs41VerifyMax + 1> mine{};
@@ -777,6 +742,10 @@ bool Ds41Cuda::spec_advance() {
                     if (dt_us > 50.0)
                         last_dspark_draft_us = last_dspark_draft_us > 0.0 ? (0.75 * last_dspark_draft_us + 0.25 * dt_us) : dt_us;
                 }
+            }
+            if (tier_log.on) {
+                tier_log.dec.dspark_ms += dspark ? dspark_draft_ms
+                                                 : (double(elapsed_us(t_dspark_all0, Clock::now())) * 1e-3);
             }
         } catch (...) {
             valid = false;
@@ -798,6 +767,8 @@ bool Ds41Cuda::spec_advance() {
         validate(batch, position, size_t(n));
         first_logits_ready = false;
         const uint32_t start_pos = position;
+        const auto *ht_dec = host_tier_enabled_in_bank ? host_tier.get() : nullptr;
+        const uint64_t disk_before = ht_dec ? (ht_dec->stats().loads + ht_dec->stats().stream_reads) : 0u;
         const auto t_ver0 = (dspark_probe_log && dspark) ? Clock::now() : Clock::time_point{};
         if (!prof.on) {
             forward_verify(batch, int(start_pos), n, next_out, /*client=*/true);
@@ -806,12 +777,17 @@ bool Ds41Cuda::spec_advance() {
             forward_verify(batch, int(start_pos), n, next_out, /*client=*/true);
             prof.end_chunk(tp ? tp->rank() : 0, -1, int(start_pos), n, cache_stats(), bank ? bank->host_tier() : nullptr);
         }
+        if (ht_dec) {
+            const uint64_t disk_after = ht_dec->stats().loads + ht_dec->stats().stream_reads;
+            if (disk_after > disk_before) host_tier_rebal.decode_disk_misses += (disk_after - disk_before);
+        }
         int accepted = 0;
         while (accepted < d && next_out[accepted] == draft[size_t(accepted)]) {
             if (!ignore_eos && draft[size_t(accepted)] == eos()) break;
             ++accepted;
         }
         commit_verify(1 + accepted);
+        if (used_dspark && dspark && tier_log.on) tier_log.dec.note_dspark(dspark_confs, d, accepted);
         if (used_dspark && dspark_probe_log && dspark) {
             const double verify_ms = double(elapsed_us(t_ver0, Clock::now())) * 1e-3;
             std::fprintf(stderr, "ds41_dspark_probe pos=%u acc=%d/%d draft_ms=%.2f ver_ms=%.1f match=",
@@ -850,6 +826,8 @@ bool Ds41Cuda::spec_advance() {
     validate(&pending_token, position, 1);
     first_logits_ready = false;
     ++spec_steps;
+    const auto *ht_dec = host_tier_enabled_in_bank ? host_tier.get() : nullptr;
+    const uint64_t disk_before = ht_dec ? (ht_dec->stats().loads + ht_dec->stats().stream_reads) : 0u;
     const auto t_pl0 = (dspark_probe_log && dspark) ? Clock::now() : Clock::time_point{};
     if (!prof.on) {
         pending_token = forward(&pending_token, int(position), 1, true, nullptr, false, /*need_logits_on_rank0=*/false,
@@ -860,6 +838,11 @@ bool Ds41Cuda::spec_advance() {
                                 /*client=*/true);
         prof.end_chunk(tp ? tp->rank() : 0, -1, int(position) - 1, 1, cache_stats(), bank ? bank->host_tier() : nullptr);
     }
+    if (ht_dec) {
+        const uint64_t disk_after = ht_dec->stats().loads + ht_dec->stats().stream_reads;
+        if (disk_after > disk_before) host_tier_rebal.decode_disk_misses += (disk_after - disk_before);
+    }
+    if (attempted_dspark && dspark && tier_log.on) tier_log.dec.note_dspark(dspark_confs, 0, 0);
     if (attempted_dspark && dspark_probe_log && dspark) {
         const double plain_ms = double(elapsed_us(t_pl0, Clock::now())) * 1e-3;
         std::fprintf(stderr, "ds41_dspark_probe pos=%u acc=0/0 draft_ms=%.2f plain_ms=%.1f match=-",
@@ -888,7 +871,8 @@ std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
         stats[4] = prefill_us;
     }
     if (route_trace.on) route_trace.flush();
-    tier_log.end_request(tp ? tp->rank() : 0, spec_steps, generated.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
+    tier_log.end_request(tp ? tp->rank() : 0, spec_steps, generated.size(), cache_stats(),
+                         bank ? bank->host_tier() : nullptr, engram.cache_hits(), engram.cache_misses());
     return std::move(generated);
 }
 
@@ -1319,6 +1303,14 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         else disk_u.push_back(u);
     }
 
+    const bool dec_prof = tier_log.on && !is_prefill_chunk;
+    if (dec_prof) {
+        tier_log.dec.exps_vram += uint64_t(hit_uniq.size());
+        tier_log.dec.exps_disk += uint64_t(disk_u.size());
+        for (size_t u : ram_u) tier_log.dec.note_nt(int(asgs_of_u[u].size()));
+        for (size_t u : disk_u) tier_log.dec.note_nt(int(asgs_of_u[u].size()));
+    }
+
     auto & ram_asgs = sc.ram_asgs; ram_asgs.clear();
     auto & miss_asgs = sc.miss_asgs; miss_asgs.clear();
     int n_cpu_out = 0;
@@ -1347,6 +1339,10 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         } else {
             cpu_ram_u = ram_u;
         }
+        if (dec_prof) {
+            tier_log.dec.exps_ram_scr += uint64_t(gpu_scr_u.size());
+            tier_log.dec.exps_ram_cpu += uint64_t(cpu_ram_u.size());
+        }
         launch_gpu_scratch_waves(gpu_scr_u);
         for (size_t u : cpu_ram_u) {
             const int id = cpu_uniq_ids[u];
@@ -1368,12 +1364,15 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         x_converted = true;
     };
     if (!ram_asgs.empty()) {
+        const auto t_ram0 = dec_prof ? Clock::now() : Clock::time_point{};
         ensure_x_f32();
         cpu_exec->run(layer_cpu_desc[size_t(local_layer)], cpu_x_f32.data(), n,
                       ram_asgs.data(), int(ram_asgs.size()), pinned_cpu_out);
+        if (dec_prof) tier_log.dec.cpu_ram_ms += Ds41Prof::ms_between(t_ram0, Clock::now());
     }
 
     const auto *ht = bank->host_tier();
+    double disk_exec_local_ms = 0.0;
     auto execute_disk_batch = [&](const std::vector<size_t> &batch_u) {
         if (batch_u.empty()) return;
         std::vector<size_t> disk_pinned_u, disk_cpu_only_u;
@@ -1417,14 +1416,17 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
             }
         }
         if (!miss_asgs.empty()) {
+            const auto t_de0 = dec_prof ? Clock::now() : Clock::time_point{};
             ensure_x_f32();
             cpu_exec->run(layer_cpu_desc[size_t(local_layer)], cpu_x_f32.data(), n,
                           miss_asgs.data(), int(miss_asgs.size()), pinned_cpu_out);
+            if (dec_prof) disk_exec_local_ms += Ds41Prof::ms_between(t_de0, Clock::now());
         }
     };
 
     // Stream completed NVMe disk misses one arrival batch at a time so CPU/GPU execution of expert i
     // overlaps with ReadPool reading experts i+1..k in the background.
+    const auto t_disk0 = (dec_prof && !disk_u.empty()) ? Clock::now() : Clock::time_point{};
     auto & disk_handled = sc.disk_handled;
     disk_handled.assign(n_uniq, 0);
     if (fetch.async_active && fetch.miss_pos.size() > 1) {
@@ -1453,6 +1455,11 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         rem_disk_u.push_back(u);
     }
     execute_disk_batch(rem_disk_u);
+    if (dec_prof && !disk_u.empty()) {
+        const double disk_tot_ms = Ds41Prof::ms_between(t_disk0, Clock::now());
+        tier_log.dec.disk_exec_ms += disk_exec_local_ms;
+        tier_log.dec.disk_wait_ms += std::max(0.0, disk_tot_ms - disk_exec_local_ms);
+    }
     bank->release_host_tier_pins();
     fetch_guard.c = nullptr;
     if (prof.on) {
@@ -1555,6 +1562,7 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
     auto uniq = req_ids;
     std::sort(uniq.begin(), uniq.end());
     const int n_unique = int(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
+    if (tier_log.on) tier_log.dec.exps_vram += uint64_t(n_unique);
     const int tier_cap = host_tier_layer_max_miss(local_layer);
     const int wave_slots = tier_cap > 0 ? std::min(bank->slots(local_layer), tier_cap) : bank->slots(local_layer);
 
@@ -1712,6 +1720,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
             synchronize_blocking("waiting for incoming verify peer relay");
             const double dt_us = std::chrono::duration<double, std::micro>(Clock::now() - t_wait0).count();
             if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+            if (tier_log.on) tier_log.dec.relay_ms += dt_us * 1e-3;
             lap(Ds41Prof::relay_wait);
         }
         const std::vector<int64_t> hashes = advance_engram_hashes(ids, n);
@@ -1757,8 +1766,10 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
                 const int eidx = cfg.engram_index(l);
                 const size_t engram_w = size_t(cols) * size_t(cfg.engram_head_dim);
                 float *ebuf = pinned_engram + size_t(eidx) * engram_pin_toks() * engram_w;
+                const auto t_eng0 = tier_log.on ? Clock::now() : Clock::time_point{};
                 if (async_engram) engram_prefetch->wait(eidx);
                 else engram.gather_f32(hashes.data() + size_t(eidx) * count, size_t(count), ebuf, reference_quant);
+                if (tier_log.on) tier_log.dec.engram_ms += Ds41Prof::ms_between(t_eng0, Clock::now());
                 ds41_check(cudaMemcpyAsync(engram_input, ebuf, size_t(n) * engram_w * sizeof(float),
                                           cudaMemcpyHostToDevice, s()), "uploading verify Engram rows");
                 project(w.engram.mat, engram_input, engram_output, n);
@@ -1857,6 +1868,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
         if (hi < cfg.n_layer) {
             const double dt_us = std::chrono::duration<double, std::micro>(Clock::now() - t_post_relay).count();
             if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+            if (tier_log.on) tier_log.dec.relay_ms += dt_us * 1e-3;
         }
         if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
         for (int t = 0; t < n; ++t) next_out[t] = uint32_t(next_tokens_host[t]);

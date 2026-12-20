@@ -1,4 +1,5 @@
 // Pure CPU tests for DeepSeek-V4.1 VRAM budget, bank borrowing, and hot-preserving prefill lot planning.
+#include "dense_int8_plan.hpp"
 #include "ds41_plan.hpp"
 #include "ds41_swa_points.hpp"
 #include "expert_heat_policy.hpp"
@@ -721,6 +722,15 @@ void test_adaptive_heat_policy() {
     check(tp0.reserve_bytes == 5 * GiB && tp0.want_bytes == 46 * GiB && tp1.want_bytes == 30 * GiB + 512 * MiB &&
           tp0.elastic_chunks == 92 && tp1.elastic_chunks == 61 && tp0.vram_overhead == 46 * 4 * MiB,
           "2-GPU host tier splits usable RAM proportionally into 512 MiB elastic chunks with VRAM overhead");
+    // 9a1. Custom 2 MiB/GiB THP page-table overhead & 3 GiB reserve for large direct-I/O Linux hosts:
+    {
+        const auto thp = ds41_plan_host_tier(116 * GiB, 125 * GiB, 110 * GiB, 184 * GiB, 2, 2, 2 * GiB,
+                                             {}, false, 60.0, 100.0, 512 * MiB, true, true,
+                                             2 * MiB, 3 * GiB, 3 * GiB, 88u, false);
+        check(thp.reserve_bytes == 3 * GiB && thp.want_bytes > 0 &&
+                  thp.vram_overhead == ((thp.want_bytes + GiB - 1) / GiB) * (2 * MiB),
+              "2 MiB THP page-table overhead & 3 GiB reserve scale HostTier VRAM overhead and RAM budget cleanly");
+    }
     // 9a2. Deficit-weighted 2-GPU HostTier share (rank_experts - rank_vram) shifts host RAM fairly
     // toward the heavier rank without starving the lighter rank past 100%:
     const auto tpw0 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 56 * GiB, 114 * GiB, 2, 2, 2 * GiB, {}, false, 45.0, 100.0);
@@ -1779,87 +1789,130 @@ void test_super_prefill_dspark_and_subwin() {
 void test_gb10_unified_memory_and_prefix_rules() {
     constexpr size_t MiB = size_t(1) << 20;
     constexpr size_t GiB = size_t(1) << 30;
-
-    // 1. SWA ring prefix-cache rewind slack for multi-turn stripped-<think> histories:
-    check(tqllm::ds41_swa_ring_rows(8192, 512, 64, /*prompt_reuse=*/true) == 512 + 1024 &&
-          tqllm::ds41_swa_ring_rows(131072, 512, 64, /*prompt_reuse=*/false) == 512 + 1024,
+    check(tqllm::ds41_swa_ring_rows(8192, 512, 64, true) == 1536 &&
+          tqllm::ds41_swa_ring_rows(131072, 512, 64, false) == 1536,
           "small context or disabled prompt_reuse keeps 1024-token SWA slack");
-    check(tqllm::ds41_swa_ring_rows(16384, 512, 64, /*prompt_reuse=*/true) == 512 + 4096 &&
-          tqllm::ds41_swa_ring_rows(65536, 512, 64, /*prompt_reuse=*/true) == 512 + 8192 &&
-          tqllm::ds41_swa_ring_rows(131072, 512, 64, /*prompt_reuse=*/true) == 512 + 8192,
-          ">=16K prompt_reuse scales SWA rewind slack up to 8192 tokens for stripped <think> blocks");
-    check(tqllm::ds41_swa_ring_rows(256, 512, 64, /*prompt_reuse=*/true) == 256,
-          "swa_ring_rows never exceeds total context capacity");
-
-    // 2. Unified-memory (GB10 integrated) safe free-RAM floor vs discrete PCIe floor:
-    check(tqllm::ds41_effective_keep_free(0, /*integrated=*/false, 100 * GiB, 512 * MiB) == tqllm::kDs41MinDecodeReserve,
-          "discrete GPU keeps 384 MiB minimum decode reserve");
-    check(tqllm::ds41_effective_keep_free(0, /*integrated=*/true, 64 * MiB, 512 * MiB) == tqllm::kDs41MinDecodeReserve,
-          "synthetic <=1 GiB fixture on integrated GPU keeps 384 MiB reserve");
-    check(tqllm::ds41_effective_keep_free(768 * MiB, /*integrated=*/true, 102 * GiB, 512 * MiB) ==
-              12 * GiB + 512 * MiB,
-          "GB10 unified memory auto-reserves 12 GiB + Engram cache when -fitt is default 768 MiB");
-    check(tqllm::ds41_effective_keep_free(24 * GiB, /*integrated=*/true, 102 * GiB, 512 * MiB) == 24 * GiB,
-          "explicit larger -fitt (e.g. 24 GiB) wins over integrated floor");
-
-    // 3. Direct-I/O page-cache bypass decision when no HostExpertTier is active:
-    check(!tqllm::ds41_should_bypass_loader_page_cache(true, true, 64 * MiB, 128 * MiB, 121 * GiB),
-          "tiny <=1 GiB synthetic fixtures skip direct-I/O page-cache bypass");
-    check(tqllm::ds41_should_bypass_loader_page_cache(true, true, 102 * GiB, 223 * GiB, 121 * GiB) &&
-          tqllm::ds41_should_bypass_loader_page_cache(true, false, 40 * GiB, 45 * GiB, 121 * GiB),
-          "unified-memory GPUs bypass OS page cache on >1 GiB models to prevent double-buffering and swap");
-    check(tqllm::ds41_should_bypass_loader_page_cache(false, true, 102 * GiB, 223 * GiB, 125 * GiB) &&
+    check(tqllm::ds41_swa_ring_rows(16384, 512, 64, true) == 4608 &&
+          tqllm::ds41_swa_ring_rows(65536, 512, 64, true) == 8704 &&
+          tqllm::ds41_swa_ring_rows(131072, 512, 64, true) == 8704 &&
+          tqllm::ds41_swa_ring_rows(256, 512, 64, true) == 256,
+          ">=16K prompt_reuse scales SWA rewind slack up to 8192 tokens and caps at ctx");
+    check(tqllm::ds41_effective_keep_free(0, false, 100 * GiB, 512 * MiB) == tqllm::kDs41MinDecodeReserve &&
+          tqllm::ds41_effective_keep_free(0, true, 64 * MiB, 512 * MiB) == tqllm::kDs41MinDecodeReserve &&
+          tqllm::ds41_effective_keep_free(768 * MiB, true, 102 * GiB, 512 * MiB) == 12 * GiB + 512 * MiB &&
+          tqllm::ds41_effective_keep_free(24 * GiB, true, 102 * GiB, 512 * MiB) == 24 * GiB,
+          "effective_keep_free enforces discrete/integrated reserves");
+    check(!tqllm::ds41_should_bypass_loader_page_cache(true, true, 64 * MiB, 128 * MiB, 121 * GiB) &&
+          tqllm::ds41_should_bypass_loader_page_cache(true, true, 102 * GiB, 223 * GiB, 121 * GiB) &&
+          tqllm::ds41_should_bypass_loader_page_cache(true, false, 40 * GiB, 45 * GiB, 121 * GiB) &&
+          tqllm::ds41_should_bypass_loader_page_cache(false, true, 102 * GiB, 223 * GiB, 125 * GiB) &&
           !tqllm::ds41_should_bypass_loader_page_cache(false, true, 40 * GiB, 45 * GiB, 125 * GiB) &&
           !tqllm::ds41_should_bypass_loader_page_cache(false, false, 102 * GiB, 223 * GiB, 125 * GiB),
-          "discrete GPUs without HostTier bypass page cache only when partial banks stream a model exceeding RAM");
-
-    // 4. High-residency SuffixCopy (>= 75% expert slots resident in GPU memory):
-    check(tqllm::ds41_is_high_residency_bank(318, 384) &&
-          tqllm::ds41_is_high_residency_bank(288, 384) &&
-          !tqllm::ds41_is_high_residency_bank(287, 384) &&
-          !tqllm::ds41_is_high_residency_bank(46, 384),
-          "high-residency threshold activates at >=75% resident slots (e.g. GB10 318/384)");
-    check(tqllm::ds41_suffix_draft_budget(2, 1, 6, 6, 0, /*high_residency=*/false) == 0 &&
-          tqllm::ds41_suffix_draft_budget(3, 2, 6, 6, 0, /*high_residency=*/false) == 0,
-          "low-residency banks still reject 2-3 token matches");
-    check(tqllm::ds41_suffix_draft_budget(2, 1, 6, 6, 0, /*high_residency=*/true) == 2 &&
-          tqllm::ds41_suffix_draft_budget(2, 3, 6, 6, 0, /*high_residency=*/true) == 4 &&
-          tqllm::ds41_suffix_draft_budget(3, 1, 6, 6, 0, /*high_residency=*/true) == 3 &&
-          tqllm::ds41_suffix_draft_budget(3, 2, 6, 6, 0, /*high_residency=*/true) == 5 &&
-          tqllm::ds41_suffix_draft_budget(2, 2, 0, 6, 0, /*high_residency=*/true) == 0 &&
-          tqllm::ds41_suffix_draft_budget(3, 2, 6, 6, 2, /*high_residency=*/true) == 0 &&
-          tqllm::ds41_suffix_draft_budget(1, 5, 6, 6, 0, /*high_residency=*/true) == 0,
+          "direct-I/O page-cache bypass matches unified/oversized rules");
+    check(tqllm::ds41_is_high_residency_bank(318, 384) && tqllm::ds41_is_high_residency_bank(288, 384) &&
+          !tqllm::ds41_is_high_residency_bank(287, 384) && !tqllm::ds41_is_high_residency_bank(46, 384),
+          "high-residency threshold activates at >=75% resident slots");
+    check(tqllm::ds41_suffix_draft_budget(2, 1, 6, 6, 0, false) == 0 &&
+          tqllm::ds41_suffix_draft_budget(3, 2, 6, 6, 0, false) == 0 &&
+          tqllm::ds41_suffix_draft_budget(2, 1, 6, 6, 0, true) == 2 &&
+          tqllm::ds41_suffix_draft_budget(2, 3, 6, 6, 0, true) == 4 &&
+          tqllm::ds41_suffix_draft_budget(3, 1, 6, 6, 0, true) == 3 &&
+          tqllm::ds41_suffix_draft_budget(3, 2, 6, 6, 0, true) == 5 &&
+          tqllm::ds41_suffix_draft_budget(2, 2, 0, 6, 0, true) == 0 &&
+          tqllm::ds41_suffix_draft_budget(3, 2, 6, 6, 2, true) == 0 &&
+          tqllm::ds41_suffix_draft_budget(1, 5, 6, 6, 0, true) == 0,
           "high-residency SuffixCopy drafts unanimous 2-3 token matches and backs off after 2 rejects");
-
-    // 5. Super-prefill eligibility when balanced win_cap < 4096 on non-multiple-of-4096 prompts (10812, 14836, 28197),
-    //    as well as tail-absorbed 9031 (win_cap = 4516):
     for (int tok : {10812, 14836, 28197}) {
         const int wcap = tqllm::ds41_balanced_prefill_window(tok, 4096, 64);
         check(wcap < 4096 && tqllm::ds41_super_prefill_eligible(tok, wcap, 4096),
-              "balanced non-multiple-of-4096 long prompts remain eligible for super_prefill when pf_window >= 4096");
+              "balanced non-multiple-of-4096 long prompts remain eligible for super_prefill");
     }
-    {
-        const int w9k = tqllm::ds41_balanced_prefill_window(9031, 4096, 64);
-        check(w9k == 4516 && tqllm::ds41_super_prefill_eligible(9031, w9k, 4096),
-              "tail-absorbed 9031-token prompt (win_cap=4516) is eligible for 1-pass super_prefill");
-    }
-    check(!tqllm::ds41_super_prefill_eligible(4096, 4096, 4096) &&
+    const int w9k = tqllm::ds41_balanced_prefill_window(9031, 4096, 64);
+    check(w9k == 4516 && tqllm::ds41_super_prefill_eligible(9031, w9k, 4096) &&
+          !tqllm::ds41_super_prefill_eligible(4096, 4096, 4096) &&
           !tqllm::ds41_super_prefill_eligible(270, 128, 128),
-          "single-window prompts and small test pf_window (< 4096) stay on standard window path");
+          "super_prefill eligibility handles tail-absorbed 9031 and single-window boundaries");
 }
 
 void test_lent_bank_refill_headroom() {
-    using tqllm::can_refill_lent_bank;
-    using tqllm::kDs41BorrowSpare;
     constexpr size_t MiB = size_t(1) << 20;
-    const size_t slot_b = 13 * MiB;
-    const int slots = 66;  // ~858 MiB bank
+    check(!tqllm::can_refill_lent_bank(950 * MiB, 13 * MiB, 66, tqllm::kDs41BorrowSpare) &&
+          tqllm::can_refill_lent_bank(1250 * MiB, 13 * MiB, 66, tqllm::kDs41BorrowSpare),
+          "can_refill_lent_bank defers 858 MiB bank under 950 MiB and allows at 1250 MiB");
+}
 
-    // DS41 uses shared can_refill_lent_bank() with kDs41BorrowSpare (256 MiB).
-    check(!can_refill_lent_bank(950 * MiB, slot_b, slots, kDs41BorrowSpare),
-          "can_refill_lent_bank defers 858 MiB bank when only 950 MiB is free");
-    check(can_refill_lent_bank(1250 * MiB, slot_b, slots, kDs41BorrowSpare),
-          "can_refill_lent_bank allows 858 MiB bank once 300 MiB of vision buffers are freed");
+void test_shared_dense_int8_plan() {
+    check(!tqllm::dense_i8_enabled(-1, false, true) && !tqllm::dense_i8_enabled(1, false, true) &&
+          !tqllm::dense_i8_enabled(0, true, true) && tqllm::dense_i8_enabled(1, true, false) &&
+          tqllm::dense_i8_enabled(-1, true, true) && !tqllm::dense_i8_enabled(-1, true, false),
+          "dense_i8_enabled honors hardware support, explicit override, and auto default");
+    check(tqllm::dense_i8_path(32768, 1280, 0, true) == tqllm::DenseI8Path::Direct &&
+          tqllm::dense_i8_path(5120, 8192, 0, true) == tqllm::DenseI8Path::Direct &&
+          tqllm::dense_i8_path(2304, 5120, 0, true) == tqllm::DenseI8Path::Direct &&
+          tqllm::dense_i8_path(5120, 2304, 0, true) == tqllm::DenseI8Path::Direct &&
+          tqllm::dense_i8_path(5120, 5120, 16, false) == tqllm::DenseI8Path::Slab &&
+          tqllm::dense_i8_path(384, 5120, 0, false) == tqllm::DenseI8Path::None &&
+          tqllm::dense_i8_path(128, 64, 0, true) == tqllm::DenseI8Path::None &&
+          tqllm::dense_i8_min_tokens(false) == 64 && tqllm::dense_i8_min_tokens(true) == 128 &&
+          tqllm::dense_i8_slab_rows(5120, 5120, 16, size_t(4) << 20) == 816,
+          "dense_i8_path, min_tokens, and slab_rows match DS41/K-quant shapes");
+}
+
+void test_round5_compact_prefill_and_rebalance() {
+    constexpr size_t MiB = size_t(1) << 20;
+    check(tqllm::ds41_prefill_batch_cap(900, 6, true, false) == 1024 &&
+          tqllm::ds41_prefill_batch_cap(2311, 6, true, false) == 1024 &&
+          tqllm::ds41_prefill_batch_cap(100, 6, true, false) == 600 &&
+          tqllm::ds41_prefill_batch_cap(4096, 6, true, false) == 2944 &&
+          tqllm::ds41_prefill_batch_cap(900, 6, true, true) == 4096 &&
+          tqllm::ds41_prefill_batch_cap(900, 6, false, false) == 4096,
+          "ds41_prefill_batch_cap compacts non-MMQ partial windows and preserves MMQ/full-VRAM");
+    {
+        tqllm::DsparkSpecPolicy p_cpu(true, -1.0f, false, true);
+        const float c_mid[4] = {0.60f, 0.72f, 0.85f, 0.90f};
+        check(p_cpu.is_auto() && p_cpu.cpu_lane() && !p_cpu.sampled() &&
+              std::fabs(p_cpu.slot0_threshold() - 0.55f) < 1e-6f &&
+              std::fabs(p_cpu.active_threshold() - 0.42f) < 1e-6f &&
+              !p_cpu.admit_slot0(0.54f, 4) && p_cpu.admit_slot0(0.55f, 4) &&
+              p_cpu.choose_depth(c_mid, 4) == 2,
+              "CPU-lane greedy DSpark policy uses 0.55/0.42");
+        p_cpu.set_sampled(true);
+        const float c_samp[4] = {0.72f, 0.80f, 0.85f, 0.90f};
+        check(p_cpu.sampled() && std::fabs(p_cpu.slot0_threshold() - 0.68f) < 1e-6f &&
+              std::fabs(p_cpu.active_threshold() - 0.54f) < 1e-6f &&
+              !p_cpu.admit_slot0(0.67f, 4) && p_cpu.admit_slot0(0.68f, 4) &&
+              p_cpu.choose_depth(c_samp, 4) == 2,
+              "sampled DSpark policy uses 0.68/0.54");
+        std::vector<std::vector<int>> buckets(64);
+        std::vector<uint8_t> res(64, 0), tier(64, 0);
+        for (int e = 0; e < 32; ++e) { tier[size_t(e)] = 1; buckets[size_t(e)].assign(24, e); }
+        for (int e = 32; e < 64; ++e) buckets[size_t(e)].assign(24, e);
+        const tqllm::HostTierCpuTiming fast_cpu{0.32, 0.08, 4};
+        check(!tqllm::ds41_select_prefill_cpu_experts(buckets, res, tier, 13000000u, 16, 13.4, 4.0, 0, 4096, &fast_cpu).empty(),
+              "ds41_select_prefill_cpu_experts(max_tok=0) selects >16-tok RAM hits by makespan");
+    }
+    check(tqllm::ds41_borrow_spare_bytes(0) == tqllm::kDs41BorrowSpareScratch &&
+          tqllm::ds41_borrow_spare_bytes(1) == tqllm::kDs41BorrowSpare,
+          "ds41_borrow_spare_bytes halves spare floor only when transient scratch eliminates temp bank");
+    tqllm::Ds41WorkShape ds{};
+    ds.hidden = 5120; ds.hc_mult = 4; ds.ff_exp = 2304; ds.top_k = 6; ds.n_experts = 384;
+    ds.head_dim = 512; ds.n_heads = 64; ds.q_lora_rank = 1280; ds.o_groups = 8; ds.o_lora_rank = 1024;
+    ds.indexer_heads = 32; ds.indexer_top_k = 512; ds.block_stride = 1024; ds.max_slots = 76; ds.chunk = 64;
+    const size_t full_903 = tqllm::ds41_prefill_work_bytes(ds, 903, 24 * MiB, 11 * MiB);
+    const size_t compact_903 = tqllm::ds41_prefill_work_bytes(ds, 903, 0, 0, 1024);
+    check(compact_903 + tqllm::ds41_borrow_spare_bytes(0) <= 409 * MiB && full_903 - compact_903 > 120 * MiB,
+          "compact non-MMQ w=903 fits inside 409 MiB free VRAM and saves >120 MiB");
+    check(tqllm::host_tier_rebalance_meta_chunks(135, 24u * 384u, 42, 2, 2) == 202 &&
+          tqllm::host_tier_rebalance_meta_chunks(135, 24u * 384u, 42, 1, 1) == 135,
+          "rebalance metadata headroom grows +50% on 2-GPU split and stays exact on 1-GPU");
+    const uint64_t C = 512 * MiB;
+    const std::vector<tqllm::Ds41RebalanceRank> ranks = {
+        {129, 202, 24, 1500, C, 409 * MiB, 256 * MiB},
+        {82, 129, 16, 500, C, 451 * MiB, 256 * MiB},
+    };
+    const auto d = tqllm::ds41_plan_host_tier_rebalance(ranks, tqllm::ds41_rebalance_max_shift(0));
+    check(d.size() == 2 && d[0] > 0 && d[1] == -d[0] && d[0] <= 12,
+          "ds41 cross-rank rebalance transfers chunks from cold rank 1 to miss-heavy rank 0");
 }
 }  // namespace
 
@@ -1878,6 +1931,8 @@ int main() {
     test_super_prefill_dspark_and_subwin();
     test_gb10_unified_memory_and_prefix_rules();
     test_lent_bank_refill_headroom();
+    test_shared_dense_int8_plan();
+    test_round5_compact_prefill_and_rebalance();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;

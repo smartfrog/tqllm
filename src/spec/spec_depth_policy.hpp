@@ -144,9 +144,13 @@ private:
 //   and gates tail slots k >= 1 on the cumulative prefix survival product S(k) = prod_{j <= k} conf[j] >= cum_threshold,
 //   keeping strong multi-slot streaks (e.g. 0.75 * 0.78 = 0.585) while pruning low-survival deep tails (0.68^3 = 0.31)
 //   and remaining 100% deterministic across repeated requests (no wall-clock or cross-request drift).
-//   - Partial-VRAM (`partial_vram == true, fast_host_tier == false`): slot 0 >= 0.65, tail cumulative survival >= 0.48.
-//   - HostTier Co-Exec (`partial_vram == true, fast_host_tier == true`): slot 0 >= 0.50, tail cumulative survival >= 0.34
+//   - Partial-VRAM (`partial_vram == true, fast_host_tier == false, cpu_lane == false`): slot 0 >= 0.65, cum >= 0.48.
+//   - HostTier Co-Exec (`partial_vram == true, fast_host_tier == true`): slot 0 >= 0.50, cum >= 0.34
 //     (disjoint VRAM+HostTier >= 85% + calibrated CPU lane + deduplicated GPU verify matvec eliminate disk-bound verify penalty).
+//   - Partial-RAM CPU-lane (`partial_vram == true, fast_host_tier == false, cpu_lane == true`):
+//     - Greedy (`sampled == false`): slot 0 >= 0.55, cum >= 0.42.
+//     - Sampled (`sampled == true`, `temperature > 0`): slot 0 >= 0.68, cum >= 0.54 (corrects for DSpark's greedy
+//       confidence head overconfidence under stochastic sampling).
 //   - Full-VRAM (`partial_vram == false`): slot 0 >= 0.25, tail cumulative survival >= 0.15.
 // - Supports pre-LM-head early-exit on slot 0 (`admit_slot0`) to skip target LM head + Markov projections.
 // - Explicit threshold override (`explicit_conf >= 0`) preserves per-slot marginal cutoff (`conf[k] >= explicit_conf`).
@@ -156,31 +160,45 @@ public:
     static constexpr float kAutoCumPartial = 0.48f;
     static constexpr float kAutoSlot0HostTier = 0.50f;
     static constexpr float kAutoCumHostTier = 0.34f;
+    static constexpr float kAutoSlot0CpuLane = 0.55f;
+    static constexpr float kAutoCumCpuLane = 0.42f;
+    static constexpr float kAutoSlot0Sampled = 0.68f;
+    static constexpr float kAutoCumSampled = 0.54f;
     static constexpr float kAutoSlot0Full = 0.25f;
     static constexpr float kAutoCumFull = 0.15f;
 
-    explicit DsparkSpecPolicy(bool partial_vram = true, float explicit_conf = -1.0f, bool fast_host_tier = false) {
-        configure(partial_vram, explicit_conf, fast_host_tier);
+    explicit DsparkSpecPolicy(bool partial_vram = true, float explicit_conf = -1.0f,
+                              bool fast_host_tier = false, bool cpu_lane = false) {
+        configure(partial_vram, explicit_conf, fast_host_tier, cpu_lane);
     }
 
-    void configure(bool partial_vram, float explicit_conf, bool fast_host_tier = false) {
+    void configure(bool partial_vram, float explicit_conf,
+                   bool fast_host_tier = false, bool cpu_lane = false) {
         partial_ = partial_vram;
         fast_host_tier_ = partial_vram && fast_host_tier;
+        cpu_lane_ = partial_vram && cpu_lane;
         explicit_conf_ = (std::isfinite(explicit_conf) && explicit_conf >= 0.0f) ? explicit_conf : -1.0f;
     }
 
+    void set_sampled(bool sampled) noexcept { sampled_ = sampled; }
+    bool sampled() const noexcept { return sampled_; }
     bool is_auto() const { return explicit_conf_ < 0.0f; }
     bool is_fast_host_tier() const { return fast_host_tier_; }
+    bool cpu_lane() const { return cpu_lane_; }
     bool needs_confidence() const { return slot0_threshold() > 0.0f || active_threshold() > 0.0f; }
     float slot0_threshold() const {
         if (explicit_conf_ >= 0.0f) return explicit_conf_;
         if (!partial_) return kAutoSlot0Full;
-        return fast_host_tier_ ? kAutoSlot0HostTier : kAutoSlot0Partial;
+        if (sampled_) return kAutoSlot0Sampled;
+        if (fast_host_tier_) return kAutoSlot0HostTier;
+        return cpu_lane_ ? kAutoSlot0CpuLane : kAutoSlot0Partial;
     }
     float active_threshold() const {
         if (explicit_conf_ >= 0.0f) return explicit_conf_;
         if (!partial_) return kAutoCumFull;
-        return fast_host_tier_ ? kAutoCumHostTier : kAutoCumPartial;
+        if (sampled_) return kAutoCumSampled;
+        if (fast_host_tier_) return kAutoCumHostTier;
+        return cpu_lane_ ? kAutoCumCpuLane : kAutoCumPartial;
     }
 
     // Pre-LM-head early-exit check on slot 0 confidence (`conf0`).
@@ -218,6 +236,8 @@ public:
 private:
     bool partial_ = true;
     bool fast_host_tier_ = false;
+    bool cpu_lane_ = false;
+    bool sampled_ = false;
     float explicit_conf_ = -1.0f;
 };
 

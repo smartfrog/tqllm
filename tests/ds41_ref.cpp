@@ -1627,7 +1627,8 @@ void test_cuda_prefix_ring_wrap(const std::string &iq_path) {
 void test_cuda_prefix_options(const std::string &path) {
     const std::vector<uint32_t> ids{3, 5, 7, 9, 11, 13, 15, 17, 19};
     struct Case { bool exact, cache_set, cache; uint32_t reuse; const char *label; };
-    for (const auto &c : {Case{true, false, false, 0, "default exact"},
+    for (const auto &c : {Case{true, false, false, 8, "default exact"},
+                          Case{true, true, false, 0, "exact explicit cache off"},
                           Case{false, true, false, 0, "explicit cache off"},
                           Case{true, true, true, 8, "explicit cache on"},
                           Case{false, false, false, 8, "exact off"}}) {

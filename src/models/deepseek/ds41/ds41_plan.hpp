@@ -47,6 +47,7 @@ inline constexpr size_t kDs41MinDecodeReserve = size_t(384) << 20;
 inline constexpr size_t kDs41MinIntegratedReserve = size_t(12) << 30;  // unified-memory (GB10) OS + page + scratch floor
 inline constexpr size_t kDs41PrefillMargin = size_t(384) << 20;
 inline constexpr size_t kDs41BorrowSpare = size_t(256) << 20;
+inline constexpr size_t kDs41BorrowSpareScratch = size_t(128) << 20;  // when transient scratch eliminates temp bank
 inline constexpr size_t kDs41AllocSlack = size_t(32) << 20;
 
 // Effective SWA ring capacity: scales prefix-rewind slack up to 8192 rows on >=16K prompt-cached sessions
@@ -83,6 +84,22 @@ inline bool ds41_should_bypass_loader_page_cache(bool host_coherent_mem, bool an
     if (big <= (size_t(1) << 30)) return false;
     if (host_coherent_mem) return true;
     return any_partial_experts && host_total_ram > 0 && uint64_t(big) > host_total_ram;
+}
+
+inline size_t ds41_borrow_spare_bytes(size_t max_temp_bank) noexcept {
+    return max_temp_bank == 0 ? kDs41BorrowSpareScratch : kDs41BorrowSpare;
+}
+
+// Cap grouped-expert prefill sub-batch size:
+// - Standard / MMQ / full-VRAM path keeps kDs41PlanBatchAssign (4096).
+// - Compact non-MMQ (e.g. EXL3) partial-VRAM path uses <= 1024 for incremental/medium windows (w <= 2560,
+//   saving ~66..100 MiB to avoid single-layer VRAM borrows) and <= 2944 for wide windows (w > 2560,
+//   keeping contiguous 64 MiB oa_dq caching inside batch_slab while saving ~38 MiB).
+inline int ds41_prefill_batch_cap(int w, int top_k, bool compact, bool needs_mmq) {
+    if (w <= 0 || top_k <= 0) return 0;
+    int cap = kDs41PlanBatchAssign;
+    if (compact && !needs_mmq) cap = (w <= 2560) ? 1024 : 2944;
+    return int(std::min<size_t>(size_t(cap), size_t(w) * size_t(top_k)));
 }
 
 struct Ds41WorkShape {
@@ -178,13 +195,15 @@ struct Ds41PrefillLayout {
 
 inline constexpr size_t ds41_align256(size_t b) noexcept { return (b + 255u) & ~size_t(255u); }
 
-inline Ds41PrefillLayout ds41_prefill_layout(const Ds41WorkShape &s, int w) {
+inline Ds41PrefillLayout ds41_prefill_layout(const Ds41WorkShape &s, int w,
+                                             int max_batch_assign = kDs41PlanBatchAssign) {
     Ds41PrefillLayout l{};
     if (w <= 0) return l;
     const size_t H = size_t(s.hidden), F = size_t(s.ff_exp), K = size_t(s.top_k);
     const size_t D = size_t(s.head_dim), heads = size_t(s.n_heads);
     const size_t max_slots = size_t(std::max(0, s.max_slots));
-    l.batch_cap = int(std::min<size_t>(size_t(kDs41PlanBatchAssign), size_t(w) * K));
+    const size_t b_lim = size_t(std::max(1, max_batch_assign));
+    l.batch_cap = int(std::min<size_t>(b_lim, size_t(w) * K));
     l.tiles_cap = int(max_slots) + l.batch_cap;
     l.attn_chunk = ds41_prefill_attn_chunk(s, w);
     const size_t attn_s = size_t(l.attn_chunk);
@@ -207,9 +226,10 @@ inline Ds41PrefillLayout ds41_prefill_layout(const Ds41WorkShape &s, int w) {
 }
 
 // Device bytes needed by Ds41PrefillWork for a layer-major window of `w` tokens.
-inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x_bytes, size_t mq_a_bytes) {
+inline size_t ds41_prefill_work_bytes(const Ds41WorkShape &s, int w, size_t mq_x_bytes, size_t mq_a_bytes,
+                                      int max_batch_assign = kDs41PlanBatchAssign) {
     if (w <= 0) return 0;
-    const Ds41PrefillLayout l = ds41_prefill_layout(s, w);
+    const Ds41PrefillLayout l = ds41_prefill_layout(s, w, max_batch_assign);
     const size_t H = size_t(s.hidden), hc = size_t(s.hc_mult), F = size_t(s.ff_exp), K = size_t(s.top_k);
     const size_t D = size_t(s.head_dim), E = size_t(s.n_experts);
     const size_t max_slots = size_t(std::max(0, s.max_slots));
@@ -319,7 +339,7 @@ inline size_t ds41_peer_drip_budget(double relay_wait_us, double bytes_per_us,
 // Time-budgeted async VRAM promotion byte cap:
 // - Single-GPU (!multi_gpu): returns 1 (promote_async_batch admits at most 1 valid item per step).
 // - Multi-GPU (multi_gpu): keeps total DMA (up to ~2x slot bytes for D2H demote + H2D promote)
-//   within 35% of the measured peer relay wait window, clamped to [1, 3] * max_slot_bytes.
+//   within 35% of the measured peer relay wait window, clamped to [1, 4] * max_slot_bytes.
 inline size_t ds41_peer_async_promote_budget(bool multi_gpu, double relay_wait_us,
                                              double pcie_h2d_gbps, double drip_bw_bpus,
                                              size_t max_slot_bytes) {
@@ -882,6 +902,18 @@ inline int ds41_host_tier_attach_chunks(int attached_now, int max_chunks, int mi
                                    first_fit, local_ranks);
 }
 
+using Ds41RebalanceRank = HostTierRebalanceRank;
+
+inline constexpr int ds41_rebalance_max_shift(int step) noexcept {
+    return host_tier_rebalance_max_shift(step);
+}
+
+inline std::vector<int> ds41_plan_host_tier_rebalance(const std::vector<Ds41RebalanceRank> &ranks,
+                                                      int max_shift_chunks = 12,
+                                                      uint64_t min_total_misses = 400) {
+    return plan_host_tier_rebalance(ranks, max_shift_chunks, min_total_misses, uint64_t(64) << 20);
+}
+
 // Wave slot limit for short non-layer-major prefills: caps wave size to `max_hot_stream` (at least `n_experts_used`)
 // under exclusive scan-guard mode so misses stream cleanly through staging instead of falling back to ensure().
 inline int ds41_short_prefill_wave_slots(int bank_slots, int tier_cap, int n_experts_used,
@@ -900,12 +932,18 @@ inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total
                                             double rank_tier_weight = 0.0, double total_tier_weight = 0.0,
                                             size_t extra_host_reserved = 0,
                                             bool direct_io_supported = true,
-                                            bool model_exceeds_ram = false) {
+                                            bool model_exceeds_ram = false,
+                                            size_t pt_bytes_per_gib = size_t(4) << 20,
+                                            size_t min_reserve = size_t(4) << 30,
+                                            size_t max_reserve = size_t(5) << 30,
+                                            size_t oversized_dio_cap_pct = 84u,
+                                            bool oversized_memguard_reserve = true) {
     return plan_host_tier(host_avail, host_total, rank_experts_bytes, model_experts_bytes,
                           local_ranks, world_ranks, min_bytes, kDs41HostTierChunk,
-                          size_t(4) << 30, size_t(5) << 30, size_t(4) << 20,
+                          min_reserve, max_reserve, pt_bytes_per_gib,
                           env, wsl, rank_tier_weight, total_tier_weight,
-                          extra_host_reserved, direct_io_supported, model_exceeds_ram);
+                          extra_host_reserved, direct_io_supported, model_exceeds_ram,
+                          oversized_dio_cap_pct, oversized_memguard_reserve);
 }
 
 // Effective usable pinned host-tier bytes for a rank/host plan, sharing ds41_plan_host_tier()'s exact
@@ -1298,7 +1336,6 @@ inline std::vector<int> ds41_select_prefill_cpu_experts(const std::vector<std::v
                                                         int max_tok_per_expert = 16, int max_total_asgs = 4096,
                                                         const HostTierCpuTiming *cpu_cost = nullptr,
                                                         const std::vector<uint8_t> *exclude_mask = nullptr) {
-    if (max_tok_per_expert <= 0) return {};
     return host_tier_select_prefill_cpu_experts(buckets, is_resident, in_host_tier, slot_bytes, cpu_threads,
                                                 pcie_gbps, nvme_gbps, max_tok_per_expert, max_total_asgs,
                                                 cpu_cost, exclude_mask);

@@ -175,10 +175,79 @@ struct Ds41Prof {
     }
 };
 
-// TQLLM_DEBUG=ds41_tier: zero-sync per-request tier/NVMe summary (prefill, decode, total).
-// Never calls cudaStreamSynchronize and never disables CUDA graphs.
+// TQLLM_DEBUG=ds41_tier: zero-sync per-request tier/NVMe summary + lightweight
+// decode phase breakdown & DSpark confidence calibration. Never calls extra cudaStreamSynchronize
+// and never disables CUDA graphs.
 struct Ds41TierLog {
     const bool on = debug_on("ds41_tier");
+    struct PfProf {
+        double attn_ms = 0.0;
+        double shared_ms = 0.0;
+        double route_ms = 0.0;
+        double res_ms = 0.0;
+        double ram_gpu_ms = 0.0;
+        double nvme_wait_ms = 0.0;
+        double nvme_gpu_ms = 0.0;
+        double cpu_wait_ms = 0.0;
+        double hot_ms = 0.0;
+        double relay_ms = 0.0;
+        uint64_t exps_res = 0, exps_ram = 0, exps_cpu = 0, exps_nvme = 0, exps_hot = 0;
+        uint64_t borrowed_layers = 0;
+        void reset() { *this = PfProf{}; }
+    };
+    struct DecProf {
+        double route_w_ms = 0.0;
+        double cpu_ram_ms = 0.0;
+        double disk_wait_ms = 0.0;
+        double disk_exec_ms = 0.0;
+        double dspark_ms = 0.0;
+        double engram_ms = 0.0;
+        double relay_ms = 0.0;
+        uint64_t exps_vram = 0, exps_ram_cpu = 0, exps_ram_scr = 0, exps_disk = 0;
+        uint64_t nt_hist[4]{};  // nt=1, 2, 3, 4+
+        uint64_t eng_hits0 = 0, eng_misses0 = 0;
+        uint64_t dspark_attempts = 0, dspark_early = 0;
+        uint64_t bin_acc[7]{}, bin_tot[7]{};  // <45, 45-55, 55-65, 65-75, 75-85, 85-95, 95+
+        uint64_t pos_acc[5]{}, pos_tot[5]{};  // d[0..4]
+
+        void reset(uint64_t eh = 0, uint64_t em = 0) {
+            *this = DecProf{};
+            eng_hits0 = eh;
+            eng_misses0 = em;
+        }
+        static int conf_bin(float c) {
+            if (!(c == c) || c < 0.45f) return 0;
+            if (c < 0.55f) return 1;
+            if (c < 0.65f) return 2;
+            if (c < 0.75f) return 3;
+            if (c < 0.85f) return 4;
+            if (c < 0.95f) return 5;
+            return 6;
+        }
+        void note_nt(int nt) {
+            if (nt <= 0) return;
+            ++nt_hist[nt >= 4 ? 3 : (nt - 1)];
+        }
+        void note_dspark(const std::vector<float> &confs, int drafted, int accepted) {
+            ++dspark_attempts;
+            if (drafted <= 0) {
+                if (!confs.empty()) ++dspark_early;
+                return;
+            }
+            for (int i = 0; i < drafted && i < 5; ++i) {
+                ++pos_tot[i];
+                if (i < accepted) ++pos_acc[i];
+            }
+            const int lim = std::min(drafted, int(confs.size()));
+            for (int i = 0; i < lim; ++i) {
+                const bool ok = (i < accepted);
+                const int b = conf_bin(confs[size_t(i)]);
+                ++bin_tot[b];
+                if (ok) ++bin_acc[b];
+                if (!ok) break;  // conditional P(accept slot i | prefix 0..i-1 accepted)
+            }
+        }
+    };
     struct Snap {
         Ds41Prof::Clock::time_point t{};
         ExpertCacheStats cache{};
@@ -192,6 +261,8 @@ struct Ds41TierLog {
     size_t prompt_tokens = 0;
     Snap req0{};
     Snap phase0{};
+    PfProf pf{};
+    DecProf dec{};
 
     static Snap capture(const ExpertCacheStats &cache, const HostExpertTier *tier) {
         Snap s{};
@@ -206,7 +277,8 @@ struct Ds41TierLog {
         return s;
     }
 
-    void begin_request(size_t n_prompt, const ExpertCacheStats &cache, HostExpertTier *tier) {
+    void begin_request(size_t n_prompt, const ExpertCacheStats &cache, HostExpertTier *tier,
+                       uint64_t eng_hits = 0, uint64_t eng_misses = 0) {
         if (!on) return;
         if (tier) {
             tier->set_track_unique_reads(true);
@@ -215,27 +287,85 @@ struct Ds41TierLog {
         prompt_tokens = n_prompt;
         req0 = capture(cache, tier);
         phase0 = req0;
+        pf.reset();
+        dec.reset(eng_hits, eng_misses);
         active = true;
         prefill_logged = false;
     }
 
-    void end_prefill(int rank, const ExpertCacheStats &cache, HostExpertTier *tier) {
+    void end_prefill(int rank, const ExpertCacheStats &cache, HostExpertTier *tier,
+                     uint64_t eng_hits = 0, uint64_t eng_misses = 0) {
         if (!on || !active || prefill_logged) return;
         const Snap now = capture(cache, tier);
         const auto uniq = tier ? tier->unique_read_stats() : HostExpertTier::UniqueReadStats{};
         print(rank, "prefill", 0, prompt_tokens, 0, phase0, now, tier, uniq.phase_unique, uniq.phase_bytes);
+        if (pf.exps_res + pf.exps_ram + pf.exps_cpu + pf.exps_nvme + pf.exps_hot > 0) {
+            const double pf_ms = Ds41Prof::ms_between(phase0.t, now.t);
+            std::fprintf(stderr,
+                         "ds41_pf_prof rank %d tok=%zu wall=%.1fms borrow=%llu | "
+                         "attn=%.1fms shared=%.1fms route=%.1fms res=%.1fms ram_gpu=%.1fms "
+                         "nvme_w=%.1fms nvme_gpu=%.1fms cpu_w=%.1fms hot=%.1fms relay=%.1fms | "
+                         "exps res=%llu ram=%llu cpu=%llu nvme=%llu hot=%llu\n",
+                         rank, prompt_tokens, pf_ms, (unsigned long long)pf.borrowed_layers,
+                         pf.attn_ms, pf.shared_ms, pf.route_ms, pf.res_ms, pf.ram_gpu_ms,
+                         pf.nvme_wait_ms, pf.nvme_gpu_ms, pf.cpu_wait_ms, pf.hot_ms, pf.relay_ms,
+                         (unsigned long long)pf.exps_res, (unsigned long long)pf.exps_ram,
+                         (unsigned long long)pf.exps_cpu, (unsigned long long)pf.exps_nvme,
+                         (unsigned long long)pf.exps_hot);
+        }
         if (tier) tier->reset_unique_reads(/*reset_request=*/false);
         phase0 = now;
+        dec.reset(eng_hits, eng_misses);
         prefill_logged = true;
     }
 
     void end_request(int rank, uint64_t steps, size_t gen_tokens, const ExpertCacheStats &cache,
-                     const HostExpertTier *tier) {
+                     const HostExpertTier *tier, uint64_t eng_hits = 0, uint64_t eng_misses = 0) {
         if (!on || !active) return;
         const Snap now = capture(cache, tier);
         const auto uniq = tier ? tier->unique_read_stats() : HostExpertTier::UniqueReadStats{};
         if (prefill_logged) {
             print(rank, "decode", steps, prompt_tokens, gen_tokens, phase0, now, tier, uniq.phase_unique, uniq.phase_bytes);
+            if (steps > 0) {
+                const double dec_ms = Ds41Prof::ms_between(phase0.t, now.t);
+                const uint64_t eh = eng_hits >= dec.eng_hits0 ? (eng_hits - dec.eng_hits0) : 0u;
+                const uint64_t em = eng_misses >= dec.eng_misses0 ? (eng_misses - dec.eng_misses0) : 0u;
+                const double eh_pct = (eh + em) > 0 ? (100.0 * double(eh) / double(eh + em)) : 0.0;
+                std::fprintf(stderr,
+                             "ds41_dec_prof rank %d steps=%llu gen=%zu wall=%.1fms | "
+                             "route_w=%.1fms cpu_ram=%.1fms disk_w=%.1fms disk_ex=%.1fms "
+                             "dspark=%.1fms engram=%.1fms relay=%.1fms | "
+                             "exps vram=%llu ram_cpu=%llu ram_scr=%llu disk=%llu | "
+                             "nt[1..4+]=%llu/%llu/%llu/%llu | eng=%llu/%llu(%.1f%%)\n",
+                             rank, (unsigned long long)steps, gen_tokens, dec_ms,
+                             dec.route_w_ms, dec.cpu_ram_ms, dec.disk_wait_ms, dec.disk_exec_ms,
+                             dec.dspark_ms, dec.engram_ms, dec.relay_ms,
+                             (unsigned long long)dec.exps_vram, (unsigned long long)dec.exps_ram_cpu,
+                             (unsigned long long)dec.exps_ram_scr, (unsigned long long)dec.exps_disk,
+                             (unsigned long long)dec.nt_hist[0], (unsigned long long)dec.nt_hist[1],
+                             (unsigned long long)dec.nt_hist[2], (unsigned long long)dec.nt_hist[3],
+                             (unsigned long long)eh, (unsigned long long)(eh + em), eh_pct);
+                if (dec.dspark_attempts > 0) {
+                    std::fprintf(stderr,
+                                 "ds41_dspark_cal rank %d att=%llu early=%llu "
+                                 "bins[<45,45-55,55-65,65-75,75-85,85-95,95+]="
+                                 "%llu/%llu %llu/%llu %llu/%llu %llu/%llu %llu/%llu %llu/%llu %llu/%llu | "
+                                 "d[0..4]=%llu/%llu %llu/%llu %llu/%llu %llu/%llu %llu/%llu\n",
+                                 rank, (unsigned long long)dec.dspark_attempts, (unsigned long long)dec.dspark_early,
+                                 (unsigned long long)dec.bin_acc[0], (unsigned long long)dec.bin_tot[0],
+                                 (unsigned long long)dec.bin_acc[1], (unsigned long long)dec.bin_tot[1],
+                                 (unsigned long long)dec.bin_acc[2], (unsigned long long)dec.bin_tot[2],
+                                 (unsigned long long)dec.bin_acc[3], (unsigned long long)dec.bin_tot[3],
+                                 (unsigned long long)dec.bin_acc[4], (unsigned long long)dec.bin_tot[4],
+                                 (unsigned long long)dec.bin_acc[5], (unsigned long long)dec.bin_tot[5],
+                                 (unsigned long long)dec.bin_acc[6], (unsigned long long)dec.bin_tot[6],
+                                 (unsigned long long)dec.pos_acc[0], (unsigned long long)dec.pos_tot[0],
+                                 (unsigned long long)dec.pos_acc[1], (unsigned long long)dec.pos_tot[1],
+                                 (unsigned long long)dec.pos_acc[2], (unsigned long long)dec.pos_tot[2],
+                                 (unsigned long long)dec.pos_acc[3], (unsigned long long)dec.pos_tot[3],
+                                 (unsigned long long)dec.pos_acc[4], (unsigned long long)dec.pos_tot[4]);
+                }
+            }
         }
         print(rank, "request", steps, prompt_tokens, gen_tokens, req0, now, tier, uniq.req_unique, uniq.req_bytes);
         active = false;

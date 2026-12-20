@@ -63,7 +63,7 @@ struct TpChannel final : ByteChannel {
 };
 
 bool ds41_prompt_reuse(const EngineOptions &o) {
-    return o.prompt_cache_set ? o.prompt_cache : tail_prefill_reuse(o);
+    return o.prompt_cache_set ? o.prompt_cache : true;
 }
 
 bool nemochonk_prompt_reuse(const EngineOptions & o) {
@@ -326,7 +326,8 @@ std::unique_ptr<LockstepEngine> split_engine_rank(const std::string & m, const s
     }
     auto load = [&](uint32_t ctx) {
         return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes,
-                                     ds41_prompt_reuse(o), shared_host_avail, o.draft_model, dspark_cpu_experts)
+                                     ds41_prompt_reuse(o), shared_host_avail, o.draft_model, dspark_cpu_experts,
+                                     o.prefill_int8)
                   : make_qwen35_split_engine(m, t, ctx, slots, o, comm);
     };
     auto sync_ds41_window = [&](Engine &e) {
@@ -882,7 +883,8 @@ void register_builtin_engines() {
                          return run_single_fit("DeepSeek-V4.1", c, margin, o,
                                                [&](uint32_t ctx, size_t * planned) {
                                                    return make_ds41_engine(g, cfg, ctx, {0, layers}, {}, 0, true, margin,
-                                                                           planned, reuse, 0, o.draft_model);
+                                                                           planned, reuse, 0, o.draft_model, false,
+                                                                           o.prefill_int8);
                                                },
                                                [](Engine & e) { ds41_fit_host_tier(e); });
                      }, false});  // routed experts run int8-activation MMQ: no exact path yet

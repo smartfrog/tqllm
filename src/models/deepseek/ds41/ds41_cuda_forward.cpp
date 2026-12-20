@@ -82,6 +82,7 @@ void Ds41Cuda::finish_prefill_cancel(bool broadcast) {
 
 bool Ds41Cuda::dequant_once(const Mat &w) {
     if (!w.fmt) return false;
+    dense_i8.invalidate_weight_cache();
     w.fmt->dequant_h(w, dequant_half, s());
     dequant_owner = w.p;
     return true;
@@ -120,6 +121,11 @@ void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *out
             w.fmt->matvec_f32(w, input_half, output, n, s());
             return;
         }
+        if (!already_dequantized &&
+            dense_i8.try_project(w, input, nullptr, input_half, input_half_elems,
+                                 output, n, s(), /*allow_i8=*/true, &dequant_owner, "deepseek41")) {
+            return;
+        }
         if (!already_dequantized && w.cols % 64 == 0 && w.fmt->has_gemm() &&
             n <= w.fmt->fused_gemm_cols() && size_t(n) * size_t(w.cols) <= input_half_elems) {
             common::f32_to_half(input, input_half, n * w.cols, s());
@@ -155,6 +161,10 @@ void Ds41Cuda::project_with_half_in(const Mat &w, const float *input_f32, const 
     }
     if (n <= w.fmt->max_matvec_cols()) {
         w.fmt->matvec_f32(w, input_h, output, n, s());
+        return;
+    }
+    if (dense_i8.try_project(w, input_f32, input_h, input_half, input_half_elems,
+                             output, n, s(), /*allow_i8=*/true, &dequant_owner, "deepseek41")) {
         return;
     }
     if (w.cols % 64 == 0 && w.fmt->has_gemm() && n <= w.fmt->fused_gemm_cols() &&
@@ -224,23 +234,14 @@ void Ds41Cuda::project_pair_half(const Mat &a, const Mat &b, const float *input_
     project_half(b, input_f32, input_h, out_b);
 }
 
-void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
-                            float *post_out, float *comb_out, int n, bool overlap, __half *x_h_out,
-                            double *h_ss_buf) {
-    const bool fused_ss = !overlap && h_ss_buf != nullptr &&
-                          ds41_hc_pre_rmsnorm_ss(h_in, pre_io, w.norm, x_out, x_h_out, h_ss_buf,
-                                                 cfg.hc_mult, cfg.hidden, cfg.rms_eps, n, s());
-    if (!fused_ss) {
-        ds41_hc_pre(h_in, pre_io, x_out, cfg.hc_mult, cfg.hidden, n, s());
-    }
+void Ds41Cuda::run_mhc_mixes(const Ds41Mhc &w, const float *h_in, float *pre_io, float *mix_out,
+                             float *post_out, float *comb_out, int n, bool overlap,
+                             const double *h_ss_buf) {
     const auto mix_stream = overlap ? mhc_stream.get() : s();
     if (overlap) {
         // The previous post has produced h and this pre has consumed the lagged pre_io.
         ds41_check(cudaEventRecord(mhc_ready.get(), s()), "recording mHC input");
         ds41_check(cudaStreamWaitEvent(mix_stream, mhc_ready.get(), 0), "waiting for mHC input");
-    }
-    if (!fused_ss) {
-        common::rmsnorm(x_out, w.norm, x_out, x_h_out, cfg.hidden, cfg.rms_eps, s(), n);
     }
     const auto &fn = w.fn.mat;
     if (overlap) {
@@ -255,12 +256,24 @@ void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, 
         project(fn, h_in, mix_out, n);
     }
     ds41_hc_mixes(h_in, mix_out, w.scale, w.base, pre_io, post_out, comb_out, cfg.hc_mult, cfg.hidden,
-                  cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, n, mix_stream,
-                  fused_ss ? h_ss_buf : nullptr);
+                  cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, n, mix_stream, h_ss_buf);
     if (overlap) {
         ds41_check(cudaGetLastError(), "launching mHC mixes");
         ds41_check(cudaEventRecord(mhc_done.get(), mix_stream), "recording mHC mixes");
     }
+}
+
+void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
+                            float *post_out, float *comb_out, int n, bool overlap, __half *x_h_out,
+                            double *h_ss_buf) {
+    const bool fused_ss = !overlap && h_ss_buf != nullptr &&
+                          ds41_hc_pre_rmsnorm_ss(h_in, pre_io, w.norm, x_out, x_h_out, h_ss_buf,
+                                                 cfg.hc_mult, cfg.hidden, cfg.rms_eps, n, s());
+    if (!fused_ss) {
+        ds41_hc_pre(h_in, pre_io, x_out, cfg.hc_mult, cfg.hidden, n, s());
+        common::rmsnorm(x_out, w.norm, x_out, x_h_out, cfg.hidden, cfg.rms_eps, s(), n);
+    }
+    run_mhc_mixes(w, h_in, pre_io, mix_out, post_out, comb_out, n, overlap, fused_ss ? h_ss_buf : nullptr);
 }
 
 void Ds41Cuda::prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n) {
@@ -475,12 +488,24 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         else common::f32_to_half(att, input_half, n * heads * D, s());
         if (!w.oa.mat.fmt->grouped_matvec_f32_dedup(w.oa.mat, input_half, mid, groups, rank, o_group_dmaps[size_t(n)], s()))
             throw std::logic_error("deepseek41: batched grouped attention output projection unexpectedly unsupported");
-    } else if (n == 1 && all_quant_oa && oa_max_mv >= 1 && size_t(heads) * size_t(D) <= input_half_elems) {
-        if (reference_quant) ds41_fp8_round_to_half(att, input_half, groups, width, s());
-        else common::f32_to_half(att, input_half, heads * D, s());
-        for (int group = 0; group < groups; ++group)
-            project_half(w.oa.groups[size_t(group)], att + size_t(group) * width,
-                         input_half + size_t(group) * width, mid + size_t(group) * rank);
+    } else if (!att_is_half_fp8 && all_quant_oa && n >= 1 && n <= oa_max_mv &&
+               size_t(n) * size_t(heads) * size_t(D) <= input_half_elems) {
+        if (reference_quant) ds41_fp8_round_to_half(att, input_half, n * groups, width, s());
+        else common::f32_to_half(att, input_half, n * heads * D, s());
+        if (!w.oa.groups[0].fmt->grouped_slices_matvec_f32(w.oa.groups.data(), groups, input_half, mid, n, s())) {
+            if (n == 1) {
+                for (int group = 0; group < groups; ++group)
+                    project_half(w.oa.groups[size_t(group)], att + size_t(group) * width,
+                                 input_half + size_t(group) * width, mid + size_t(group) * rank);
+            } else {
+                if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
+                for (int group = 0; group < groups; ++group) {
+                    common::gather_cols(att, heads * D, group * width, width, n, gin, s());
+                    project(w.oa.groups[group], gin, gout, n);
+                    ds41_scatter_cols(gout, rank, groups * rank, group * rank, n, mid, s());
+                }
+            }
+        }
     } else if (n > 1 && att_is_half_fp8 && oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
         const bool mid_f16 = ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols() &&
                              w.ob.mat.cols == mid_stride;
@@ -1147,6 +1172,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             if (decode) {
                 const double dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_wait0).count();
                 if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+                if (tier_log.on) tier_log.dec.relay_ms += dt_us * 1e-3;
             }
             lap(Ds41Prof::relay_wait);
         }
@@ -1207,8 +1233,10 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                 const size_t engram_w = size_t(cols) * size_t(cfg.engram_head_dim);
                 if (size_t(n) <= eng_pin_cap && pinned_engram) {
                     float *ebuf = pinned_engram + size_t(eidx) * eng_pin_cap * engram_w;
+                    const auto t_eng0 = (decode && tier_log.on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (async_engram) engram_prefetch->wait(eidx);
                     else engram.gather_f32(hashes.data() + size_t(eidx) * count, count, ebuf, reference_quant);
+                    if (decode && tier_log.on) tier_log.dec.engram_ms += Ds41Prof::ms_between(t_eng0, std::chrono::steady_clock::now());
                     ds41_check(cudaMemcpyAsync(engram_input, ebuf, size_t(count) * cfg.engram_head_dim * sizeof(float),
                                               cudaMemcpyHostToDevice, s()), "uploading Engram rows");
                 } else {
@@ -1265,6 +1293,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             if (decode && hi < cfg.n_layer) {
                 const double dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_post_relay).count();
                 if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+                if (tier_log.on) tier_log.dec.relay_ms += dt_us * 1e-3;
             }
         }
         // Run DSpark context ingestion AFTER pick_next_token / broadcast so peer ranks are never stalled.
@@ -1452,7 +1481,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
     const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used;
     const float limit = cfg.swiglu_clamp_exp[layer];
     const int parity = (cfg.is_kv_source(layer) && cfg.compress_ratios[layer] == 2) ? (pos & 1) : 0;
-    constexpr int kIdxGraphBucket = 4096;
+    constexpr int kIdxGraphBucket = 2048;
     int idx_cap = 0;
     bool idx_need_iq = false;
     if (cfg.is_topk_source(layer)) {
@@ -1474,8 +1503,10 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
         attention(w, layer, pos, 1, expert_input, pos_ptr, cap_override);
         if (attn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
         ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
-        const bool ffn_ov = mhc_stream && w.ffn.raw_f32();
-        prepare_into(w.ffn, h, pre, x, mix, post, comb, 1, ffn_ov, expert_input);
+        // Run only hc_pre + rmsnorm before routing so route_ev fires immediately after router D2H;
+        // w.ffn mHC mixes (needed only for end-of-layer hc_post and next layer) run inside dg.shared.
+        ds41_hc_pre(h, pre, x, hc, H, 1, s());
+        common::rmsnorm(x, w.ffn.norm, x, expert_input, H, cfg.rms_eps, s(), 1);
         if (pinned_cpu_x && local_layer >= 0 && size_t(local_layer) < layer_cpu_eligible.size() &&
             layer_cpu_eligible[size_t(local_layer)]) {
             ds41_check(cudaMemcpyAsync(pinned_cpu_x, expert_input, size_t(H) * sizeof(__half),
@@ -1487,8 +1518,8 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
                                         cfg.expert_weights_scale, s(), 1);
         ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(K) * sizeof(int),
                                   cudaMemcpyDeviceToHost, s()), "reading routed experts");
-        if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
     };
+    const auto t_rw0 = tier_log.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     run_or_capture_layer_graph(
         dg.pre[parity], !dg.pre[parity] || dg.pre_key[parity] != pre_key,
         [&] { dg.pre_key[parity] = pre_key; },
@@ -1497,19 +1528,26 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
         /*drain_before_capture=*/true, "decode");
     ds41_check(cudaEventRecord(route_ev.get(), s()), "recording router event");
 
-    const float *shared_output = nullptr;
-    if (cfg.n_expert_shared) {
-        auto shared_body = [&] { decode_shared_expert(w, layer, expert_input); };
-        run_or_capture_layer_graph(dg.shared, !dg.shared, [] {}, shared_body, shared_body, false, "decode");
-        shared_output = shared;
+    const float *shared_output = cfg.n_expert_shared ? shared : nullptr;
+    {
+        const bool ffn_ov = mhc_stream && w.ffn.raw_f32() && cfg.n_expert_shared > 0;
+        auto shared_body = [&] {
+            if (ffn_ov) run_mhc_mixes(w.ffn, h, pre, mix, post, comb, 1, /*overlap=*/true);
+            if (cfg.n_expert_shared) decode_shared_expert(w, layer, expert_input);
+            if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
+            else run_mhc_mixes(w.ffn, h, pre, mix, post, comb, 1, /*overlap=*/false);
+        };
+        run_or_capture_layer_graph(dg.shared, !dg.shared, [] {}, shared_body, shared_body, ffn_ov, "decode");
     }
 
     ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for routed experts");
+    if (tier_log.on) tier_log.dec.route_w_ms += Ds41Prof::ms_between(t_rw0, std::chrono::steady_clock::now());
     const std::vector<int> req_ids(pinned_experts, pinned_experts + K);
     if (run_moe_cpu_lane(local_layer, layer, 1, expert_input, req_ids, limit, shared_output,
                          /*defer_heat=*/false, /*do_hc_post=*/true)) {
         return;
     }
+    if (tier_log.on) tier_log.dec.exps_vram += uint64_t(K);
     const auto slots = bank->prepare(local_layer, req_ids);
     int *slot_buf = pinned_slots + size_t(local_layer) * K;
     int *asg_buf = pinned_asg + size_t(local_layer) * K;
@@ -1553,7 +1591,7 @@ void Ds41Cuda::forward_verify_layer_graphed(const Ds41Layer &w, int layer, int p
     const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used;
     const int total_asg = n * K;
     const int parity = (cfg.is_kv_source(layer) && cfg.compress_ratios[layer] == 2) ? (pos & 1) : 0;
-    constexpr int kIdxGraphBucket = 4096;
+    constexpr int kIdxGraphBucket = 2048;
     int idx_cap = 0;
     bool idx_need_iq = false;
     if (cfg.is_topk_source(layer)) {
@@ -1579,8 +1617,10 @@ void Ds41Cuda::forward_verify_layer_graphed(const Ds41Layer &w, int layer, int p
         attention(w, layer, pos, n, expert_input, pos_ptr, cap_override);
         if (attn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
         ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
-        const bool ffn_ov = mhc_stream && w.ffn.raw_f32();
-        prepare_into(w.ffn, h, pre, x, mix, post, comb, n, ffn_ov, expert_input);
+        // Run only hc_pre + rmsnorm before routing so route_ev fires immediately after router D2H;
+        // w.ffn mHC mixes (needed only for end-of-layer hc_post and next layer) run inside vg.shared.
+        ds41_hc_pre(h, pre, x, hc, H, n, s());
+        common::rmsnorm(x, w.ffn.norm, x, expert_input, H, cfg.rms_eps, s(), n);
         if (copy_cpu_x) {
             ds41_check(cudaMemcpyAsync(pinned_cpu_x, expert_input, size_t(n) * size_t(H) * sizeof(__half),
                                       cudaMemcpyDeviceToHost, s()), "reading verify expert input");
@@ -1591,8 +1631,8 @@ void Ds41Cuda::forward_verify_layer_graphed(const Ds41Layer &w, int layer, int p
                                         cfg.expert_weights_scale, s(), n);
         ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(total_asg) * sizeof(int),
                                   cudaMemcpyDeviceToHost, s()), "reading verify routed experts");
-        if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
     };
+    const auto t_rw0 = tier_log.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     run_or_capture_layer_graph(
         vg.pre[parity], !vg.pre[parity] || vg.pre_key[parity] != pre_key,
         [&] { vg.pre_key[parity] = pre_key; },
@@ -1601,14 +1641,20 @@ void Ds41Cuda::forward_verify_layer_graphed(const Ds41Layer &w, int layer, int p
         /*drain_before_capture=*/true, "verify");
     ds41_check(cudaEventRecord(route_ev.get(), s()), "recording verify router event");
 
-    const float *shared_output = nullptr;
-    if (cfg.n_expert_shared) {
-        auto shared_body = [&] { verify_shared_expert(w, layer, n, expert_input); };
-        run_or_capture_layer_graph(vg.shared, !vg.shared, [] {}, shared_body, shared_body, false, "verify");
-        shared_output = shared;
+    const float *shared_output = cfg.n_expert_shared ? shared : nullptr;
+    {
+        const bool ffn_ov = mhc_stream && w.ffn.raw_f32() && cfg.n_expert_shared > 0;
+        auto shared_body = [&] {
+            if (ffn_ov) run_mhc_mixes(w.ffn, h, pre, mix, post, comb, n, /*overlap=*/true);
+            if (cfg.n_expert_shared) verify_shared_expert(w, layer, n, expert_input);
+            if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
+            else run_mhc_mixes(w.ffn, h, pre, mix, post, comb, n, /*overlap=*/false);
+        };
+        run_or_capture_layer_graph(vg.shared, !vg.shared, [] {}, shared_body, shared_body, ffn_ov, "verify");
     }
 
     ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for verify routed experts");
+    if (tier_log.on) tier_log.dec.route_w_ms += Ds41Prof::ms_between(t_rw0, std::chrono::steady_clock::now());
     run_verify_moe_routed(w, layer, pos, n, expert_input, shared_output, /*do_hc_post=*/true);
 }
 

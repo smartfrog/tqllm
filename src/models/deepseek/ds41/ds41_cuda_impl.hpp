@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dense_int8_prefill.hpp"
 #include "ds41_cuda.hpp"
 #include "ds41_engram.hpp"
 #include "ds41_ngram_draft.hpp"
@@ -13,9 +14,12 @@
 #include "graph_capture.hpp"
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
+#include "host_tier_chunk_alloc.hpp"
 #include "host_tier_cpu_exec.hpp"
+#include "host_tier_rebalance.hpp"
 #include "image_cache_key.hpp"
 #include "kv_store.hpp"
+#include "prefill_wave_pipeline.hpp"
 #include "spec_depth_policy.hpp"
 #include "suffix_copy.hpp"
 #include "token_sampling.hpp"
@@ -115,6 +119,7 @@ struct Ds41PrefillWork {
     cudaEvent_t xh_done_ev = nullptr;
     cudaEvent_t cpu_out_ev = nullptr;
     bool cpu_out_pending = false;
+    NvmeStageRing nvme_ring;
 
     float *h = nullptr, *pre = nullptr, *post = nullptr, *comb = nullptr, *y = nullptr, *weights = nullptr;
     float *qr = nullptr, *kv = nullptr, *mix = nullptr, *route_scores = nullptr, *iw = nullptr;
@@ -221,6 +226,7 @@ struct Ds41PrefillWork {
         }
     }
     ~Ds41PrefillWork() {
+        nvme_ring.release_owned();
         if (stream) cudaStreamSynchronize(stream);
         if (miss_stream) cudaStreamSynchronize(miss_stream);
         if (pinned_all_ids) cudaFreeHost(pinned_all_ids);
@@ -375,7 +381,8 @@ struct Ds41IndexScratch {
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
-             size_t shared_host_avail = 0, const std::string &draft_model = "", bool dspark_cpu_experts = false);
+             size_t shared_host_avail = 0, const std::string &draft_model = "", bool dspark_cpu_experts = false,
+             int prefill_int8 = -1);
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
@@ -425,6 +432,7 @@ struct Ds41Cuda final : Engine {
     const int lo, hi;
     const std::shared_ptr<TpComm> tp;
     const bool reference_quant, prompt_reuse, compact_ckv;
+    const int prefill_int8_opt;
     const size_t swa_row_bytes, ckv_row_bytes, ik_row_bytes;
     const int chunk, ring_rows, max_compressed, block_stride;
     const Ds41Cut incoming, outgoing;
@@ -498,6 +506,7 @@ struct Ds41Cuda final : Engine {
     int spec_reject_streak = 0;
     bool any_partial_experts = false;
     bool high_residency_experts = false;
+    bool pf_needs_mmq = false;
     int dspark_max_slots = 0;
     int cluster_dspark_ring_cap = 0;
     float dspark_conf_env = -1.0f;
@@ -583,14 +592,13 @@ struct Ds41Cuda final : Engine {
     std::vector<int> layer_tier_per_chunk;
     int host_tier_min_viable_chunks = 0;
     int host_tier_target_chunks = 0;
+    HostTierRebalanceState host_tier_rebal{};
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_copy_back = false;
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
-    std::vector<size_t> host_tier_chunk_mmap_bytes;
     std::unique_ptr<HostExpertTier> host_tier;
-    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp) noexcept;
-    void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
+    HostTierChunkPool host_tier_chunks;
     int host_tier_layer_max_miss(int local_layer) const;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
     std::vector<HostTierCpuLayerDesc> layer_cpu_desc;
@@ -775,6 +783,14 @@ struct Ds41Cuda final : Engine {
     size_t input_half_elems = 0;
     size_t dequant_half_elems = 0;
     const void *dequant_owner = nullptr;
+    DenseInt8Runner dense_i8;
+    bool dense_i8_eligible(const Mat &m, int n) const noexcept {
+        if (!dense_i8.active() || !m.fmt || n < dense_i8_min_tokens(m.fmt->has_gemm())) return false;
+        const size_t elems = size_t(m.rows) * size_t(m.cols);
+        if (elems > dense_i8.max_w || m.rows > dense_i8.max_rows) return false;
+        return dense_i8_path(m.rows, m.cols, m.fmt->dequant_rows_h_align(), m.fmt->has_dequant_i8()) !=
+               DenseI8Path::None;
+    }
     __nv_bfloat16 *gate_b, *up_b, *down_b, *decode_tmp_b = nullptr;
 
     void *allocate(size_t bytes);
@@ -785,6 +801,10 @@ struct Ds41Cuda final : Engine {
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
     void calibrate_cpu_lane_once();
+    void detach_host_tier_from_bank(const char *what);
+    int attach_host_tier_chunks(int max_add, int cap_chunks, uint64_t ram_floor, size_t vram_floor, bool allow_thp);
+    bool apply_host_tier_bank_policy(int now, int before, uint64_t need, bool log_change);
+    void rebalance_host_tier_across_ranks();
     void fit_host_tier(size_t extra_host_need = 0, bool allow_reattach = true, int max_chunks_override = -1);
     void fit_host_tier_for_request(size_t extra_host_need = 0);
     size_t current_peer_drip_budget() const;
@@ -793,8 +813,12 @@ struct Ds41Cuda final : Engine {
     int request_cand_stride(size_t absolute_end) const {
         return ds41_prefill_candidate_stride(block_stride, cfg.candidate_block_size, absolute_end);
     }
+    int pf_batch_cap_for(int w) const {
+        return ds41_prefill_batch_cap(w, cfg.n_experts_used, any_partial_experts && !pf_needs_mmq, pf_needs_mmq);
+    }
     bool prefill_work_fits(int win_cap, int cand_stride) const {
         if (!pf_work || pf_work->win_cap < win_cap) return false;
+        if (pf_work->batch_cap < pf_batch_cap_for(win_cap)) return false;
         if (!cand_stride) return true;
         return pf_work->cand && pf_work->cand_bytes >= size_t(win_cap) * size_t(cand_stride);
     }
@@ -805,7 +829,7 @@ struct Ds41Cuda final : Engine {
     int prepare_super_prefill(int total, int win_cap, int cand_stride, Ds41PrefillBorrow &borrow,
                               bool keep_dspark_last_win, int max_end_pos = 0);
     void release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refill);
-    void seed_refill(int l, const std::vector<int> &experts);  // load the hottest now, queue the rest (drip_refill)
+    void seed_refill(int l, const std::vector<int> &experts, bool full_ram_seed = false);  // load the hottest now, queue the rest (drip_refill)
     void fail_prefill_setup(Ds41PrefillBorrow &borrow);
     int drip_refill_quietly(size_t budget);
     void flush_deferred_async_promotes();
@@ -837,6 +861,9 @@ struct Ds41Cuda final : Engine {
     void project_half(const Mat &w, const float *input_f32, const __half *input_h, float *output);
     void project_pair_half(const Mat &a, const Mat &b, const float *input_f32, const __half *input_h,
                            float *out_a, float *out_b);
+    void run_mhc_mixes(const Ds41Mhc &w, const float *h_in, float *pre_io, float *mix_out,
+                       float *post_out, float *comb_out, int n, bool overlap = false,
+                       const double *h_ss_buf = nullptr);
     void prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
                       float *post_out, float *comb_out, int n, bool overlap = false, __half *x_h_out = nullptr,
                       double *h_ss_buf = nullptr);

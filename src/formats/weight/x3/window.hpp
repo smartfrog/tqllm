@@ -12,7 +12,7 @@
 namespace tqllm {
 namespace x3 {
 
-constexpr int XW_MAX_PARTS = 4;
+constexpr int XW_MAX_PARTS = 8;
 constexpr int XW_MAX_N = 16;
 constexpr int XW_MAX_ITEM_SLICES = 160;   // k slices per gemv item: the A stage stays <= 41 KB at n = 8 (two blocks per SM)
 // Routed-expert items were tried at 192 slices (x3-moe-bench --cold: +8-10 % at n = 1-4, -20 % at n = 8, where the
@@ -53,12 +53,15 @@ struct XwPart {
     // part's column t, -1 when token t did not route here (its A row is zero). had_in reads x through it, so the
     // input never has to be staged into a per-part copy first.
     const int* xaidx;
+    // Optional per-part FP32 output base (for fused pair_matvec_f32 into two disjoint outputs ya, yb; nullptr = use y + ldy).
+    float* y_f32;
 };
 
 struct XwList {
     XwPart p[XW_MAX_PARTS];
     int count;
     int cols;            // input size (shared by all parts)
+    int ldx;             // input row stride in halfs (0 or cols for dense; groups * cols for grouped_slices)
     int n;               // batch columns 1..XW_MAX_N
     int items;           // total gemv items
 };
@@ -156,7 +159,7 @@ inline size_t xw_scratch_bytes(const int* rows, int count, int cols, int num_sms
 }
 
 inline void xw_begin(XwList& L, int cols, int n) {
-    L.count = 0; L.cols = cols; L.n = n; L.items = 0;
+    L.count = 0; L.cols = cols; L.ldx = cols; L.n = n; L.items = 0;
 }
 
 // Appends a part; returns false when the list is full.
@@ -167,7 +170,7 @@ inline bool xw_add(XwList& L, const uint16_t* B, const half* suh, const half* sv
     p.suh = suh; p.svh = svh; p.rows = rows; p.out_off = out_off;
     p.kparts = xw_kparts(rows, L.cols, num_sms);
     p.item0 = L.items;
-    p.A = nullptr; p.P = nullptr; p.x = nullptr; p.aidx = nullptr; p.xaidx = nullptr;
+    p.A = nullptr; p.P = nullptr; p.x = nullptr; p.aidx = nullptr; p.xaidx = nullptr; p.y_f32 = nullptr;
     L.items += (rows / XwGeom::COLS) * p.kparts;
     return true;
 }

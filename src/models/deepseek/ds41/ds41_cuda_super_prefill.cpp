@@ -203,13 +203,17 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
         if (!layer_slot_bytes[l] || !layer_planned_slots[l]) continue;
         planned_bytes[l] = layer_slot_bytes[l] * size_t(layer_planned_slots[l]) + kExpertBankMaxPadding;
         if (!bank->bank_ready(int(l))) unbuilt_bytes += planned_bytes[l];
-        const int temp_slots = std::min(layer_planned_slots[l], temp_bank_slots());
-        max_temp_bank = std::max(max_temp_bank, layer_slot_bytes[l] * size_t(temp_slots) + kExpertBankMaxPadding);
+        const bool can_scratch = !route_trace.on && !prof.on && host_tier_enabled_in_bank && host_tier &&
+                                 bank->transient_scratch_slots() >= 2 && bank->has_layout(int(l));
+        if (!can_scratch) {
+            const int temp_slots = std::min(layer_planned_slots[l], temp_bank_slots());
+            max_temp_bank = std::max(max_temp_bank, layer_slot_bytes[l] * size_t(temp_slots) + kExpertBankMaxPadding);
+        }
     }
     const size_t free_now = device_free_bytes();
     const size_t effective_free = free_now > unbuilt_bytes ? free_now - unbuilt_bytes : 0;
     const size_t usable_vram = effective_free + ds41_borrowable_bank_bytes(planned_bytes, max_temp_bank);
-    const size_t base_vram_need = base_work + max_temp_bank + kDs41BorrowSpare;
+    const size_t base_vram_need = base_work + max_temp_bank + ds41_borrow_spare_bytes(max_temp_bank);
     const size_t avail_extra_vram = usable_vram > base_vram_need ? usable_vram - base_vram_need : 0;
     const size_t usable_h_vram = effective_free + ds41_super_borrowable_bank_bytes(planned_bytes, max_temp_bank);
     const size_t avail_h_vram = usable_h_vram > base_vram_need ? usable_h_vram - base_vram_need : 0;

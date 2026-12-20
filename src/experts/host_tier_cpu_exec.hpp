@@ -152,7 +152,8 @@ public:
 private:
     void dispatch_stage(int n_items, const std::function<void(int)> & fn);
     void run_impl(const HostTierCpuLayerDesc & desc, const float * x_f32, int n_tokens,
-                  const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16);
+                  const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16,
+                  int max_asg = kMaxAssign);
     int caller_pin_cpu() const noexcept { return pin_cpus_.empty() ? -1 : pin_cpus_[0]; }
 
     int H_, F_, threads_;
@@ -241,8 +242,8 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
     const double bytes_mb = double(slot_bytes) / 1.0e6;
     const double cpu_scale = (double(slot_bytes) / 12.0e6) * (8.0 / double(std::max(1, cpu_threads)));
     const bool use_cal = cpu_cost && cpu_cost->valid();
-    // Ping-pong GPU transient scratch hides compute behind PCIe DMA (one-time ~0.05 ms wave launch + ~0.006 ms/tok).
-    auto t_gpu = [&](int nt) { return (bytes_mb / eff_pcie) + 0.006 * double(std::max(1, nt)); };
+    // Ping-pong GPU transient scratch hides compute behind PCIe DMA (~0.07 ms wave launch + ~0.015 ms/tok).
+    auto t_gpu = [&](int nt) { return (bytes_mb / eff_pcie) + 0.015 * double(std::max(1, nt)); };
     auto t_cpu = [&](int nt) {
         if (use_cal) return cpu_cost->estimate_ms(nt);
         const int k = std::max(1, nt);
@@ -262,16 +263,19 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
     const double base_gpu = std::max(0.0, gpu_busy_ms);
     double best_mk = std::max(base_gpu, cpu_rem);
     int best_k = 0;
-    double cur_gpu = base_gpu + 0.05 - std::max(0.0, gpu_overlap_credit_ms);
+    double cur_gpu = base_gpu + 0.07 - std::max(0.0, gpu_overlap_credit_ms);
     double cur_cpu = cpu_rem;
-    const double ddr_floor = eff_ddr > 0.0 ? ((double(n) * bytes_mb) / eff_ddr + 0.04) : 0.0;
+    // Concurrent CPU SIMD + PCIe H2D DMA sustain ~80% of raw sequential streaming DDR bandwidth due to
+    // shared memory-controller arbitration and GPU scratch launch overhead, keeping DDR-saturated light
+    // misses on solo CPU while still offloading compute-bound or high-nt experts cleanly.
+    const double ddr_floor = eff_ddr > 0.0 ? ((double(n) * bytes_mb) / (eff_ddr * 0.80)) : 0.0;
     const int lim = std::min(n, max_gpu_experts);
     for (int k = 1; k <= lim; ++k) {
         const int nt = tok_counts[size_t(order[size_t(k - 1)])];
         cur_gpu += t_gpu(nt);
         cur_cpu = std::max(0.0, cur_cpu - t_cpu(nt));
         const double mk = std::max(std::max(std::max(0.0, cur_gpu), cur_cpu), ddr_floor);
-        if (mk < best_mk - 0.02) {
+        if (mk < best_mk - 0.035) {
             best_mk = mk;
             best_k = k;
         }
@@ -362,13 +366,12 @@ inline std::vector<int> host_tier_select_prefill_cpu_experts(
         return std::max(raw_ms, t_exp_cpu_ddr);
     };
 
-    // Double-buffered prefill lots overlap NVMe reads for lot li+1 with PCIe H2D + GEMM for lot li, leaving
-    // only first/last-lot serial exposure (~0.25 * min(nvme, pcie)). Scale per-assignment MMQ time by expert
-    // footprint (`size_ratio`, e.g. 2.4 MB latent experts run ~5x faster on GPU Tensor Cores than 12 MB experts)
-    // and keep async CPU under 90% of remaining GPU makespan so CPU finishes ahead of GPU/NVMe.
+    // 3-stage prefill pipeline overlaps NVMe reads with PCIe H2D + GPU grouped GEMMs (~12% GPU overhead over PCIe
+    // and ~8% first/last-wave serial exposure). Keep async CPU (using caller's contention-adjusted `cpu_cost`)
+    // under 85% of remaining GPU makespan so CPU finishes ahead of GPU/NVMe with zero wait_async() stall.
     const double mmq_ms_per_asg = 0.015 * size_ratio;
-    auto gpu_layer_ms = [](double nvme, double pcie, double mmq) {
-        return std::max(nvme, pcie + 0.15 * mmq) + 0.25 * std::min(nvme, pcie);
+    auto gpu_layer_ms = [](double nvme, double pcie, double /*mmq*/) {
+        return std::max(nvme, pcie * 1.12) + 0.08 * std::min(nvme, pcie);
     };
     const double gpu_nvme_ms = double(disk_exp) * t_exp_nvme;
     double gpu_pcie_ms = double(disk_exp + excl_ram_exp + ram_cands.size()) * t_exp_pcie;
@@ -388,7 +391,7 @@ inline std::vector<int> host_tier_select_prefill_cpu_experts(
         const double next_pcie = std::max(0.0, gpu_pcie_ms - t_exp_pcie);
         const double next_mmq = std::max(0.0, gpu_mmq_ms - mmq_ms_per_asg * double(cnt));
         const double next_gpu = gpu_layer_ms(gpu_nvme_ms, next_pcie, next_mmq);
-        if (next_cpu > next_gpu * 0.90) break;
+        if (next_cpu > next_gpu * 0.85) break;
         const double cur_mk = std::max(cur_cpu_ms, cur_gpu_ms);
         const double next_mk = std::max(next_cpu, next_gpu);
         if (next_mk >= cur_mk - min_gain) break;
@@ -411,6 +414,105 @@ inline int host_tier_x3_nband_chunks(int f_blks, int b_ne, int eff_threads, bool
     int nc = eff_threads / g;
     if (hetero && b_ne > 1 && b_ne == g && nc <= f_blks / 6) nc *= 2;  // 2 waves when b_ne * nc == eff_threads
     return (nc <= f_blks / 3) ? nc : 0;
+}
+
+struct HostTierX3BandTask {
+    int rel_pi = 0;  // index in [0..b_ne-1]
+    int b_lo = 0;    // inclusive 128-row block index
+    int b_hi = 0;    // exclusive 128-row block index
+};
+
+// Build a cost-weighted LPT schedule of disjoint N-band tasks across `b_ne` experts on `eff_threads` cores.
+// Unlike equal-per-expert `nc`, allows different chunk counts per expert so any `b_ne` (including primes like
+// 3, 5, 7 and heterogeneous token counts `nts`) packs cleanly into `eff_threads` or `2 * eff_threads` tasks
+// with bounded LPT makespan imbalance (`<= max_imbalance`), avoiding K-slice reduction buffers and Stage 2/4
+// barriers. Returns an empty vector when K-slice splitting gives tighter balance.
+inline std::vector<HostTierX3BandTask> host_tier_x3_nband_tasks(
+    int n_blks, const int * nts, int b_ne, int eff_threads,
+    int min_chunk_blks = 2, double max_imbalance = 1.09, int min_chunk_blks_m2 = 0) {
+    std::vector<HostTierX3BandTask> best;
+    if (n_blks < min_chunk_blks || b_ne <= 0 || eff_threads <= 1 || !nts) return best;
+
+    std::vector<double> w(size_t(b_ne), 1.0);
+    for (int i = 0; i < b_ne; ++i) {
+        const int nt = std::max(1, nts[i]);
+        w[size_t(i)] = 1.0 + 0.14 * double(std::min(2, nt - 1)) + 0.18 * double(std::max(0, nt - 3));
+    }
+
+    double best_ratio = max_imbalance + 1.0;
+    std::vector<int> c(size_t(b_ne), 1);
+    std::vector<double> loads(size_t(eff_threads), 0.0);
+    struct Cand {
+        HostTierX3BandTask task;
+        double cost;
+    };
+    std::vector<Cand> cands;
+
+    for (int mult = 1; mult <= 2; ++mult) {
+        const int req_b = std::max(1, (mult == 2 && min_chunk_blks_m2 > min_chunk_blks) ? min_chunk_blks_m2 : min_chunk_blks);
+        const int max_c = n_blks / req_b;
+        const int T = mult * eff_threads;
+        if (max_c < 1 || T < b_ne || T > b_ne * max_c) continue;
+        std::fill(c.begin(), c.end(), 1);
+        int rem = T - b_ne;
+        while (rem > 0) {
+            int pick = -1;
+            double pick_peak = -1.0;
+            for (int i = 0; i < b_ne; ++i) {
+                if (c[size_t(i)] >= max_c) continue;
+                const int max_b = (n_blks + c[size_t(i)] - 1) / c[size_t(i)];
+                const double peak = w[size_t(i)] * double(max_b);
+                if (peak > pick_peak + 1e-9 ||
+                    (std::fabs(peak - pick_peak) <= 1e-9 && pick >= 0 &&
+                     (w[size_t(i)] > w[size_t(pick)] ||
+                      (w[size_t(i)] == w[size_t(pick)] && c[size_t(i)] < c[size_t(pick)])))) {
+                    pick_peak = peak;
+                    pick = i;
+                }
+            }
+            if (pick < 0) break;
+            ++c[size_t(pick)];
+            --rem;
+        }
+        if (rem != 0) continue;
+
+        cands.clear();
+        cands.reserve(size_t(T));
+        double total_cost = 0.0;
+        for (int i = 0; i < b_ne; ++i) {
+            const int ci = c[size_t(i)];
+            const int q = n_blks / ci;
+            const int r = n_blks % ci;
+            int b = 0;
+            for (int k = 0; k < ci; ++k) {
+                const int sz = q + (k < r ? 1 : 0);
+                const double cost = w[size_t(i)] * double(sz);
+                cands.push_back({{i, b, b + sz}, cost});
+                total_cost += cost;
+                b += sz;
+            }
+        }
+        std::stable_sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) {
+            if (a.cost != b.cost) return a.cost > b.cost;
+            return a.task.rel_pi < b.task.rel_pi;
+        });
+
+        std::fill(loads.begin(), loads.end(), 0.0);
+        for (const auto & cd : cands) {
+            auto it = std::min_element(loads.begin(), loads.end());
+            *it += cd.cost;
+        }
+        const double max_load = *std::max_element(loads.begin(), loads.end());
+        const double avg_load = total_cost / double(eff_threads);
+        const double ratio = avg_load > 0.0 ? (max_load / avg_load) : 99.0;
+        // Prefer single-wave (mult=1) over 2-wave unless 2-wave meaningfully improves balance.
+        if (ratio <= max_imbalance && (best.empty() || ratio < best_ratio - (mult == 2 ? 0.025 : 0.0))) {
+            best_ratio = ratio;
+            best.resize(cands.size());
+            for (size_t k = 0; k < cands.size(); ++k) best[k] = cands[k].task;
+        }
+    }
+    return best;
 }
 
 }  // namespace tqllm

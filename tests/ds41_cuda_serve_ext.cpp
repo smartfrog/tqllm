@@ -942,7 +942,8 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
         check(t2_on == t2_off, "1-GPU EXL3 target prefix reuse + verify matches baseline");
     }
 
-    // 2) Bounded partial expert bank (exact 4/8 slots, forces eviction during prefill + decode) matches full bank.
+    // 2) Bounded partial expert bank (exact 4/8 slots, forces eviction during prefill + decode) matches full bank,
+    //    and --prefill-int8 on vs off parity on 140-token layer-major EXL3 prefill.
     {
         const auto &gt = g.tensors.at("blk.0.ffn_gate_exps.weight");
         const size_t per_exp_layer = 3 * (size_t(gt.bytes / gt.ne[2]) - sizeof(X3Record));
@@ -955,6 +956,30 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
             check(ds41_bank_capacity(*bounded, l) == 4, "EXL3 bounded engine allocates exact 4/8 partial bank slots");
         check(b_short == tok_short && b_long == tok_long,
               "1-GPU EXL3 partial-bank (evictions) matches full-bank token-for-token");
+
+        if (tqllm_cuda::Int8Gemm::supported()) {
+            auto eng_i8 = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, 0, true, 0, nullptr,
+                                           true, 0, "", false, /*prefill_int8=*/1);
+            auto eng_fp16 = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, 0, true, 0, nullptr,
+                                             true, 0, "", false, /*prefill_int8=*/0);
+            const auto &ds_i8 = static_cast<const Ds41Cuda &>(*eng_i8);
+            const auto &ds_fp16 = static_cast<const Ds41Cuda &>(*eng_fp16);
+            check(ds_i8.dense_i8.active() && !ds_fp16.dense_i8.active(),
+                  "EXL3 --prefill-int8 1 enables DenseInt8Runner and 0 disables it");
+            eng_i8->spec_begin(long_p, 1, 0);
+            eng_fp16->spec_begin(long_p, 1, 0);
+            std::vector<float> li8, lfp;
+            check(eng_i8->first_logits(li8) && eng_fp16->first_logits(lfp) && li8.size() == lfp.size(),
+                  "EXL3 INT8 vs FP16 prefill produced logits");
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < li8.size(); ++i) {
+                dot += double(li8[i]) * double(lfp[i]);
+                na += double(li8[i]) * double(li8[i]);
+                nb += double(lfp[i]) * double(lfp[i]);
+            }
+            const double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+            check(cos_sim > 0.998, "EXL3 140-tok layer-major INT8 prefill matches FP16 (cos > 0.998)");
+        }
     }
 
     // 3) 2-GPU split parity on EXL3 target (exercises per-device X3 scratch + sliced OA + streamed banks).

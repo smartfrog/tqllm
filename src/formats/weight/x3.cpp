@@ -530,7 +530,7 @@ struct X3Format final : WeightFormat {
         ensure_moe_scratch(sc, rows, cols, std::max<size_t>(1, padded));
         if (padded) (void) fault_word(sc);
         // Reserve prompt-path scratch / cuBLAS workspace before device_free_bytes() sizes expert banks.
-        if (x3::x3_window_enabled() && (rows % x3::XW_PMOE_COLS) == 0) {
+        if (x3::x3_window_enabled() && (rows % x3::XW_PMOE_WIDE_COLS) == 0) {
             constexpr size_t kMp = 16;
             const size_t kp = size_t(x3::xw_pmoe_kparts(cols));
             grow(reinterpret_cast<void**>(&sc.pm_a), sc.pm_a_cap, kMp * x3::XW_MAX_N * size_t(cols) * sizeof(half));
@@ -666,7 +666,7 @@ private:
         ResolvedBank rb{};
         if (!resolve_expert_bank(m, rows, rb) || (d ? experts != int(d->parts.size()) : m.rows != experts * rows)) return false;
         const size_t ncodecs = rb.ncodecs;
-        bool can_pmoe = x3::x3_window_enabled() && rows % x3::XW_PMOE_COLS == 0;
+        bool can_pmoe = x3::x3_window_enabled() && rows % x3::XW_PMOE_WIDE_COLS == 0;
         for (size_t c = 0; c < ncodecs; ++c) can_pmoe = can_pmoe && rb.codec_at(c)->pmoe != nullptr;
         std::vector<int> slot_codec;  // padded bank: each slot's codec, filled below
         auto part_of = [&](int e) -> BankPart {
@@ -783,7 +783,7 @@ private:
                 q.nv = nv;
                 q.sdiv = per_slot_input ? 1 : topk;
                 q.aidx = nullptr; q.xaidx = nullptr;
-                L.items += (rows / col_blk) * kp;
+                L.items += ((rows + col_blk - 1) / col_blk) * kp;
             };
             for (int e = 0; e < experts; ++e) {
                 const int c = cnt_ptr[size_t(e)];
@@ -954,6 +954,109 @@ public:
             x3::x3_copy_f32_bf16_strided(c, y, p.rows, m.rows, off, n, s);
             off += p.rows;
         }
+    }
+
+    void warm_pair_matvec(const Mat& a, const Mat& b) const override {
+        if (a.fmt != this || b.fmt != this || a.cols != b.cols) return;
+        const auto* da = static_cast<const X3Desc*>(a.aux);
+        const auto* db = static_cast<const X3Desc*>(b.aux);
+        if (!da || !db || da->parts.size() != 1 || db->parts.size() != 1 ||
+            !window_f32_ok(*da) || !window_f32_ok(*db) || da->parts[0].codec != db->parts[0].codec)
+            return;
+        const int rows[2] = {da->parts[0].rows, db->parts[0].rows};
+        const size_t need = x3::xw_scratch_bytes(rows, 2, a.cols, num_sms());
+        Scratch& sc = scratch();
+        std::lock_guard<std::mutex> lock(sc.mtx);
+        grow(&sc.win, sc.win_cap, need);
+    }
+
+    bool pair_matvec_f32(const Mat& a, const Mat& b, const __half* x,
+                         float* ya, float* yb, int n, cudaStream_t s) const override {
+        if (n < 1 || n > max_matvec_cols() || a.fmt != this || b.fmt != this || a.cols != b.cols) return false;
+        const auto* da = static_cast<const X3Desc*>(a.aux);
+        const auto* db = static_cast<const X3Desc*>(b.aux);
+        if (!da || !db || da->parts.size() != 1 || db->parts.size() != 1 ||
+            !window_f32_ok(*da) || !window_f32_ok(*db) || da->parts[0].codec != db->parts[0].codec)
+            return false;
+        const X3Part& pa = da->parts[0];
+        const X3Part& pb = db->parts[0];
+        const int rows[2] = {pa.rows, pb.rows};
+        const int sms = num_sms();
+        const size_t need = x3::xw_scratch_bytes(rows, 2, a.cols, sms);
+        Scratch& sc = scratch();
+        std::lock_guard<std::mutex> lock(sc.mtx);
+        ScratchStream on_stream(sc, s);
+        if (on_stream.captured && need > sc.win_cap) return false;
+        void* ws = grow(&sc.win, sc.win_cap, need);
+        x3::XwList L;
+        x3::xw_begin(L, a.cols, n);
+        x3::xw_add(L, pa.trellis, pa.suh, pa.svh, pa.rows, 0, sms);
+        x3::xw_add(L, pb.trellis, pb.suh, pb.svh, pb.rows, 0, sms);
+        L.p[0].y_f32 = ya;
+        L.p[1].y_f32 = yb;
+        x3::xw_bind_scratch(L, ws);
+        pa.codec->window_f32(L, x, ya, pa.rows, s);
+        return true;
+    }
+
+    void warm_grouped_slices(const Mat* slices, int groups) const override {
+        if (!slices || groups <= 1) return;
+        const int cols = slices[0].cols, rows_g = slices[0].rows;
+        const x3::X3Codec* codec = nullptr;
+        for (int g = 0; g < groups; ++g) {
+            if (slices[g].fmt != this || slices[g].cols != cols || slices[g].rows != rows_g) return;
+            const auto* d = static_cast<const X3Desc*>(slices[g].aux);
+            if (!d || d->parts.size() != 1 || !window_f32_ok(*d)) return;
+            if (!codec) codec = d->parts[0].codec;
+            else if (d->parts[0].codec != codec) return;
+        }
+        const int run = std::min(groups, x3::XW_MAX_PARTS);
+        int rows_arr[x3::XW_MAX_PARTS];
+        for (int k = 0; k < run; ++k) rows_arr[k] = rows_g;
+        const size_t need = x3::xw_scratch_bytes(rows_arr, run, cols, num_sms());
+        Scratch& sc = scratch();
+        std::lock_guard<std::mutex> lock(sc.mtx);
+        grow(&sc.win, sc.win_cap, need);
+    }
+
+    bool grouped_slices_matvec_f32(const Mat* slices, int groups, const __half* x,
+                                   float* y, int n, cudaStream_t s) const override {
+        if (!slices || groups <= 1 || n < 1 || n > max_matvec_cols()) return false;
+        const int cols = slices[0].cols, rows_g = slices[0].rows;
+        const x3::X3Codec* codec = nullptr;
+        for (int g = 0; g < groups; ++g) {
+            if (slices[g].fmt != this || slices[g].cols != cols || slices[g].rows != rows_g) return false;
+            const auto* d = static_cast<const X3Desc*>(slices[g].aux);
+            if (!d || d->parts.size() != 1 || !window_f32_ok(*d)) return false;
+            if (!codec) codec = d->parts[0].codec;
+            else if (d->parts[0].codec != codec) return false;
+        }
+        const int sms = num_sms();
+        const int run_max = std::min(groups, x3::XW_MAX_PARTS);
+        int rows_arr[x3::XW_MAX_PARTS];
+        for (int k = 0; k < run_max; ++k) rows_arr[k] = rows_g;
+        const size_t need = x3::xw_scratch_bytes(rows_arr, run_max, cols, sms);
+        Scratch& sc = scratch();
+        std::lock_guard<std::mutex> lock(sc.mtx);
+        ScratchStream on_stream(sc, s);
+        if (on_stream.captured && need > sc.win_cap) return false;
+        void* ws = grow(&sc.win, sc.win_cap, need);
+        const int ldx = groups * cols;
+        const int ldy = groups * rows_g;
+        for (int g0 = 0; g0 < groups; g0 += x3::XW_MAX_PARTS) {
+            const int cnt = std::min(x3::XW_MAX_PARTS, groups - g0);
+            x3::XwList L;
+            x3::xw_begin(L, cols, n);
+            L.ldx = ldx;
+            for (int k = 0; k < cnt; ++k) {
+                const X3Part& p = static_cast<const X3Desc*>(slices[g0 + k].aux)->parts[0];
+                x3::xw_add(L, p.trellis, p.suh, p.svh, p.rows, (g0 + k) * rows_g, sms);
+                L.p[k].x = x + size_t(g0 + k) * size_t(cols);
+            }
+            x3::xw_bind_scratch(L, ws);
+            codec->window_f32(L, x, y, ldy, s);
+        }
+        return true;
     }
 
     // F32 output through the window GEMV, falling back to legacy f32 gemv when window_f32 is disabled (x3v / K1.0).

@@ -837,6 +837,67 @@ struct MixedExpertCache::State {
         it->second = std::move(bank);  // the old bank's memory is freed here
         return true;
     }
+    bool probe_layout(int layer, const std::array<ExpertPayload, 3> & sample) {
+        if (layer < 0 || layer >= layers) return false;
+        if (const auto c = saved_cap.find(layer); c != saved_cap.end() && c->second > 0) return true;
+        const int cap = std::max(1, cap_of(layer));
+        std::array<Mat, 3> probed_mat{};
+        std::array<size_t, 6> probed_piece{};
+        std::array<uint32_t, 3> probed_type{};
+        for (int p = 0; p < 3; ++p) {
+            if (p == 0 && !sample[0].bytes.data && sample[0].bytes.size == 0) continue;
+            if (layouts_of(layer, p)) return false;
+            const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+            if (!sample[p].bytes.size || sample[p].bytes.size > budget / size_t(cap)) return false;
+            const auto * format = expert_weight_format(sample[p].type);
+            if (!format) return false;
+            size_t slot = 0;
+            if (format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot)) {
+                format->check_expert_support();
+                if (!slot || slot > budget / size_t(cap) || slot > UINT32_MAX) return false;
+                probed_type[size_t(p)] = sample[p].type;
+                probed_piece[size_t(2 * p)] = slot;
+                probed_piece[size_t(2 * p + 1)] = 0;
+                probed_mat[size_t(p)] = {nullptr, sample[p].type, rows, cols, nullptr, format, nullptr, uint32_t(slot)};
+                continue;
+            }
+            if (!format->has_load_into() || rows <= 0 || (sample[p].bytes.size % size_t(rows)) != 0) return false;
+            const size_t w_rb = format->row_bytes(cols);
+            const size_t a_rb = format->aux_row_bytes(cols);
+            if (!w_rb) return false;
+            std::vector<char> one_raw(sample[p].bytes.size / size_t(rows), 0);
+            std::vector<char> one_w(w_rb, 0);
+            std::vector<char> one_a(a_rb, 0);
+            Mat pm{};
+            if (!format->load_into(one_raw.data(), one_raw.size(), 1, cols,
+                                   one_w.data(), w_rb, a_rb ? one_a.data() : nullptr, a_rb, pm) ||
+                !pm.fmt || pm.fmt->basis() != Basis::Plain ||
+                pm.fmt->row_bytes(cols) != w_rb || pm.fmt->aux_row_bytes(cols) != a_rb) {
+                return false;
+            }
+            pm.fmt->check_expert_support();
+            const size_t st = w_rb * size_t(rows);
+            const size_t ax = a_rb * size_t(rows);
+            if ((st + ax) > budget / size_t(cap)) return false;
+            pm.p = nullptr;
+            pm.aux = nullptr;
+            pm.rows = rows;
+            pm.cols = cols;
+            probed_type[size_t(p)] = sample[p].type;
+            probed_piece[size_t(2 * p)] = st;
+            probed_piece[size_t(2 * p + 1)] = ax;
+            probed_mat[size_t(p)] = pm;
+        }
+        saved_mat[layer] = probed_mat;
+        saved_piece[layer] = probed_piece;
+        saved_type[layer] = probed_type;
+        saved_cap[layer] = 1;
+        if (tier_down_col_major && probed_piece[4] > 0 && probed_piece[5] > 0 &&
+            probed_type[2] == GGML_MXFP4 && (hidden & 31) == 0 && (ff & 31) == 0) {
+            (void) ensure_down_trans_buf(probed_piece[4] + probed_piece[5], /*allow_fail=*/true);
+        }
+        return true;
+    }
     std::unique_ptr<Bank> create(int layer, const std::array<ExpertPayload, 3> & sample, int capacity) {
         auto bank = std::make_unique<Bank>(*this, layer, capacity);
         // a layer whose bank existed before: its per-slot layout is known, so the bank is just device memory at any slot

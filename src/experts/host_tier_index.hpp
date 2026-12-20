@@ -43,7 +43,10 @@ public:
     }
     void set_frequency_admission(bool on) {
         freq_mode_ = on;
-        if (on && freq_.empty()) freq_.assign(size_t(layers_) * size_t(experts_), 0);
+        if (on && freq_.empty()) {
+            freq_.assign(size_t(layers_) * size_t(experts_), 0);
+            bypass_ghost_.assign(size_t(layers_) * size_t(experts_), 0);
+        }
     }
     bool frequency_admission() const { return freq_mode_; }
     void credit(int layer, int expert, uint16_t weight = 1) {
@@ -228,12 +231,22 @@ public:
             else ++stats_.refused;
             return -1;
         }
-        const uint16_t cand_f = freq_[k];
+        uint16_t cand_f = freq_[k];
         const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
-        if (cand_f < 2 || (vic_f >= 2 && cand_f < vic_f)) {
+        // Ghost-filter promotion: if this expert was already bypassed within the last 3 aging cycles
+        // (and its 1-hit count halved 1 -> 0 -> 1 before its 2nd miss), treat it as a confirmed repeat
+        // (effective freq >= 2) so it stops triggering repeated NVMe stalls against cold (<= 2) residents.
+        const bool ghost_repeat = cand_f >= 1 && !bypass_ghost_.empty() && bypass_ghost_[k] > 0;
+        if (ghost_repeat && cand_f < 2) cand_f = 2;
+        // Bypass 1-shot cold misses against any live resident (vic_f >= 1), but allow freshly
+        // accessed misses (cand_f >= 1) to reclaim completely decayed stale corpses (vic_f == 0).
+        if ((cand_f < 2 && !(cand_f >= 1 && vic_f == 0)) || (vic_f >= 2 && cand_f < vic_f)) {
+            if (cand_f >= 1 && !bypass_ghost_.empty()) bypass_ghost_[k] = 3;
             ++stats_.bypassed;
             return -1;
         }
+        if (!bypass_ghost_.empty()) bypass_ghost_[k] = 0;
+        if (cand_f > freq_[k]) freq_[k] = cand_f;
         evict_block(vic);
         assign_block(vic, layer, k, for_cpu);
         return vic;
@@ -294,7 +307,7 @@ public:
         }
         const uint16_t cand_f = freq_[k];
         const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
-        if (cand_f < 2 || cand_f < vic_f) {
+        if ((cand_f < 2 && !(cand_f >= 1 && vic_f == 0)) || cand_f < vic_f) {
             ++stats_.bypassed;
             return -1;
         }
@@ -409,6 +422,7 @@ private:
         if (freq_ops_ >= age_period_) {
             freq_ops_ = 0;
             for (uint16_t & f : freq_) f = uint16_t(f >> 1);
+            for (uint8_t & g : bypass_ghost_) if (g > 0) --g;
         }
     }
     void assign_block(int b, int layer, size_t k, bool for_cpu = false) {
@@ -617,6 +631,7 @@ private:
     uint64_t epoch_ = 1, safe_ = 1;
     bool freq_mode_ = false;
     std::vector<uint16_t> freq_;
+    std::vector<uint8_t> bypass_ghost_;
     uint64_t freq_ops_ = 0, age_period_ = 0;
     Stats stats_;
 };

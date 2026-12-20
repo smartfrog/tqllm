@@ -1030,6 +1030,38 @@ void test_x3_clamped_relu_sqr() {
                           "3-mat X3 SwiGLU F=1408 (f_blks=11, 4t) falls back to K-slice Stage 2");
                 }
             }
+
+            // 3-matrix SwiGLU Stage 3+4 down_proj N-band parity (H=1536 -> h_blks=12 on 4t -> nc=4, 3 blocks/thread)
+            // + AVX2 SwiGLU clamp=10.0 & unclamped=0.0 parity vs 1t.
+            {
+                constexpr int H_dn = 1536, F_dn = 2304;
+                auto g0 = fill_x3(F_dn, H_dn, 6), u0 = fill_x3(F_dn, H_dn, 6), d0 = fill_x3(H_dn, F_dn, 6);
+                auto g1 = fill_x3(F_dn, H_dn, 6), u1 = fill_x3(F_dn, H_dn, 6), d1 = fill_x3(H_dn, F_dn, 6);
+                std::vector<char> b0, b1;
+                b0.insert(b0.end(), g0.begin(), g0.end()); b0.insert(b0.end(), u0.begin(), u0.end()); b0.insert(b0.end(), d0.begin(), d0.end());
+                b1.insert(b1.end(), g1.begin(), g1.end()); b1.insert(b1.end(), u1.begin(), u1.end()); b1.insert(b1.end(), d1.begin(), d1.end());
+                std::vector<float> x_dn(size_t(N_TOK) * size_t(H_dn));
+                for (float & v : x_dn) v = float(int(lcg() & 511u) - 256) * 0.02f;
+                HostTierCpuExec dn1(H_dn, F_dn, 1), dn4(H_dn, F_dn, 4);
+                for (float lim : {10.0f, 0.0f}) {
+                    HostTierCpuLayerDesc d_dn{};
+                    d_dn.gate_type = GGML_X3; d_dn.up_type = GGML_X3; d_dn.down_type = GGML_X3;
+                    d_dn.piece[0] = g0.size(); d_dn.piece[2] = u0.size(); d_dn.piece[4] = d0.size();
+                    d_dn.activation = HostTierMoeAct::SwiGLU;
+                    d_dn.swiglu_limit = lim;
+                    std::vector<HostTierCpuAssignment> dasgs = {
+                        {0, 0, 0, b0.data()}, {1, 1, 0, b0.data()}, {2, 2, 1, b1.data()},
+                    };
+                    std::vector<uint16_t> o1(3u * size_t(H_dn), 0xA5A5u);
+                    std::vector<uint16_t> o4(3u * size_t(H_dn), 0x5A5Au);
+                    std::vector<uint16_t> o4b(3u * size_t(H_dn), 0x3C3Cu);
+                    dn1.run(d_dn, x_dn.data(), N_TOK, dasgs.data(), 3, o1.data());
+                    dn4.run(d_dn, x_dn.data(), N_TOK, dasgs.data(), 3, o4.data());
+                    dn4.run(d_dn, x_dn.data(), N_TOK, dasgs.data(), 3, o4b.data());
+                    check(o4 == o4b, "3-mat X3 Stage 3+4 N-band repeated 4t bit-identical");
+                    check(rel_err_bf16(o1, o4) < 1e-3, "3-mat X3 Stage 3+4 N-band matches 1t");
+                }
+            }
         }
 
         // Edge relu_clamp checks: tiny clamp suppresses magnitude; huge clamp preserves non-zero finite output.

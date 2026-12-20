@@ -144,7 +144,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         return nullptr;
     };
     const __half *ob_dq = (layer_cache && layer_cache->ob_dq) ? layer_cache->ob_dq : nullptr;
-    if (!ob_dq && multi_attn && w.ob.mat.fmt) {
+    if (!ob_dq && multi_attn && w.ob.mat.fmt && !e.dense_i8_eligible(w.ob.mat, attn_chunk)) {
         __half *ob_dq_mut = alloc_dq(size_t(w.ob.mat.rows) * size_t(w.ob.mat.cols));
         if (ob_dq_mut) {
             w.ob.mat.fmt->dequant_h(w.ob.mat, ob_dq_mut, e.s());
@@ -196,7 +196,8 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         if (!oa_dq.empty()) oa_dq_ptr = oa_dq.data();
     }
     const __half *qb_dq = (layer_cache && layer_cache->qb_dq) ? layer_cache->qb_dq : nullptr;
-    const bool pre_qb = !qb_dq && multi_attn && w.qb.mat.fmt && e.dequant_once(w.qb.mat);
+    const bool pre_qb = !qb_dq && multi_attn && w.qb.mat.fmt && !e.dense_i8_eligible(w.qb.mat, attn_chunk) &&
+                        e.dequant_once(w.qb.mat);
     if (sub_prof) sub_lap(t_sub, sub_prof->attn_dq_ms);
     void *ring = e.swa.row_raw(local_layer, true, 0);
     const void *comp = source < 0 ? nullptr : e.compressed[source].row_raw(0, true, 0);
@@ -420,576 +421,6 @@ void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int
     }
 }
 
-void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, int n_tokens, uint32_t cached,
-                                 bool allow_cpu_lane, const int *routed_ids, const __half *src_xh,
-                                 __nv_bfloat16 *down_b_dst, float *y_dst, const float *weights_dst,
-                                 Ds41PrefillWork &pf, Ds41PrefillBorrow &borrow, Ds41CancelGate &gate,
-                                 bool &xh_d2h_pending) {
-    const int H = e.cfg.hidden, F = e.cfg.ff_exp, K = e.cfg.n_experts_used, E = e.cfg.n_experts;
-    const float limit = e.cfg.swiglu_clamp_exp[l];
-    const size_t total_asg = size_t(n_tokens) * K;
-    const bool layer_borrowed = size_t(local_layer) < borrow.is_borrowed.size() && borrow.is_borrowed[size_t(local_layer)];
-    const bool want_cpu_pf_xh = allow_cpu_lane && n_tokens <= kDs41PlanPrefillMax && !layer_borrowed &&
-                                e.cpu_lane_active(local_layer) && !e.route_trace.on &&
-                                e.bank && e.bank->bank_ready(local_layer) && e.bank->host_tier() != nullptr &&
-                                e.bank->host_tier()->has_layer(local_layer) &&
-                                e.bank->host_tier()->layer_resident(local_layer) > 0 &&
-                                e.cpu_out_dev_b && e.cpu_asg_dev_ids;
-
-    ds41_check(cudaEventSynchronize(e.route_ev.get()), "waiting for layer-major routed experts");
-    e.lap(Ds41Prof::route);
-
-    auto &buckets = pf.buckets;
-    for (auto &b : buckets) b.clear();
-    for (size_t a = 0; a < total_asg; ++a) {
-        const int id = routed_ids[a];
-        if (id < 0 || id >= E)
-            throw std::runtime_error("deepseek41: routed expert ID out of range: " + std::to_string(id));
-        buckets[size_t(id)].push_back(int(a));
-    }
-
-    const int planned_slots =
-        (!e.bank->bank_ready(local_layer) && size_t(local_layer) < e.layer_planned_slots.size() &&
-         e.layer_planned_slots[size_t(local_layer)] > 0)
-            ? e.layer_planned_slots[size_t(local_layer)]
-            : e.bank->slots(local_layer);
-    const int temp_slots = layer_borrowed
-                               ? e.bank->temporary_bank_slots(local_layer, e.temp_bank_slots())
-                               : 0;
-    const int slots_bank = layer_borrowed ? temp_slots : e.bank->slots(local_layer);
-    const bool ready = !layer_borrowed && e.bank->bank_ready(local_layer);
-    std::vector<uint8_t> res_mask(size_t(E), 0);
-    if (ready) {
-        for (int exp_id = 0; exp_id < E; ++exp_id)
-            if (e.bank->resident(local_layer, exp_id)) res_mask[size_t(exp_id)] = 1;
-    }
-    const int tail_start = std::max(0, n_tokens - kDs41PlanTailTokens) * K;
-    std::vector<int> tail_cnt, total_cnt;
-    ds41_bucket_counts(buckets, tail_start, tail_cnt, total_cnt);
-    // Only preserve prior-turn VRAM residents when the new prefill is a short incremental turn (`<= 1024` tokens)
-    // or shorter than the cached conversation prefix; a long unrelated document sharing only a small chat-template
-    // header (`cached == 28 << n_tokens == 8300`) must adapt VRAM to the new document's hot tail.
-    const bool incremental_warm =
-        (cached > 0) && (n_tokens <= 1024 || n_tokens < cached) && ready && !layer_borrowed;
-    const auto proj = e.bank->begin_prefill_window(local_layer, tail_cnt, total_cnt, planned_slots,
-                                                   layer_borrowed, incremental_warm);
-    const int max_miss_lot = e.host_tier_layer_max_miss(local_layer);
-    std::vector<uint8_t> in_tier_mask;
-    const auto *ht = e.bank->host_tier();
-    const int stream_lot_cap = (ht && ht->frequency_admission()) ? 8 : 0;
-    if (ht && (stream_lot_cap > 0 || want_cpu_pf_xh)) {
-        in_tier_mask.assign(size_t(E), 0);
-        for (int exp_id = 0; exp_id < E; ++exp_id)
-            if (!buckets[size_t(exp_id)].empty() && !res_mask[size_t(exp_id)] &&
-                ht->peek(local_layer, exp_id) >= 0)
-                in_tier_mask[size_t(exp_id)] = 1;
-    }
-
-    std::vector<int> cpu_cold_ids;
-    std::vector<std::vector<int>> gpu_buckets;
-    if (want_cpu_pf_xh && !in_tier_mask.empty()) {
-        const size_t slot_b = size_t(local_layer) < e.layer_slot_bytes.size()
-                                  ? e.layer_slot_bytes[size_t(local_layer)]
-                                  : 0;
-        const double pcie_gbps = e.pcie_h2d_gbps > 0.0 ? e.pcie_h2d_gbps : 13.0;
-        double nvme_gbps = 4.0;
-        if (ht) {
-            const auto st = ht->stats();
-            const uint64_t disk_b = st.load_bytes + st.stream_read_bytes;
-            if (disk_b >= (uint64_t(256) << 20) && st.load_ms > 1.0)
-                nvme_gbps = std::clamp(double(disk_b) / (st.load_ms * 1.0e6), 1.0, 16.0);
-        }
-        const HostTierCpuTiming *cpu_cost =
-            (size_t(local_layer) < e.layer_cpu_cost.size() && e.layer_cpu_cost[size_t(local_layer)].valid())
-                ? &e.layer_cpu_cost[size_t(local_layer)]
-                : nullptr;
-        std::vector<uint8_t> vram_target_mask;
-        if (!incremental_warm && planned_slots > 0) {
-            std::vector<int> act;
-            act.reserve(size_t(E));
-            for (int exp_id = 0; exp_id < E; ++exp_id)
-                if (!buckets[size_t(exp_id)].empty()) act.push_back(exp_id);
-            const bool use_proj = proj.size() == size_t(E);
-            std::sort(act.begin(), act.end(), [&](int a, int b) {
-                if (use_proj && proj[size_t(a)] != proj[size_t(b)])
-                    return proj[size_t(a)] > proj[size_t(b)];
-                const int ta = size_t(a) < tail_cnt.size() ? tail_cnt[size_t(a)] : 0;
-                const int tb = size_t(b) < tail_cnt.size() ? tail_cnt[size_t(b)] : 0;
-                if (ta != tb) return ta > tb;
-                if (buckets[size_t(a)].size() != buckets[size_t(b)].size())
-                    return buckets[size_t(a)].size() > buckets[size_t(b)].size();
-                return a < b;
-            });
-            vram_target_mask.assign(size_t(E), 0);
-            const size_t keep = std::min(act.size(), size_t(planned_slots));
-            for (size_t i = 0; i < keep; ++i) vram_target_mask[size_t(act[i])] = 1;
-        }
-        // Always keep experts routed by the final 8 prompt tokens on GPU MMQ (`Q8_1`) rather than CPU FP32
-        // so first-token logits stay consistent across cold and warm HostTier states.
-        const int final_asg_start = std::max(0, n_tokens - 8) * K;
-        if (vram_target_mask.empty()) vram_target_mask.assign(size_t(E), 0);
-        for (size_t a = size_t(final_asg_start); a < total_asg; ++a)
-            vram_target_mask[size_t(routed_ids[a])] = 1;
-        cpu_cold_ids = ds41_select_prefill_cpu_experts(
-            buckets, res_mask, in_tier_mask, slot_b, e.cpu_exec->threads(), pcie_gbps,
-            nvme_gbps, /*max_tok_per_expert=*/16, /*max_total_asgs=*/4096, cpu_cost,
-            vram_target_mask.empty() ? nullptr : &vram_target_mask);
-        if (!cpu_cold_ids.empty() && e.host_tier_enabled_in_bank && e.host_tier) {
-            const int cls_active = e.host_tier->class_active_blocks(local_layer);
-            const int min_gpu_blocks = std::max(K * (e.host_tier_copy_back ? 2 : 1), cls_active / 4);
-            const int max_ext_pins = std::max(0, cls_active - min_gpu_blocks);
-            if (int(cpu_cold_ids.size()) > max_ext_pins) cpu_cold_ids.resize(size_t(max_ext_pins));
-        }
-        if (!cpu_cold_ids.empty()) {
-            gpu_buckets = buckets;
-            for (int exp_id : cpu_cold_ids) gpu_buckets[size_t(exp_id)].clear();
-        }
-    }
-    auto miss_lot_for_pins = [&](int pinned_cnt) -> int {
-        if (pinned_cnt <= 0 || !e.host_tier_enabled_in_bank || !e.host_tier) return max_miss_lot;
-        const int avail_blks = std::max(0, e.host_tier->class_active_blocks(local_layer) - pinned_cnt);
-        const int eff_cap = std::max(1, avail_blks / (e.host_tier_copy_back ? 2 : 1));
-        return max_miss_lot > 0 ? std::min(max_miss_lot, eff_cap) : eff_cap;
-    };
-    int active_miss_lot = miss_lot_for_pins(int(cpu_cold_ids.size()));
-    const auto &plan_buckets = cpu_cold_ids.empty() ? buckets : gpu_buckets;
-    // Under disjoint copy-back HostTier (`disjoint_tier`), target all `planned_slots` for exclusive VRAM
-    // residency (`eff_prob_slots = 0`) so cold-start and warm passes never leave 25% of VRAM holding
-    // HostTier duplicates, and run all VRAM-resident `res_ids` upfront in Lot 0 (`interleave_res = false`)
-    // before cold scan lots recycle scan slots (overlapping Lot 0 GPU MMQ with async CPU-lane execution).
-    const bool disjoint_tier = ht != nullptr && e.host_tier_copy_back;
-    const int eff_prob_slots = disjoint_tier ? 0 : ExpertHeatPolicy::probation_slots_for(planned_slots);
-    const auto planned = ds41_plan_prefill_lots(
-        plan_buckets, tail_start, res_mask, planned_slots, pf.batch_cap, layer_borrowed, temp_slots,
-        proj.empty() ? nullptr : &proj, ExpertHeatPolicy::scan_slots_for(planned_slots),
-        eff_prob_slots, &tail_cnt, active_miss_lot,
-        incremental_warm, /*interleave_res=*/!disjoint_tier, stream_lot_cap,
-        in_tier_mask.empty() ? nullptr : &in_tier_mask);
-    if (ht && ht->frequency_admission() && !layer_borrowed) {
-        // Align HostTier primary admission slots with the actual non-VRAM cold lots so experts routed to VRAM
-        // (`res_mask` or non-cold lots) never hold phantom `primary_rem` reservations.
-        std::vector<uint8_t> vram_skip = res_mask;
-        for (size_t li = 0; li < planned.lots.size(); ++li) {
-            if (li < planned.is_cold_lot.size() && planned.is_cold_lot[li]) continue;
-            for (int exp_id : planned.lots[li])
-                if (exp_id >= 0 && size_t(exp_id) < vram_skip.size()) vram_skip[size_t(exp_id)] = 1;
-        }
-        e.bank->refine_prefill_admit_mask(local_layer, tail_cnt, total_cnt, proj, vram_skip,
-                                          /*borrowed=*/false, incremental_warm);
-    }
-    if (layer_borrowed) {
-        auto &tail = borrow.hot->tail[local_layer];
-        tail = ds41_update_tail_hot(tail, planned.tail_hot, n_tokens, planned_slots);
-    }
-    struct TempBank {
-        MixedExpertCache *bank;
-        int layer;
-        ~TempBank() {
-            if (!bank) return;
-            try { bank->release_bank(layer); } catch (const std::exception &ex) {
-                std::fprintf(stderr, "deepseek41: releasing temporary bank of layer %d: %s\n", layer, ex.what());
-            }
-        }
-    } temp_bank{layer_borrowed ? e.bank.get() : nullptr, local_layer};
-
-    if (e.prof.on) {
-        uint64_t uniq = 0;
-        for (int exp_id = 0; exp_id < E; ++exp_id) uniq += !buckets[size_t(exp_id)].empty();
-        e.prof.chunk.unique += uniq;
-        e.prof.chunk.waves += planned.lots.size() + (cpu_cold_ids.empty() ? 0u : 1u);
-        for (const auto &lot : planned.lots) e.prof.chunk.requested += lot.size();
-        e.prof.chunk.requested += cpu_cold_ids.size();
-    }
-
-    const auto before = e.route_trace.prefill ? e.cache_stats() : ExpertCacheStats{};
-    size_t slice_seq = 0;
-    auto run_gpu_lot = [&](const std::vector<int> &planned_lot, bool protect_scan) {
-        size_t lot_cursor = 0;
-        while (lot_cursor < planned_lot.size()) {
-            gate.check();
-            std::vector<int> live_sub;
-            const bool whole_lot = lot_cursor == 0 &&
-                (active_miss_lot <= 0 || int(planned_lot.size()) <= active_miss_lot);
-            const std::vector<int> &lot = whole_lot
-                ? ((lot_cursor = planned_lot.size()), planned_lot)
-                : (live_sub = ds41_take_live_sublot(planned_lot, lot_cursor, active_miss_lot,
-                                                    [&](int exp_id) { return e.bank->resident(local_layer, exp_id); }));
-            const auto phys = e.bank->prepare_prefill_lot(local_layer, lot, layer_borrowed ? temp_slots : 0, protect_scan);
-
-            auto run_lot_slice = [&](size_t slice_off, size_t slice_lim, bool first_slice) {
-                const auto g = e.bank->gate(), u = e.bank->up(), dm = e.bank->down();
-                const auto lay = e.bank->bank_layout(local_layer);
-                auto cublas_min_toks = [&](const Mat &m, int piece_idx, int rows, int cols) -> int {
-                    if (H < 1024 || F < 1024 || !m.fmt || m.fmt->basis() != Basis::Plain ||
-                        !e.dequant_half || lay.piece[2 * piece_idx] == 0 || !tqllm::has_mma_m16n8())
-                        return INT_MAX;
-                    const int fid = m.fmt->gemm_f32_id();
-                    if (e.tiled_experts && tiled_block_bytes(fid) > 0) return INT_MAX;
-                    if (size_t(rows) * size_t(cols) > e.dequant_half_elems) return INT_MAX;
-                    return mmq_supports(fid, cols) ? 512 : 256;
-                };
-                const int gu_min = std::max(cublas_min_toks(g, 0, F, H), cublas_min_toks(u, 1, F, H));
-                const int dn_min = cublas_min_toks(dm, 2, H, F);
-
-                int cap = 1, a_batch = 0;
-                struct SlotSpan { int z; int a_off; int cnt; };
-                std::vector<SlotSpan> slot_spans;
-                slot_spans.reserve(lot.size());
-                for (size_t i = 0; i < lot.size(); ++i) {
-                    const int exp_id = lot[i], z = phys[i];
-                    const auto &asgs = buckets[size_t(exp_id)];
-                    const size_t begin_j = slice_lim == SIZE_MAX ? 0 : slice_off;
-                    const size_t end_j = slice_lim == SIZE_MAX ? asgs.size() : std::min(asgs.size(), slice_off + slice_lim);
-                    const int c = int(end_j - begin_j);
-                    if (c > cap) cap = c;
-                    slot_spans.push_back({z, a_batch, c});
-                    a_batch += c;
-                }
-                std::vector<uint8_t> is_gu_fast(slot_spans.size(), 0), is_dn_fast(slot_spans.size(), 0);
-                bool has_gu_fast = false, has_gu_rem = false, has_dn_fast = false, has_dn_rem = false;
-                for (size_t i = 0; i < slot_spans.size(); ++i) {
-                    const int c = slot_spans[i].cnt;
-                    if (c <= 0) continue;
-                    if (c >= gu_min) { is_gu_fast[i] = 1; has_gu_fast = true; }
-                    else has_gu_rem = true;
-                    if (c >= dn_min) { is_dn_fast[i] = 1; has_dn_fast = true; }
-                    else has_dn_rem = true;
-                }
-
-                const size_t group_ints = size_t(slots_bank) * size_t(cap);
-                const int buf = int(slice_seq++ & 1u);
-                const size_t need_ints = 2u * size_t(slots_bank) + group_ints + size_t(a_batch) * 2;
-                int *meta = pf.ensure_meta(buf, need_ints);
-                pf.ensure_groups(buf, group_ints);
-                int *h_counts_gu = meta;
-                int *h_counts_dn = h_counts_gu + slots_bank;
-                int *h_groups = h_counts_dn + slots_bank;
-                int *h_tok_of = h_groups + group_ints;
-                int *h_asg_of = h_tok_of + a_batch;
-
-                std::memset(h_counts_gu, 0, 2u * size_t(slots_bank) * sizeof(int));
-                int a_local = 0;
-                for (size_t i = 0; i < lot.size(); ++i) {
-                    const int exp_id = lot[i], z = phys[i];
-                    const auto &asgs = buckets[size_t(exp_id)];
-                    const size_t begin_j = slice_lim == SIZE_MAX ? 0 : slice_off;
-                    const size_t end_j = slice_lim == SIZE_MAX ? asgs.size() : std::min(asgs.size(), slice_off + slice_lim);
-                    const int cnt = slot_spans[i].cnt;
-                    h_counts_gu[z] = is_gu_fast[i] ? 0 : cnt;
-                    h_counts_dn[z] = is_dn_fast[i] ? 0 : cnt;
-                    int *g_row = h_groups + size_t(z) * size_t(cap);
-                    for (size_t j = begin_j; j < end_j; ++j) {
-                        const int a_glob = asgs[j];
-                        g_row[j - begin_j] = a_local;
-                        h_tok_of[a_local] = a_glob / K;
-                        h_asg_of[a_local] = a_glob;
-                        ++a_local;
-                    }
-                }
-
-                cudaStream_t m_s = e.bank_miss_stream ? e.bank_miss_stream : e.s();
-                if (has_gu_rem || has_dn_rem) {
-                    const int *init_counts = has_gu_rem ? h_counts_gu : h_counts_dn;
-                    ds41_check(cudaMemcpyAsync(pf.d_counts[buf], init_counts, size_t(slots_bank) * sizeof(int),
-                                               cudaMemcpyHostToDevice, m_s), "uploading expert counts");
-                    ds41_check(cudaMemcpyAsync(pf.d_groups[buf], h_groups, group_ints * sizeof(int),
-                                               cudaMemcpyHostToDevice, m_s), "uploading expert groups");
-                }
-                ds41_check(cudaMemcpyAsync(pf.d_tok_of[buf], h_tok_of, size_t(a_batch) * sizeof(int),
-                                          cudaMemcpyHostToDevice, m_s), "uploading expert token map");
-                ds41_check(cudaMemcpyAsync(pf.d_asg_of[buf], h_asg_of, size_t(a_batch) * sizeof(int),
-                                          cudaMemcpyHostToDevice, m_s), "uploading expert assignment map");
-                if (m_s != e.s()) {
-                    ds41_check(cudaEventRecord(pf.meta_done[buf], m_s), "recording prefill metadata done event");
-                    ds41_check(cudaStreamWaitEvent(e.s(), pf.meta_done[buf], 0), "waiting for prefill metadata upload");
-                }
-                if (first_slice) e.bank->wait_misses();
-                ds41_gather_rows_h(src_xh, pf.d_tok_of[buf], pf.batch_xh, a_batch, H, e.s());
-                e.lap(Ds41Prof::load);
-
-                auto run_cublas_slot = [&](const Mat &m, int piece_idx, int rows, int cols, int z,
-                                           const __half *x_in, __half *y_out, int cnt) {
-                    Mat slot_m = m;
-                    slot_m.rows = rows;
-                    slot_m.cols = cols;
-                    slot_m.p = static_cast<const uint8_t *>(m.p) + size_t(z) * lay.piece[2 * piece_idx];
-                    slot_m.aux = lay.piece[2 * piece_idx + 1]
-                                     ? static_cast<const uint8_t *>(m.aux) + size_t(z) * lay.piece[2 * piece_idx + 1]
-                                     : nullptr;
-                    e.dequant_owner = nullptr;
-                    m.fmt->dequant_h(slot_m, e.dequant_half, e.s());
-                    const float one = 1.f, zero = 0.f;
-                    const cublasStatus_t st = cublasGemmEx(
-                        e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rows, cnt, cols, &one,
-                        e.dequant_half, CUDA_R_16F, cols, x_in, CUDA_R_16F, cols, &zero,
-                        y_out, CUDA_R_16F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-                    if (st != CUBLAS_STATUS_SUCCESS)
-                        throw std::runtime_error("deepseek41: expert cuBLAS GEMM failed with status " + std::to_string(st));
-                };
-                auto run_proj = [&](const Mat &m, int rows, int cols, const __half *xin,
-                                    __nv_bfloat16 *yout, void *yq, int &q_mode, const int *host_counts,
-                                    const __nv_bfloat16 *fuse_gate = nullptr, __half *fuse_act = nullptr,
-                                    float fuse_clamp = 0.f) -> bool {
-                    const int fid = m.fmt->gemm_f32_id();
-                    if (yq && mmq_supports(fid, cols)) {
-                        const int mode = mmq_act_layout(fid);
-                        if (q_mode != mode) {
-                            mmq_quantize_act(xin, a_batch, cols, yq, e.s(), mode);
-                            q_mode = mode;
-                        }
-                        if (!mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux,
-                                             e.tiled_experts && tiled_block_bytes(fid) > 0, rows, cols,
-                                             pf.d_counts[buf], host_counts, pf.d_groups[buf], cap, slots_bank, 1, yq,
-                                             a_batch, yout, pf.d_tiles, pf.tiles_cap, e.s(), fuse_gate, fuse_act, 0,
-                                             fuse_clamp)) {
-                            throw std::runtime_error(std::string("deepseek41: MMQ expert GEMM refused ") + m.fmt->name());
-                        }
-                        return fuse_act != nullptr;
-                    }
-                    if (!m.fmt->expert_gemm_with_host_counts(m, xin, yout, rows, pf.d_counts[buf], host_counts,
-                                                             pf.d_groups[buf], cap, slots_bank, 1, true, e.s()))
-                        throw std::runtime_error(std::string("deepseek41: no grouped expert GEMM for ") + m.fmt->name());
-                    return false;
-                };
-
-                if (has_gu_fast) {
-                    __half *batch_gate_h = reinterpret_cast<__half *>(pf.batch_gate_b);
-                    __half *batch_up_h = reinterpret_cast<__half *>(pf.batch_up_b);
-                    for (size_t i = 0; i < slot_spans.size(); ++i) {
-                        if (!is_gu_fast[i]) continue;
-                        const auto &sp = slot_spans[i];
-                        const __half *x_sl = pf.batch_xh + size_t(sp.a_off) * H;
-                        __half *g_sl = batch_gate_h + size_t(sp.a_off) * F;
-                        __half *u_sl = batch_up_h + size_t(sp.a_off) * F;
-                        run_cublas_slot(g, 0, F, H, sp.z, x_sl, g_sl, sp.cnt);
-                        run_cublas_slot(u, 1, F, H, sp.z, x_sl, u_sl, sp.cnt);
-                    }
-                    for (size_t i = 0; i < slot_spans.size(); ) {
-                        if (!is_gu_fast[i] || slot_spans[i].cnt <= 0) { ++i; continue; }
-                        const int off = slot_spans[i].a_off;
-                        int rows_run = 0;
-                        while (i < slot_spans.size() && is_gu_fast[i]) rows_run += slot_spans[i++].cnt;
-                        moe_common::swiglu_clamp_f16(batch_gate_h + size_t(off) * F, batch_up_h + size_t(off) * F,
-                                                     pf.batch_act + size_t(off) * F, rows_run * F, limit, e.s());
-                    }
-                }
-                if (has_gu_rem) {
-                    int qx_mode = -1;
-                    run_proj(g, F, H, pf.batch_xh, pf.batch_gate_b, pf.mq_x, qx_mode, h_counts_gu);
-                    if (!run_proj(u, F, H, pf.batch_xh, pf.batch_up_b, pf.mq_x, qx_mode, h_counts_gu,
-                                  pf.batch_gate_b, pf.batch_act, limit)) {
-                        if (!has_gu_fast) {
-                            moe_common::swiglu_clamp_bf16(pf.batch_gate_b, pf.batch_up_b, pf.batch_act, a_batch * F, limit, e.s());
-                        } else {
-                            for (size_t i = 0; i < slot_spans.size(); ) {
-                                if (is_gu_fast[i] || slot_spans[i].cnt <= 0) { ++i; continue; }
-                                const int off = slot_spans[i].a_off;
-                                int rows_run = 0;
-                                while (i < slot_spans.size() && !is_gu_fast[i]) rows_run += slot_spans[i++].cnt;
-                                moe_common::swiglu_clamp_bf16(pf.batch_gate_b + size_t(off) * F,
-                                                              pf.batch_up_b + size_t(off) * F,
-                                                              pf.batch_act + size_t(off) * F,
-                                                              rows_run * F, limit, e.s());
-                            }
-                        }
-                    }
-                }
-
-                if (has_dn_fast) {
-                    __half *batch_down_h = reinterpret_cast<__half *>(pf.batch_down_b);
-                    for (size_t i = 0; i < slot_spans.size(); ++i) {
-                        if (!is_dn_fast[i]) continue;
-                        const auto &sp = slot_spans[i];
-                        __half *d_sl = batch_down_h + size_t(sp.a_off) * H;
-                        run_cublas_slot(dm, 2, H, F, sp.z, pf.batch_act + size_t(sp.a_off) * F, d_sl, sp.cnt);
-                        if (down_b_dst)
-                            ds41_scatter_rows_f16_to_bf16(d_sl, pf.d_asg_of[buf] + sp.a_off, down_b_dst, sp.cnt, H, e.s());
-                        else
-                            ds41_weighted_scatter_add_f16_f32_unique(d_sl, pf.d_asg_of[buf] + sp.a_off, weights_dst,
-                                                                     y_dst, sp.cnt, H, K, e.s());
-                    }
-                }
-                if (has_dn_rem) {
-                    if (has_gu_rem && is_gu_fast != is_dn_fast) {
-                        ds41_check(cudaMemcpyAsync(pf.d_counts[buf], h_counts_dn, size_t(slots_bank) * sizeof(int),
-                                                   cudaMemcpyHostToDevice, e.s()), "updating down remainder counts");
-                    }
-                    int qa_mode = -1;
-                    run_proj(dm, H, F, pf.batch_act, pf.batch_down_b, pf.mq_a, qa_mode, h_counts_dn);
-                    if (!has_dn_fast) {
-                        if (down_b_dst)
-                            ds41_scatter_rows_bf16(pf.batch_down_b, pf.d_asg_of[buf], down_b_dst, a_batch, H, e.s());
-                        else
-                            ds41_weighted_scatter_add_bf16_f32(pf.batch_down_b, pf.d_asg_of[buf], weights_dst, y_dst,
-                                                               a_batch, H, K, e.s());
-                    } else {
-                        for (size_t i = 0; i < slot_spans.size(); ) {
-                            if (is_dn_fast[i] || slot_spans[i].cnt <= 0) { ++i; continue; }
-                            const int off = slot_spans[i].a_off;
-                            int rows_run = 0;
-                            while (i < slot_spans.size() && !is_dn_fast[i]) rows_run += slot_spans[i++].cnt;
-                            if (down_b_dst)
-                                ds41_scatter_rows_bf16(pf.batch_down_b + size_t(off) * H, pf.d_asg_of[buf] + off, down_b_dst,
-                                                       rows_run, H, e.s());
-                            else
-                                ds41_weighted_scatter_add_bf16_f32(pf.batch_down_b + size_t(off) * H, pf.d_asg_of[buf] + off,
-                                                                   weights_dst, y_dst, rows_run, H, K, e.s());
-                        }
-                    }
-                }
-                ds41_check(cudaEventRecord(pf.meta_ev[buf], e.s()), "recording prefill metadata event");
-                e.lap(Ds41Prof::expert);
-            };
-            if (lot.size() == 1 && int(buckets[size_t(lot[0])].size()) > pf.batch_cap) {
-                const size_t sz = buckets[size_t(lot[0])].size();
-                for (size_t off = 0; off < sz; off += size_t(pf.batch_cap))
-                    run_lot_slice(off, size_t(pf.batch_cap), off == 0);
-            } else {
-                run_lot_slice(0, SIZE_MAX, true);
-            }
-        }
-    };
-
-    size_t start_li = 0;
-    if (!cpu_cold_ids.empty() && !planned.lots.empty() &&
-        (planned.is_cold_lot.empty() || planned.is_cold_lot[0] == 0)) {
-        run_gpu_lot(planned.lots[0], false);
-        (void)cudaStreamQuery(e.s());
-        start_li = 1;
-    }
-
-    struct AsyncCpuPrefillGuard {
-        HostTierCpuExec *exec = nullptr;
-        MixedExpertCache *cache = nullptr;
-        int layer = -1;
-        std::vector<int> ext_blocks;
-        ~AsyncCpuPrefillGuard() {
-            if (exec && exec->async_active()) {
-                try { exec->wait_async(); } catch (...) {}
-            }
-            if (cache && !ext_blocks.empty()) {
-                try { cache->unpin_host_tier_ext(layer, ext_blocks); } catch (...) {}
-            }
-        }
-    } async_cpu_guard;
-
-    std::vector<int> cpu_fallback_ids;
-    int total_cpu_out = 0;
-    uint64_t cpu_done_exp = 0;
-    if (!cpu_cold_ids.empty()) {
-        std::vector<const char *> cpu_ptrs;
-        e.bank->pin_host_tier_ram_hits_ext(local_layer, cpu_cold_ids, cpu_ptrs, async_cpu_guard.ext_blocks);
-        async_cpu_guard.cache = e.bank.get();
-        async_cpu_guard.layer = local_layer;
-        active_miss_lot = miss_lot_for_pins(int(async_cpu_guard.ext_blocks.size()));
-
-        size_t est_asgs = 0;
-        for (size_t i = 0; i < cpu_cold_ids.size(); ++i)
-            if (cpu_ptrs[i]) est_asgs += buckets[size_t(cpu_cold_ids[i])].size();
-        if (est_asgs > 0) {
-            if (pf.cpu_out_pending && pf.cpu_out_ev) {
-                ds41_check(cudaEventSynchronize(pf.cpu_out_ev),
-                           "waiting for prior layer CPU prefill output upload");
-                pf.cpu_out_pending = false;
-            }
-            pf.ensure_cpu_out(est_asgs, H);
-            std::vector<HostTierCpuAssignment> cpu_asgs;
-            cpu_asgs.reserve(est_asgs);
-            for (size_t i = 0; i < cpu_cold_ids.size(); ++i) {
-                const int exp_id = cpu_cold_ids[i];
-                const char *blk = cpu_ptrs[i];
-                if (!blk) {
-                    cpu_fallback_ids.push_back(exp_id);
-                    continue;
-                }
-                ++cpu_done_exp;
-                for (int a_glob : buckets[size_t(exp_id)]) {
-                    pf.h_cpu_asg[total_cpu_out] = a_glob;
-                    cpu_asgs.push_back({a_glob / K, total_cpu_out, exp_id, blk});
-                    ++total_cpu_out;
-                }
-            }
-            if (xh_d2h_pending) {
-                ds41_check(cudaEventSynchronize(pf.xh_done_ev),
-                           "waiting for layer-major CPU activation D2H");
-                xh_d2h_pending = false;
-            }
-            async_cpu_guard.exec = e.cpu_exec.get();
-            e.cpu_exec->start_async_f16(e.layer_cpu_desc[size_t(local_layer)],
-                                        reinterpret_cast<const uint16_t *>(pf.h_cpu_xh), n_tokens,
-                                        std::move(cpu_asgs), pf.h_cpu_out);
-        } else {
-            for (int exp_id : cpu_cold_ids) cpu_fallback_ids.push_back(exp_id);
-        }
-    }
-    if (xh_d2h_pending) {
-        ds41_check(cudaStreamWaitEvent(e.s(), pf.xh_done_ev, 0),
-                   "ordering unused layer-major CPU activation D2H");
-        xh_d2h_pending = false;
-    }
-
-    for (size_t li = start_li; li < planned.lots.size(); ++li) {
-        const bool protect_scan = li < planned.is_cold_lot.size() && planned.is_cold_lot[li] != 0;
-        run_gpu_lot(planned.lots[li], protect_scan);
-    }
-    if (!cpu_fallback_ids.empty()) {
-        const size_t fb_cap = size_t(std::max(1, ExpertHeatPolicy::scan_slots_for(planned_slots)));
-        for (size_t off = 0; off < cpu_fallback_ids.size(); off += fb_cap) {
-            const size_t end = std::min(cpu_fallback_ids.size(), off + fb_cap);
-            std::vector<int> fb_lot(cpu_fallback_ids.begin() + ptrdiff_t(off),
-                                    cpu_fallback_ids.begin() + ptrdiff_t(end));
-            run_gpu_lot(fb_lot, /*protect_scan=*/true);
-        }
-    }
-
-    if (total_cpu_out > 0) {
-        const double cpu_ms = e.cpu_exec->wait_async();
-        e.bank->unpin_host_tier_ext(local_layer, async_cpu_guard.ext_blocks);
-        async_cpu_guard.ext_blocks.clear();
-        async_cpu_guard.exec = nullptr;
-        async_cpu_guard.cache = nullptr;
-        const size_t dev_cap = size_t(std::min(e.chunk, HostTierCpuExec::kMaxTokens)) * size_t(K);
-        for (int off = 0; off < total_cpu_out; off += int(dev_cap)) {
-            const int cnt = std::min<int>(int(dev_cap), total_cpu_out - off);
-            ds41_check(cudaMemcpyAsync(e.cpu_out_dev_b, pf.h_cpu_out + size_t(off) * size_t(H),
-                                       size_t(cnt) * size_t(H) * sizeof(uint16_t),
-                                       cudaMemcpyHostToDevice, e.s()),
-                       "uploading concurrent CPU prefill expert outputs");
-            ds41_check(cudaMemcpyAsync(e.cpu_asg_dev_ids, pf.h_cpu_asg + off,
-                                       size_t(cnt) * sizeof(int),
-                                       cudaMemcpyHostToDevice, e.s()),
-                       "uploading concurrent CPU prefill assignment IDs");
-            if (down_b_dst)
-                ds41_scatter_rows_bf16(e.cpu_out_dev_b, e.cpu_asg_dev_ids, down_b_dst, cnt, H, e.s());
-            else
-                ds41_weighted_scatter_add_bf16_f32(e.cpu_out_dev_b, e.cpu_asg_dev_ids, weights_dst, y_dst, cnt, H,
-                                                   K, e.s());
-        }
-        if (!pf.cpu_out_ev)
-            ds41_check(cudaEventCreateWithFlags(&pf.cpu_out_ev, cudaEventDisableTiming),
-                       "creating CPU prefill output event");
-        ds41_check(cudaEventRecord(pf.cpu_out_ev, e.s()), "recording CPU prefill output event");
-        pf.cpu_out_pending = true;
-        if (e.prof.on) {
-            e.prof.chunk.cpu_experts += cpu_done_exp;
-            e.prof.chunk.cpu_asgs += uint64_t(total_cpu_out);
-            e.prof.chunk.cpu_ms += cpu_ms;
-        }
-    }
-    if (layer_borrowed) {
-        temp_bank.bank = nullptr;
-        e.bank->release_bank(local_layer);
-    }
-    if (e.route_trace.prefill) {
-        std::vector<int> trace_ids(routed_ids, routed_ids + total_asg);
-        e.trace_prefill_layer(l, wpos, n_tokens, trace_ids, before);
-    }
-    if (down_b_dst)
-        moe_common::moe_sum(down_b_dst, weights_dst, e.cfg.n_expert_shared ? y_dst : nullptr, y_dst, K, H, e.s(),
-                            n_tokens);
-}
-
-
 Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     if (prefill_work_fits(win_cap, cand_stride)) {
         pf_work->cand_stride = cand_stride;
@@ -999,7 +430,8 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     const int H = cfg.hidden, hc = cfg.hc_mult, F = cfg.ff_exp, K = cfg.n_experts_used, E = cfg.n_experts;
     const int D = cfg.head_dim;
     const int max_slots = bank->slots();
-    const Ds41PrefillLayout layout = ds41_prefill_layout(work_shape(), win_cap);
+    const int bcap = pf_batch_cap_for(win_cap);
+    const Ds41PrefillLayout layout = ds41_prefill_layout(work_shape(), win_cap, bcap);
     auto w = std::make_unique<Ds41PrefillWork>();
     w->stream = s();
     w->miss_stream = bank_miss_stream;
@@ -1046,8 +478,8 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     w->batch_xh = w->alloc<__half>(size_t(w->batch_cap) * H);
     const size_t slab_bytes = layout.bg_b + layout.bu_b + layout.ba_b + layout.bd_b;
     const size_t xh_bytes = align256(w->xh_halfs * sizeof(__half));
-    const size_t mq_x_bytes = (H % 128 == 0) ? align256(mmq_act_bytes(w->batch_cap, H)) : 0u;
-    const size_t mq_a_bytes = (F % 128 == 0) ? align256(mmq_act_bytes(w->batch_cap, F)) : 0u;
+    const size_t mq_x_bytes = (pf_needs_mmq && H % 128 == 0) ? align256(mmq_act_bytes(w->batch_cap, H)) : 0u;
+    const size_t mq_a_bytes = (pf_needs_mmq && F % 128 == 0) ? align256(mmq_act_bytes(w->batch_cap, F)) : 0u;
     const size_t dq_total_bytes = align256(slab_bytes) + xh_bytes + mq_x_bytes + mq_a_bytes;
     w->dq_slab = w->alloc<uint8_t>(dq_total_bytes);
     w->dq_slab_halfs = dq_total_bytes / sizeof(__half);
@@ -1061,8 +493,9 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     w->batch_up_b = reinterpret_cast<__nv_bfloat16 *>(w->batch_slab + layout.bg_b);
     w->batch_act = reinterpret_cast<__half *>(w->batch_slab + layout.bg_b + layout.bu_b);
     w->batch_down_b = reinterpret_cast<__nv_bfloat16 *>(w->batch_slab + layout.bg_b + layout.bu_b + layout.ba_b);
+    const int counts_slots = std::max(max_slots, bank->transient_scratch_slots());
     for (int b = 0; b < 2; ++b) {
-        w->d_counts[b] = w->alloc<int>(size_t(max_slots));
+        w->d_counts[b] = w->alloc<int>(size_t(counts_slots));
         w->d_tok_of[b] = w->alloc<int>(size_t(w->batch_cap));
         w->d_asg_of[b] = w->alloc<int>(size_t(w->batch_cap));
     }
@@ -1107,15 +540,20 @@ Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride, s
         planned_bytes[l] = layer_slot_bytes[l] * size_t(layer_planned_slots[l]) + kExpertBankMaxPadding;
         built[l] = bank->bank_ready(int(l)) ? 1 : 0;
         if (!built[l]) unbuilt_bytes += planned_bytes[l];
-        const int temp_slots = std::min(layer_planned_slots[l], temp_bank_slots());
-        max_temp_bank = std::max(max_temp_bank, layer_slot_bytes[l] * size_t(temp_slots) + kExpertBankMaxPadding);
+        const bool can_scratch = !route_trace.on && !prof.on && host_tier_enabled_in_bank && host_tier &&
+                                 bank->transient_scratch_slots() >= 2 && bank->has_layout(int(l));
+        if (!can_scratch) {
+            const int temp_slots = std::min(layer_planned_slots[l], temp_bank_slots());
+            max_temp_bank = std::max(max_temp_bank, layer_slot_bytes[l] * size_t(temp_slots) + kExpertBankMaxPadding);
+        }
     }
+    const size_t borrow_spare = ds41_borrow_spare_bytes(max_temp_bank);
     const size_t free_now = device_free_bytes();
     const size_t effective_free = free_now > unbuilt_bytes ? free_now - unbuilt_bytes : 0;
-    if (!force_borrow && effective_free >= need_work + kDs41BorrowSpare) return out;
+    if (!force_borrow && effective_free >= need_work + borrow_spare) return out;
 
     // Need temporary room for pf_work + one temporary bank while keeping VRAM safe.
-    const size_t need_with_temp = need_work + max_temp_bank + kDs41BorrowSpare;
+    const size_t need_with_temp = need_work + max_temp_bank + borrow_spare;
     const size_t deficit = force_borrow ? SIZE_MAX
                                         : (need_with_temp > effective_free ? need_with_temp - effective_free : 0);
 
@@ -1128,9 +566,9 @@ Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride, s
     }
 
     const size_t rem_release = deficit > covered ? deficit - covered : 0;
-    if (force_borrow || rem_release > 0 || free_now < need_work + max_temp_bank + kDs41BorrowSpare) {
-        const size_t raw_deficit = (need_work + max_temp_bank + kDs41BorrowSpare > free_now)
-                                       ? (need_work + max_temp_bank + kDs41BorrowSpare - free_now) : 0;
+    if (force_borrow || rem_release > 0 || free_now < need_work + max_temp_bank + borrow_spare) {
+        const size_t raw_deficit = (need_work + max_temp_bank + borrow_spare > free_now)
+                                       ? (need_work + max_temp_bank + borrow_spare - free_now) : 0;
         const size_t ask_release = std::max(rem_release, raw_deficit);
         Ds41BankHooks hooks;
         hooks.lru_layers = [this] { return bank->banks_lru(); };
@@ -1153,7 +591,7 @@ Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride, s
         if (lru_bytes > 0) {
             const size_t clamped_release = std::min(ask_release, lru_bytes);
             const auto lent = out.ledger->borrow(clamped_release, force_borrow ? BorrowMode::All : BorrowMode::Auto, 0,
-                                                 need_work + max_temp_bank, {}, kDs41BorrowSpare);
+                                                 need_work + max_temp_bank, {}, borrow_spare);
             for (int l : lent) out.is_borrowed[size_t(l)] = 1;
         }
     }
@@ -1184,7 +622,7 @@ void Ds41Cuda::release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refi
         const auto tit = borrow.hot->tail.find(l);
         if (tit == borrow.hot->tail.end() || tit->second.empty()) continue;
         try {
-            seed_refill(l, tit->second);
+            seed_refill(l, tit->second, /*full_ram_seed=*/true);
         } catch (const std::exception &) {
             break;  // falls back to lazy rebuild on first decode step
         }
@@ -1272,9 +710,41 @@ int Ds41Cuda::drip_refill_quietly(size_t budget) {
     }
 }
 
-void Ds41Cuda::seed_refill(int l, const std::vector<int> &experts) {
-    const size_t cap = size_t(std::max(0, bank->slots(l)));
-    const size_t limit = std::min(experts.size(), cap);
+void Ds41Cuda::seed_refill(int l, const std::vector<int> &experts, bool full_ram_seed) {
+    const int bank_cap = std::max(0, bank->slots(l));
+    if (!bank_cap) return;
+    if (host_tier_enabled_in_bank && host_tier) {
+        const int cap = (size_t(l) < layer_planned_slots.size() && layer_planned_slots[size_t(l)] > 0)
+                            ? std::min(layer_planned_slots[size_t(l)], bank_cap)
+                            : bank_cap;
+        // Cold unbuilt layers fill all RAM-resident hot experts upfront so turn-1 decode starts with full banks;
+        // warm 1-layer borrows seed only the hottest 24 RAM experts synchronously (~22 ms) and drip the rest
+        // during peer-wait to avoid a post-TTFT pause between token 1 and token 2.
+        const int seed_lim = full_ram_seed ? cap : std::min(cap, 24);
+        std::vector<int> ram_seed, rest;
+        ram_seed.reserve(size_t(seed_lim));
+        rest.reserve(experts.size());
+        for (int id : experts) {
+            if (int(ram_seed.size()) < seed_lim && host_tier->peek(l, id) >= 0 &&
+                std::find(ram_seed.begin(), ram_seed.end(), id) == ram_seed.end())
+                ram_seed.push_back(id);
+            else rest.push_back(id);
+        }
+        if (!ram_seed.empty()) {
+            for (size_t off = 0; off < ram_seed.size(); off += 16u) {
+                const size_t cnt = std::min<size_t>(16u, ram_seed.size() - off);
+                bank->prepare_for_compute(l, std::vector<int>(ram_seed.begin() + ptrdiff_t(off),
+                                                              ram_seed.begin() + ptrdiff_t(off + cnt)));
+            }
+            if (!rest.empty() && int(ram_seed.size()) < cap) {
+                const size_t rem_cap = size_t(cap) - ram_seed.size();
+                if (rest.size() > rem_cap) rest.resize(rem_cap);
+                bank->queue_refill(l, rest);
+            }
+            return;
+        }
+    }
+    const size_t limit = std::min(experts.size(), size_t(bank_cap));
     const size_t seed_n = std::min<size_t>(limit, size_t(kDs41RefillSeedSlots));
     if (!seed_n) return;
     bank->prepare_for_compute(l, std::vector<int>(experts.begin(), experts.begin() + ptrdiff_t(seed_n)));
@@ -1318,8 +788,10 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             lap(Ds41Prof::embed);
         } else {
             gate.follow();
+            const auto t_rw0 = tier_log.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
             relay_buffers(incoming, false, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand, pf.cand_stride);
             synchronize_blocking("waiting for incoming prefill peer relay");
+            if (tier_log.on) tier_log.pf.relay_ms += Ds41Prof::ms_between(t_rw0, Ds41Prof::Clock::now());
             lap(Ds41Prof::relay_wait);
         }
 
@@ -1388,6 +860,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             }
         }
 
+        // Kick off Engram prefetch for the earliest Engram layer (e.g. L1) before L0 runs.
+        maybe_prefetch_engram(lo - 1);
         for (int l = lo; l < hi; ++l) {
             gate.check();
             const auto &w = local[l - lo];
@@ -1395,7 +869,9 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             // DSpark taps the uniform stream mean ENTERING each target layer (before layer l runs).
             if (dspark_keep_n > 0) dspark->capture_tap(l, pf.h, nullptr, dspark_keep_off, dspark_keep_n);
             // Activate only when n * K >= kDs41BatchAssign so GEMM batching depends solely on n, never on retained pf_work size.
-            const size_t big_in_elems = (size_t(n) * size_t(K) >= size_t(kDs41BatchAssign)) ? size_t(pf.batch_cap) * H : 0;
+            const size_t big_in_elems = (size_t(n) * size_t(K) >= size_t(kDs41BatchAssign))
+                                            ? size_t(std::min(pf.batch_cap, pf_batch_cap_for(n))) * H
+                                            : 0;
             {
             // Reuse pf.batch_xh (dead outside the routed expert lot loop) so dense prefill GEMMs run in one full batch.
             ScopedInputHalf big_in(input_half, input_half_elems, pf.batch_xh, big_in_elems);
@@ -1446,8 +922,10 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             }
             // Prefetch upcoming Engram layer while this layer's GPU/CPU attention + MoE run.
             maybe_prefetch_engram(l);
+            const auto t_attn0 = tier_log.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
             run_prefill_attn_sublayer(*this, w, l, local_layer, wpos, n, attn_chunk, pf, nullptr,
                                       ckv_f16_cache.buf ? &ckv_f16_cache : nullptr);
+            if (tier_log.on) tier_log.pf.attn_ms += Ds41Prof::ms_between(t_attn0, Ds41Prof::Clock::now());
             }
 
             // FFN sublayer: mHC prepare, router, shared expert, and routed experts.
@@ -1459,9 +937,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 const size_t total_asg = size_t(n) * K;
                 const bool layer_borrowed = size_t(local_layer) < borrow.is_borrowed.size() && borrow.is_borrowed[size_t(local_layer)];
                 const bool allow_window_cpu_lane = (n <= kDs41PlanPrefillMax);
-                const bool want_cpu_pf_xh = allow_window_cpu_lane && n <= kDs41PlanPrefillMax && !layer_borrowed &&
+                const bool layer_ready_for_cpu =
+                    bank && (layer_borrowed ? bank->has_layout(local_layer) : bank->bank_ready(local_layer));
+                const bool want_cpu_pf_xh = allow_window_cpu_lane && n <= kDs41PlanPrefillMax &&
                                             cpu_lane_active(local_layer) && !route_trace.on &&
-                                            bank && bank->bank_ready(local_layer) && bank->host_tier() != nullptr &&
+                                            layer_ready_for_cpu && bank->host_tier() != nullptr &&
                                             bank->host_tier()->has_layer(local_layer) &&
                                             bank->host_tier()->layer_resident(local_layer) > 0 &&
                                             cpu_out_dev_b && cpu_asg_dev_ids;
@@ -1491,7 +971,9 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     ds41_check(cudaEventRecord(pf.xh_done_ev, d2h_s), "recording layer-major CPU activation D2H event");
                     xh_d2h_pending = true;
                 }
+                const auto t_sh0 = tier_log.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
                 run_prefill_shared_expert_sublayer(*this, w, l, n, attn_chunk, pf);
+                if (tier_log.on) tier_log.pf.shared_ms += Ds41Prof::ms_between(t_sh0, Ds41Prof::Clock::now());
                 }
 
                 // v3 full-bank fast path: 100% GPU resident routing + MMQ device tiles (zero D2H sync, zero CPU bucketing).

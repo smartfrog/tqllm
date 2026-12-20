@@ -645,6 +645,42 @@ int main(int argc, char ** argv) try {
               std::memcmp(tail.data(), src.data() + tail_off, 500) == 0,
               "read_direct_at: EOF short read exact");
     }
+    {   // os::ReadFile::read_direct_at multi-chunk (> 1 MiB, exercises Linux io_uring chunked O_DIRECT path)
+        const fs::path df = dir / "direct_large.bin";
+        const size_t total = 1536 * 1024 + 517;  // 1.5 MiB + odd tail
+        std::vector<char> src(total);
+        for (size_t i = 0; i < total; ++i) src[i] = char(((i * 197u) ^ (i >> 7) ^ 0x5Au) & 0xFFu);
+        {
+            std::ofstream os(df, std::ios::binary);
+            os.write(src.data(), std::streamsize(src.size()));
+        }
+        os::ReadFile rf(df.string());
+        check(rf.ok(), "read_direct_at large: open temp file");
+        // 1) Aligned 1 MiB zero-copy read across 4 x 256 KiB chunks.
+        const size_t aligned_n = 1024 * 1024;
+        std::vector<char> aligned_raw(aligned_n + 4096);
+        auto addr = reinterpret_cast<uintptr_t>(aligned_raw.data());
+        char * aligned_dst = reinterpret_cast<char *>((addr + 4095u) & ~uintptr_t(4095u));
+        check(rf.read_direct_at(aligned_dst, aligned_n, 4096) == int64_t(aligned_n) &&
+              std::memcmp(aligned_dst, src.data() + 4096, aligned_n) == 0,
+              "read_direct_at large: aligned 1 MiB multi-chunk exact");
+        // 2) Unaligned 1.2 MiB bounce read across >4 chunks.
+        const size_t un_n = 1200 * 1024 + 19;
+        std::vector<char> unaligned(un_n + 16);
+        check(rf.read_direct_at(unaligned.data() + 5, un_n, 311) == int64_t(un_n) &&
+              std::memcmp(unaligned.data() + 5, src.data() + 311, un_n) == 0,
+              "read_direct_at large: unaligned 1.2 MiB multi-chunk bounce exact");
+        // 3) Aligned multi-chunk read crossing EOF (short read on final chunk).
+        const size_t cross_off = 512 * 1024;
+        const size_t expect_rem = total - cross_off;
+        const size_t ask_n = 1280 * 1024;
+        std::vector<char> eof_raw(ask_n + 4096);
+        auto eaddr = reinterpret_cast<uintptr_t>(eof_raw.data());
+        char * eof_dst = reinterpret_cast<char *>((eaddr + 4095u) & ~uintptr_t(4095u));
+        check(rf.read_direct_at(eof_dst, ask_n, cross_off) == int64_t(expect_rem) &&
+              std::memcmp(eof_dst, src.data() + cross_off, expect_rem) == 0,
+              "read_direct_at large: aligned multi-chunk EOF short read exact");
+    }
     test_ds41_engram_norm_and_hf(dir);
     fs::remove_all(dir);
     std::printf(ok ? "hf_folder: OK\n" : "hf_folder: FAILED\n");

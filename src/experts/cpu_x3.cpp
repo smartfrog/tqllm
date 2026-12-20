@@ -720,7 +720,16 @@ void x3_matmul_kslice_i16_avx2(const X3BodyView & w, const float * const * xh_sl
     const int tiles_n = w.rows / 16;
     const size_t tstride = size_t(tiles_n) * size_t(words);
     const int n_range = nt_hi - nt_lo;
-    const int nt_blk = (n_range <= 128 && M <= 2) ? n_range : 64;
+    // Keep full n_range in a single linear streaming pass over trellis[kt][nt] whenever accumulators
+    // fit comfortably in 32 KiB L1d (~20 KiB ceiling: M=1 <= 320 tiles covers DS41 H=5120 down in 1 pass;
+    // M=2 <= 160 covers F=2304 in 1 pass and H=5120 in 2 passes instead of 5 strided 64-tile passes).
+    const int nt_blk = (M == 1 && n_range <= 320) ? n_range
+                     : (M == 2 && n_range <= 160) ? n_range
+                     : (M == 3 && n_range <= 104) ? n_range
+                     : (M == 4 && n_range <= 80)  ? n_range
+                     : (M == 2 && n_range <= 320) ? ((n_range + 1) / 2)
+                     : (M == 3 && n_range <= 160) ? ((n_range + 1) / 2)
+                     : 64;
 
     const __m256i c_lo = _mm256_set1_epi16(short(int16_t(kMul1Const & 0xFFFFu)));
     const __m256i c_hi = _mm256_set1_epi16(short(int16_t(kMul1Const >> 16)));
@@ -787,10 +796,18 @@ void x3_matmul_kslice_i16_avx2(const X3BodyView & w, const float * const * xh_sl
 #if defined(__GNUC__) || defined(__clang__)
                     asm("" : "+r"(qp));
 #endif
-                    if (nt + 2 < nt1) {
-                        const char * pf = reinterpret_cast<const char *>(tptr + size_t(2 * words));
+                    constexpr int kPfDist = 4;
+                    if (nt + kPfDist < nt1) {
+                        const char * pf = reinterpret_cast<const char *>(tptr + size_t(kPfDist * words));
                         _mm_prefetch(pf, _MM_HINT_T0);
                         if (words * 2 > 64) _mm_prefetch(pf + 64, _MM_HINT_T0);
+                    } else if (ki + 1 < kn) {
+                        const int nxt = (nt + kPfDist) - nt1;
+                        if (nxt < nt1 - nt0) {
+                            const char * pf = reinterpret_cast<const char *>(row_base + tstride + size_t(nxt) * size_t(words));
+                            _mm_prefetch(pf, _MM_HINT_T0);
+                            if (words * 2 > 64) _mm_prefetch(pf + 64, _MM_HINT_T0);
+                        }
                     }
                     const auto * tile = reinterpret_cast<const uint32_t *>(tptr);
 

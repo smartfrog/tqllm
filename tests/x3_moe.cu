@@ -533,6 +533,78 @@ int main(int argc, char ** argv) try {
         cudaFree(dy_narrow); cudaFree(dy_wide);
     }
 
+    {   // Non-512-multiple rows (rows % 128 == 0 && rows % 512 != 0, e.g. DS41 F=2304): covers all 3 partial
+        // 512-col tail masks (1, 2, and 3 active warps in xw_pmoe_item) plus xw_pmoe_wide_item (128-col groups).
+        // Verifies bitwise identity vs T=1 expert_matvec across narrow, partial-wide, full-wide, and mixed counts.
+        const int cols = 1024;
+        const int bcnt[E] = {1, 16, 32, 33, 64, 75};
+        const int cap_b = 75;
+        int total_a = 0;
+        for (int e = 0; e < E; ++e) total_a += bcnt[e];
+        std::vector<int> counts(bcnt, bcnt + E), groups(size_t(E) * cap_b, -1), ids_b(size_t(total_a), 0);
+        int cur_a = 0;
+        for (int e = 0; e < E; ++e) {
+            for (int i = 0; i < bcnt[e]; ++i) {
+                groups[size_t(e) * cap_b + i] = cur_a;
+                ids_b[size_t(cur_a)] = e;
+                ++cur_a;
+            }
+        }
+        int * dgb = up(groups), * dib = up(ids_b);
+        std::vector<__half> xb(size_t(total_a) * cols);
+        for (auto & v : xb) v = __float2half(rnd());
+        __half * dxb = up(xb);
+        for (int rows : {640, 768, 896}) {
+            std::vector<char> raw_p;
+            for (int e = 0; e < E; ++e) {
+                const uint32_t words = 16 * uint32_t(K[e]);
+                const X3Record rec = x3_record_make(rows, cols, words, X3_CODEC_MUL1);
+                raw_p.insert(raw_p.end(), reinterpret_cast<const char *>(&rec),
+                             reinterpret_cast<const char *>(&rec) + sizeof rec);
+                for (size_t i = 0; i < size_t(rows / 16) * (cols / 16) * words; ++i) {
+                    const uint16_t w = uint16_t(lcg() >> 16);
+                    raw_p.insert(raw_p.end(), reinterpret_cast<const char *>(&w),
+                                 reinterpret_cast<const char *>(&w) + 2);
+                }
+                for (int i = 0; i < cols + rows; ++i) {
+                    const __half h = __float2half(0.5f + std::fabs(rnd()));
+                    raw_p.insert(raw_p.end(), reinterpret_cast<const char *>(&h),
+                                 reinterpret_cast<const char *>(&h) + 2);
+                }
+            }
+            const Mat mp = wf->load(raw_p, rows * E, cols, upload, s);
+            // Allocate sentinel padding after dy_b to catch any out-of-bounds tail write past `rows`.
+            const size_t out_el = size_t(total_a) * size_t(rows);
+            const size_t pad_el = 512;
+            __nv_bfloat16 * dy_ref = nullptr, * dy_b = nullptr;
+            ck(cudaMalloc(&dy_ref, out_el * 2));
+            ck(cudaMalloc(&dy_b, (out_el + pad_el) * 2));
+            ck(cudaMemsetAsync(dy_b, 0xA5, (out_el + pad_el) * 2, s));
+            for (int a = 0; a < total_a; ++a) {
+                wf->expert_matvec(mp, dxb + size_t(a) * cols, dy_ref + size_t(a) * rows, rows, dib + a, 1, 1, true, s);
+            }
+            check(wf->expert_gemm_with_host_counts(mp, dxb, dy_b, rows, nullptr, counts.data(), dgb, cap_b, E, 1,
+                                                   true, s),
+                  "partial-512 pmoe/pmoe_wide rows=" + std::to_string(rows));
+            ck(cudaStreamSynchronize(s));
+            const auto r_ref = down(dy_ref, out_el);
+            const auto r_got = down(dy_b, out_el + pad_el);
+            const bool exact = std::memcmp(r_ref.data(), r_got.data(), out_el * 2) == 0;
+            bool guard_ok = true;
+            for (size_t i = out_el; i < out_el + pad_el; ++i) {
+                uint16_t v = 0;
+                std::memcpy(&v, &r_got[i], 2);
+                if (v != 0xA5A5u) { guard_ok = false; break; }
+            }
+            std::printf("x3_moe partial-512 rows=%d (mod512=%d): bitwise=%s guard=%s\n",
+                        rows, rows % 512, exact ? "OK" : "DIFF", guard_ok ? "OK" : "OVERWRITE");
+            check(exact, "partial-512 rows=" + std::to_string(rows) + " bitwise equal to T=1 expert_matvec");
+            check(guard_ok, "partial-512 rows=" + std::to_string(rows) + " no OOB write");
+            cudaFree(dy_ref); cudaFree(dy_b);
+        }
+        cudaFree(dxb); cudaFree(dgb); cudaFree(dib);
+    }
+
     {   // Uniform-slot Mat from load_into() (m.aux == nullptr, m.layout == slot_bytes): dequant_h and
         // dequant_rows_h must match descriptor-backed load() bit-for-bit (used by DS41 heavy-expert cuBLAS).
         const int rows = 384, cols = 512;

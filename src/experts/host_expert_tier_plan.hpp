@@ -279,4 +279,137 @@ inline std::vector<int> host_tier_pack_class_blocks(size_t bytes, const std::vec
     return blocks;
 }
 
+// Per-rank snapshot for closed-loop cross-rank HostExpertTier RAM rebalancing on multi-GPU `--split layer`.
+struct HostTierRebalanceRank {
+    int32_t attached = 0;
+    int32_t max_chunks = 0;
+    int32_t min_viable = 0;
+    uint64_t decode_misses = 0;
+    uint64_t chunk_bytes = 0;
+    uint64_t vram_free = 0;
+    uint64_t vram_keep = 0;
+};
+
+// Decaying per-step chunk shift cap (12 -> 6 -> 3 -> 2) so successive multi-rank HostExpertTier
+// rebalance steps converge smoothly instead of oscillating +/-12 chunks (~6 GiB) between ranks.
+inline constexpr int host_tier_rebalance_max_shift(int step) noexcept {
+    const int s = (step <= 0) ? 0 : (step >= 3 ? 3 : step);
+    return std::max(2, 12 >> s);
+}
+
+// Elastic metadata chunk headroom (+50%, capped at full rank expert count) on single-node multi-GPU
+// splits so closed-loop cross-rank rebalancing can transfer chunks into miss-heavy ranks without
+// consuming pinned RAM until attached.
+inline int host_tier_rebalance_meta_chunks(int elastic_chunks, size_t total_rank_blocks,
+                                           int blk_per_chunk, int local_ranks, int world_ranks) {
+    if (elastic_chunks <= 0 || local_ranks <= 1 || local_ranks != world_ranks || blk_per_chunk <= 0)
+        return elastic_chunks;
+    const size_t bpc = size_t(blk_per_chunk);
+    const size_t full = (total_rank_blocks + bpc - 1u) / bpc;
+    const int rank_full_chunks = int(std::min<size_t>(full, size_t(std::numeric_limits<int>::max())));
+    const int grown = std::min(rank_full_chunks, (elastic_chunks * 3) / 2);
+    return std::max(elastic_chunks, grown);
+}
+
+// Plan a single damped cross-rank HostExpertTier chunk transfer (zero net RAM growth) from the most
+// over-provisioned rank (ram_share > miss_share) to the most miss-heavy rank (miss_share > ram_share).
+// Under Zipf/power-law miss curves M_i ~ C_i * R_i^(-alpha), minimizing sum_i M_i has equilibrium
+// M_i / R_i = const (miss_share == ram_share); step gain 0.35 keeps Jacobian |1 - 0.35*(1 + alpha)| < 1
+// even across steep cache knees (alpha up to 4.5).
+// Returns per-rank chunk deltas (negative = donor detaches, positive = receiver attaches; all zeros = no-op).
+inline std::vector<int> plan_host_tier_rebalance(const std::vector<HostTierRebalanceRank> & ranks,
+                                                 int max_shift_chunks = 12,
+                                                 uint64_t min_total_misses = 400,
+                                                 uint64_t vram_pt_spare = 0) {
+    std::vector<int> out(ranks.size(), 0);
+    if (ranks.size() < 2u || max_shift_chunks < 2) return out;
+
+    uint64_t total_misses = 0;
+    uint64_t total_ram = 0;
+    for (const auto & r : ranks) {
+        if (r.attached < 0 || r.max_chunks < r.attached) return out;
+        if (r.attached > 0 && r.chunk_bytes == 0) return out;
+        if (r.decode_misses > std::numeric_limits<uint64_t>::max() - total_misses) return out;
+        total_misses += r.decode_misses;
+        if (r.chunk_bytes > 0 && uint64_t(r.attached) > std::numeric_limits<uint64_t>::max() / r.chunk_bytes) return out;
+        const uint64_t rb = uint64_t(r.attached) * r.chunk_bytes;
+        if (rb > std::numeric_limits<uint64_t>::max() - total_ram) return out;
+        total_ram += rb;
+    }
+    if (total_misses < min_total_misses || total_ram == 0) return out;
+
+    auto vram_pt_cap = [&](const HostTierRebalanceRank & r) -> int {
+        if (r.chunk_bytes == 0) return 0;
+        const uint64_t spare = vram_pt_spare > 0 ? vram_pt_spare : (r.chunk_bytes / 8u);
+        if (r.vram_keep > std::numeric_limits<uint64_t>::max() - spare) return 0;
+        const uint64_t floor_b = r.vram_keep + spare;
+        if (r.vram_free <= floor_b) return 0;
+        // ~4 MiB CUDA host-mapping page-table VRAM per GiB of pinned host tier (min 1 page-table slice/chunk).
+        const uint64_t pt_per_chunk = std::max<uint64_t>(1u, r.chunk_bytes / 256u + ((r.chunk_bytes % 256u) != 0u ? 1u : 0u));
+        const uint64_t cap = (r.vram_free - floor_b) / pt_per_chunk;
+        return int(std::min<uint64_t>(cap, uint64_t(std::numeric_limits<int>::max())));
+    };
+    auto donor_floor = [](const HostTierRebalanceRank & r) -> int {
+        return std::max(std::max(1, int(r.min_viable)), int(r.attached / 3));
+    };
+
+    // Pass 1: select the most miss-heavy eligible receiver with >= 2 chunks of metadata and VRAM PT headroom.
+    int hot = -1;
+    double hot_gap = 0.0;
+    for (size_t i = 0; i < ranks.size(); ++i) {
+        const auto & r = ranks[i];
+        const double miss_share = double(r.decode_misses) / double(total_misses);
+        const double ram_share = double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram);
+        const double gap = miss_share - ram_share;
+        if (r.chunk_bytes > 0 && (r.max_chunks - r.attached) >= 2 && vram_pt_cap(r) >= 2 && gap > hot_gap) {
+            hot_gap = gap;
+            hot = int(i);
+        }
+    }
+    if (hot < 0 || hot_gap < 0.08 - 1e-9) return out;
+    const auto & rh = ranks[size_t(hot)];
+
+    // Pass 2: select the most over-provisioned eligible donor that can supply >= 2 receiver chunks.
+    int cold = -1;
+    double cold_surplus = 0.0;
+    for (size_t i = 0; i < ranks.size(); ++i) {
+        if (int(i) == hot) continue;
+        const auto & r = ranks[i];
+        const double miss_share = double(r.decode_misses) / double(total_misses);
+        const double ram_share = double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram);
+        const double surplus = ram_share - miss_share;
+        const int slack = std::min(max_shift_chunks, int(r.attached) - donor_floor(r));
+        if (r.chunk_bytes > 0 && slack >= 1 &&
+            (uint64_t(slack) * r.chunk_bytes) / rh.chunk_bytes >= 2u &&
+            surplus > cold_surplus) {
+            cold_surplus = surplus;
+            cold = int(i);
+        }
+    }
+    if (cold < 0 || cold_surplus < 0.06 - 1e-9) return out;
+
+    const auto & rc = ranks[size_t(cold)];
+    const int recv_cap = std::min({max_shift_chunks, int(rh.max_chunks - rh.attached), vram_pt_cap(rh)});
+    const int donor_cap = std::min(max_shift_chunks, int(rc.attached) - donor_floor(rc));
+
+    const double shift_frac = 0.35 * std::min(hot_gap, cold_surplus);
+    const double raw_recv = std::floor((shift_frac * double(total_ram)) / double(rh.chunk_bytes) + 1e-9);
+    int d_recv = (raw_recv >= double(recv_cap)) ? recv_cap : int(std::max(0.0, raw_recv));
+    if (d_recv < 2) return out;
+
+    const uint64_t max_donor_bytes = uint64_t(donor_cap) * rc.chunk_bytes;
+    const uint64_t max_recv_by_donor = max_donor_bytes / rh.chunk_bytes;
+    if (uint64_t(d_recv) > max_recv_by_donor) {
+        d_recv = int(max_recv_by_donor);
+    }
+    if (d_recv < 2) return out;
+
+    const uint64_t recv_bytes = uint64_t(d_recv) * rh.chunk_bytes;
+    const int d_donor = int(recv_bytes / rc.chunk_bytes + ((recv_bytes % rc.chunk_bytes) != 0u ? 1u : 0u));
+
+    out[size_t(cold)] = -d_donor;
+    out[size_t(hot)] = d_recv;
+    return out;
+}
+
 }  // namespace tqllm

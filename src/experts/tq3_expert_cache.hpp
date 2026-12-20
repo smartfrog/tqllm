@@ -322,6 +322,9 @@ public:
     bool bank_ready(int layer) const;
     uint64_t bank_gen(int layer) const;
     bool has_layout(int layer) const;  // a bank existed once: bank_layout / bank_mat answer without one (no device pointers)
+    // Pre-probe a layer's expert bank layout (zero VRAM allocated, zero disk reads) so transient scratch
+    // and coalesced single-allocation bank creation are available before the layer's first bank build.
+    bool probe_layer_layout(int layer, const std::array<ExpertPayload, 3> & sample);
     // Frees least-recently-used banks (never `protect`) until `want` bytes of device memory are free, after all queued work.
     // Returns the evicted layers; prepare() recreates a bank on its next use.
     std::vector<int> evict_until_free(size_t want, int protect = -1);

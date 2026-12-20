@@ -424,6 +424,39 @@ static void frequency_admission_and_bypass() {
     const int br_gpu = idx3.try_take_admit(0, 2, [&] { ++fences; }, /*for_cpu=*/false);
     require(br_gpu == br0 && fences == 1 && idx3.peek(0, 1) == br1,
             "T15: GPU-path try_take_admit fences to reclaim prior-epoch released block instead of evicting live resident");
+
+    // Stale corpse reclamation: a freshly accessed candidate (freq == 1) replaces a completely
+    // decayed LRU victim (freq == 0), while still bypassing against any live resident (freq >= 1).
+    HostTierIndex idx4(1, 16, 2);
+    idx4.set_frequency_admission(true);
+    const int d0 = idx4.try_take_admit(0, 0, {});
+    const int d1 = idx4.try_take_admit(0, 1, {});
+    require(d0 >= 0 && d1 >= 0, "T15: idx4 fill");
+    idx4.credit(0, 1, 3);  // (0, 0) stays at freq == 0, (0, 1) is warm at freq == 3
+    idx4.unpin_all();
+    idx4.complete(idx4.mark() + 1);
+    require(idx4.find_cpu(0, 5) < 0, "T15: idx4 miss increments candidate freq to 1");
+    const int d_reclaim = idx4.try_take_admit(0, 5, {}, /*for_cpu=*/true);
+    require(d_reclaim == d0 && idx4.peek(0, 5) == d0 && idx4.peek(0, 1) == d1,
+            "T15: freq==1 candidate reclaims dead freq==0 LRU corpse while preserving warm resident");
+    idx4.unpin_all();
+    idx4.complete(idx4.mark() + 1);
+    require(idx4.find_cpu(0, 6) < 0, "T15: idx4 second miss increments candidate 6 freq to 1");
+    require(idx4.try_take_admit(0, 6, {}, /*for_cpu=*/true) < 0 && idx4.peek(0, 5) == d0 && idx4.peek(0, 1) == d1,
+            "T15: freq==1 candidate still bypasses once all residents have freq >= 1");
+    // Ghost-filter repeat admission: after 1 aging halving clears candidate 6's freq (1 -> 0) and
+    // ages resident (0, 5) to freq==0 or resident (0, 1) to freq==1, candidate 6's 2nd miss is
+    // recognized via bypass_ghost and admitted against cold (<= 2) residents while a brand-new 1-shot bypasses.
+    idx4.credit(0, 5, 2);  // bring (0, 5) to 3 so after 1 halving both residents have freq == 1 (live, not 0)
+    for (int i = 0; i < 600; ++i) idx4.credit(0, 15, 2);  // trigger 1 aging halving (age_period=1024)
+    require(idx4.frequency(0, 6) == 0 && idx4.frequency(0, 5) >= 1 && idx4.frequency(0, 1) >= 1,
+            "T15: aging cleared candidate 6 freq while keeping residents live");
+    require(idx4.find_cpu(0, 7) < 0 && idx4.try_take_admit(0, 7, {}, /*for_cpu=*/true) < 0,
+            "T15: brand-new 1-shot expert 7 still bypasses against live residents");
+    require(idx4.find_cpu(0, 6) < 0, "T15: repeat miss of previously bypassed expert 6");
+    const int d_ghost = idx4.try_take_admit(0, 6, {}, /*for_cpu=*/true);
+    require(d_ghost >= 0 && idx4.peek(0, 6) == d_ghost,
+            "T15: ghost-filter admits previously bypassed expert on 2nd miss after aging");
 }
 
 static void chunk_slack_packing() {
