@@ -227,6 +227,9 @@ keys:
   - name: moe_cpu_threads
     value: "N"
     doc: "CPU expert threads for qwen35moe, DS41 HostTierCpuExec, and DSpark CPU offload (0: disable CPU experts)"
+  - name: mxfp4_ragged
+    value: "0"
+    doc: "data-driven MXFP4 dead-neuron HostTier RAM compaction for 2-mat ClampedReluSqr MoE layers (0: disable for A/B)"
   - name: layer_dump
     value: "L:DIR"
     doc: "Flash-Next: every stage buffer of trunk layer L (mixers, attention block, shared and routed expert outputs, combine) as raw f32 files in DIR, to diff two GPUs stage by stage"

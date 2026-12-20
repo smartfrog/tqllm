@@ -554,6 +554,53 @@ int main() {
     check(nemochonk_mul_div_u64(100u, 3u, 5u) == 60u &&
           nemochonk_mul_div_u64(std::numeric_limits<uint64_t>::max(), 3u, 5u) > (uint64_t(1) << 62),
           "mul_div_u64: exact and overflow-safe");
+    check(nemochonk_vram_to_compacted_bytes(16 * kGiB, 75 * kGiB, 100 * kGiB) == 12 * kGiB &&
+          nemochonk_vram_to_compacted_bytes(16 * kGiB, 100 * kGiB, 100 * kGiB) == 16 * kGiB &&
+          nemochonk_vram_to_compacted_bytes(16 * kGiB, 100 * kGiB, 0) == 16 * kGiB &&
+          nemochonk_vram_to_compacted_bytes(std::numeric_limits<uint64_t>::max(), 3, 4) > (uint64_t(1) << 62),
+          "vram_to_compacted_bytes: scales VRAM bytes to compacted RAM units and fails safe");
+
+    // 10. Cross-rank initial HostTier target sync under asymmetric ragged compaction.
+    {
+        const uint64_t kChunk512 = uint64_t(512) << 20;
+        const uint64_t kChunk502 = uint64_t(502) << 20;
+        std::vector<NemoChonkInitTierRank> no_save = {
+            {112 * kGiB, 0, 14 * kGiB, 106 * kGiB, kChunk502, 1.08, 120, 4, 180, 1},
+            {95 * kGiB, 0, 14 * kGiB, 106 * kGiB, kChunk502, 0.91, 84, 4, 126, 1},
+        };
+        const auto t_none = nemochonk_plan_synced_host_tier_targets(no_save);
+        check(t_none[0] == 120 && t_none[1] == 84, "synced_targets: zero saved bytes preserves initial targets");
+
+        // Asymmetric Flash 422B MXFP4 ragged (rank 0 saves ~26 GiB, rank 1 saves 0):
+        // redistributes freed host RAM to rank 1 so combined chunks use the full 106 GiB budget.
+        std::vector<NemoChonkInitTierRank> asym = {
+            {86 * kGiB, 26 * kGiB, 14 * kGiB, 106 * kGiB, kChunk512, 1.08, 106, 4, 159, 1},
+            {95 * kGiB, 0, 14 * kGiB, 106 * kGiB, kChunk502, 0.91, 87, 4, 130, 1},
+        };
+        const auto t_asym = nemochonk_plan_synced_host_tier_targets(asym);
+        check(t_asym[1] > 98 && t_asym[0] >= 104 && t_asym[0] <= 112,
+              "synced_targets: asymmetric ragged lifts rank 1 from 87 -> ~102 chunks");
+
+        // VRAM scaling check: when rank 0 compacts 100 GiB -> 50 GiB with 50 GiB uncompressed VRAM
+        // (50% residency -> 25 GiB compacted equivalent), deficit is 25 GiB (not 0 GiB!).
+        std::vector<NemoChonkInitTierRank> vscale = {
+            {50 * kGiB, 50 * kGiB, 50 * kGiB, 60 * kGiB, kChunk512, 1.0, 20, 4, 100, 1},
+            {100 * kGiB, 0, 50 * kGiB, 60 * kGiB, kChunk512, 1.0, 80, 4, 150, 1},
+        };
+        const auto t_vs = nemochonk_plan_synced_host_tier_targets(vscale);
+        check(t_vs[0] == 40 && t_vs[1] == 80,
+              "synced_targets: scales uncompressed VRAM to compacted units before computing deficit");
+
+        // Water-filling: when rank 0's weighted share exceeds its compacted experts_b cap (40 GiB),
+        // it freezes at 40 GiB (80 chunks) and routes the remaining 80 GiB surplus to rank 1.
+        std::vector<NemoChonkInitTierRank> wf = {
+            {40 * kGiB, 30 * kGiB, 5 * kGiB, 120 * kGiB, kChunk512, 1.50, 60, 4, 100, 1},
+            {90 * kGiB, 0, 14 * kGiB, 120 * kGiB, kChunk502, 0.90, 80, 4, 180, 1},
+        };
+        const auto t_wf = nemochonk_plan_synced_host_tier_targets(wf);
+        check(t_wf[0] == 80 && t_wf[1] >= 160,
+              "synced_targets: water-filling caps rank 0 at 40 GiB and gives 80 GiB surplus to rank 1");
+    }
 
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);

@@ -88,6 +88,16 @@ void mxfp4_raw_to_col(const uint8_t * raw, int rows, int cols, uint8_t * dst_w, 
 // writing disjoint rows [r0, r1) (multiples of 32) into full-matrix `dst_w` / `dst_aux` of height `total_rows`.
 void mxfp4_raw_to_col_rows(const uint8_t * raw_slice, int total_rows, int cols, int r0, int r1,
                            uint8_t * dst_w, uint8_t * dst_aux);
+// Ragged compaction variants (dropping dead neurons marked 0 in `mask[ff/32]`, prefix counts `grp_beg[ff/32 + 1]`):
+// - Up projection row slice [r0, r1) (multiples of 32): packs live rows into compacted `dst_w` / `dst_aux`.
+void mxfp4_raw_up_compact_rows(const uint8_t * raw_slice, int cols, int r0, int r1,
+                               const uint32_t * mask, const uint16_t * grp_beg,
+                               uint8_t * dst_w, uint8_t * dst_aux);
+// - Down projection row slice [r0, r1) (multiples of 32): transposes live columns into compacted `dst_w`
+//   and writes full E8M0 scale matrix `dst_aux[cols/32][total_rows]`.
+void mxfp4_raw_to_col_rows_ragged(const uint8_t * raw_slice, int total_rows, int cols, int r0, int r1,
+                                  const uint32_t * mask, const uint16_t * grp_beg,
+                                  uint8_t * dst_w, uint8_t * dst_aux);
 
 struct SparseMxfp4Act {
     static constexpr int kMaxN = 4;
@@ -109,6 +119,10 @@ struct SparseMxfp4Act {
 // Pre-scan & quantize n (1..4) non-negative activation vectors [cols] per 32-col MXFP4 group to uint8 [0..255],
 // recording only columns with at least one positive value across the n tokens.
 void build_sparse_mxfp4_act(int n, int cols, const float * const * act, SparseMxfp4Act & out);
+// Ragged variant over compacted activations `act[j][0 .. f_live-1]`, grouping by original 32-col E8M0 block `fb`
+// via `grp_beg[full_cols/32 + 1]` and emitting compacted column indices `acols` + `out.cols = max(32, align32(f_live))`.
+void build_sparse_mxfp4_act_ragged(int n, int full_cols, const uint16_t * grp_beg,
+                                   const float * const * act, SparseMxfp4Act & out);
 
 // Compute y[j][r - r0] = sum_{active f} dequant(W_col, A_col)[r, f] * act[j][f] for r in [r0, r1) (r0, r1 % 32 == 0).
 void mxfp4_col_sparse_matmul(const uint8_t * W_col, const uint8_t * A_col, int rows, int cols,

@@ -65,24 +65,66 @@ public:
     HostExpertTier(int layers, int experts, const std::vector<size_t> & layer_bytes, char * memory, size_t bytes, Load load, int readers,
                    size_t chunk_bytes = 0, int chunks = 0,
                    int experts_per_layer = 0, const std::vector<int> & layer_vram_slots = {})
-        : layers_(layers), experts_(experts), load_(std::move(load)), readers_(std::max(1, readers)), class_of_(size_t(layers), -1),
+        : HostExpertTier(layers, experts, layer_bytes, {}, memory, bytes, std::move(load), readers,
+                         chunk_bytes, chunks, experts_per_layer, layer_vram_slots) {}
+
+    // Extended constructor supporting optional per-expert size classes (`expert_bytes` of size `layers * experts`;
+    // empty falls back to uniform per-layer classes from `layer_bytes`).
+    HostExpertTier(int layers, int experts, const std::vector<size_t> & layer_bytes,
+                   const std::vector<size_t> & expert_bytes,
+                   char * memory, size_t bytes, Load load, int readers,
+                   size_t chunk_bytes = 0, int chunks = 0,
+                   int experts_per_layer = 0, const std::vector<int> & layer_vram_slots = {})
+        : layers_(layers), experts_(experts), load_(std::move(load)), readers_(std::max(1, readers)),
+          per_expert_(!expert_bytes.empty()),
+          class_of_(size_t(layers), -1), layer_classes_(size_t(layers)),
+          layer_max_bytes_(size_t(layers), 0u), layer_full_bytes_(size_t(layers), 0u),
           chunk_bytes_(chunk_bytes), chunk_mem_(size_t(std::max(0, chunks)), nullptr) {
         if (!load_ || int(layer_bytes.size()) != layers) throw std::invalid_argument("host tier: no loader or layer sizes");
+        if (per_expert_ && expert_bytes.size() != size_t(layers) * size_t(experts))
+            throw std::invalid_argument("host tier: expert_bytes size mismatch");
 #if defined(__linux__)
         CPU_ZERO(&init_affinity_);
         has_init_affinity_ = (pthread_getaffinity_np(pthread_self(), sizeof(init_affinity_), &init_affinity_) == 0);
 #endif
-        std::vector<size_t> sizes, counts;
-        group_size_classes(layer_bytes, sizes, counts, &class_of_);
-        const auto weights = class_weights(layer_bytes, counts, class_of_, experts_per_layer, layer_vram_slots);
+        std::vector<size_t> sizes, counts, weights, total_exps;
+        if (per_expert_) {
+            host_tier_group_expert_size_classes(layers, experts, expert_bytes, sizes, counts, total_exps,
+                                                &expert_class_of_, &layer_classes_, &layer_class_experts_, &layer_max_bytes_);
+            if (sizes.size() > 128u)
+                throw std::invalid_argument("host tier: per-expert size classes exceed 128 handle limit");
+            weights = host_tier_expert_class_weights(layers, experts, expert_class_of_, sizes.size(), layer_vram_slots);
+            for (int l = 0; l < layers; ++l)
+                layer_full_bytes_[size_t(l)] = std::max(layer_bytes[size_t(l)], layer_max_bytes_[size_t(l)]);
+        } else {
+            host_tier_group_size_classes(layer_bytes, sizes, counts, &class_of_);
+            weights = host_tier_class_weights(layer_bytes, counts, class_of_, experts_per_layer, layer_vram_slots);
+            total_exps.resize(sizes.size(), 0u);
+            layer_class_experts_.assign(size_t(layers) * sizes.size(), 0);
+            for (int l = 0; l < layers; ++l) {
+                const int k = class_of_[size_t(l)];
+                if (k >= 0) {
+                    layer_classes_[size_t(l)].push_back(k);
+                    layer_max_bytes_[size_t(l)] = layer_bytes[size_t(l)];
+                    layer_full_bytes_[size_t(l)] = layer_bytes[size_t(l)];
+                    layer_class_experts_[size_t(l) * sizes.size() + size_t(k)] = experts;
+                    total_exps[size_t(k)] += size_t(experts);
+                }
+            }
+        }
         const auto base_blocks = host_tier_pack_class_blocks(bytes, sizes, weights);
         const auto chunk_blocks = host_tier_pack_class_blocks(chunk_bytes, sizes, weights);
         char * at = memory; size_t chunk_at = 0;
         for (size_t k = 0; k < sizes.size(); ++k) {
             const int blocks = base_blocks[k];
             const int per_chunk = chunk_blocks[k];
-            const int all = blocks + per_chunk * int(chunk_mem_.size());
-            classes_.push_back(std::make_unique<Class>(Class{HostTierIndex(layers, experts, all, int(counts[k])), sizes[k], at, blocks, per_chunk, chunk_at, int(counts[k])}));
+            const int64_t all64 = int64_t(blocks) + int64_t(per_chunk) * int64_t(chunk_mem_.size());
+            if (per_expert_ && all64 > (1LL << 24))
+                throw std::invalid_argument("host tier: per-expert class block count exceeds 2^24 handle limit");
+            const int all = int(all64);
+            classes_.push_back(std::make_unique<Class>(Class{
+                HostTierIndex(layers, experts, all, int(counts[k])),
+                sizes[k], at, blocks, per_chunk, chunk_at, int(counts[k]), int(total_exps[k])}));
             at += size_t(blocks) * sizes[k]; chunk_at += size_t(per_chunk) * sizes[k];
             std::vector<int> elastic; for (int b = blocks; b < all; ++b) elastic.push_back(b);
             classes_.back()->index.retire(elastic);
@@ -100,15 +142,39 @@ public:
         for (auto & c : classes_) c->index.set_frequency_admission(on);
     }
     bool frequency_admission() const { return freq_mode_; }
-    bool has_layer(int layer) const { return layer >= 0 && layer < layers_ && class_of_[size_t(layer)] >= 0; }
-    void credit(int layer, int expert, uint16_t weight = 1) { cls(layer).index.credit(layer, expert, weight); }
-    uint16_t frequency(int layer, int expert) const { return cls(layer).index.frequency(layer, expert); }
-    int layer_resident(int layer) const { return cls(layer).index.layer_resident(layer); }
-    int layer_blocks_share(int layer) const {
-        const auto & c = cls(layer);
-        return c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
+    bool has_layer(int layer) const { return layer >= 0 && layer < layers_ && !layer_classes_[size_t(layer)].empty(); }
+    void credit(int layer, int expert, uint16_t weight = 1) { cls(layer, expert).index.credit(layer, expert, weight); }
+    uint16_t frequency(int layer, int expert) const { return cls(layer, expert).index.frequency(layer, expert); }
+    int layer_resident(int layer) const {
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        int n = 0;
+        for (int k : layer_classes_[size_t(layer)]) n += classes_[size_t(k)]->index.layer_resident(layer);
+        return n;
     }
-    int class_active_blocks(int layer) const { return cls(layer).index.active(); }
+    int layer_blocks_share(int layer) const {
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        int n = 0;
+        for (int k : layer_classes_[size_t(layer)]) n += layer_class_share(layer, k);
+        return n;
+    }
+    int class_active_blocks(int layer) const {
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        int mn = std::numeric_limits<int>::max();
+        for (int k : layer_classes_[size_t(layer)]) mn = std::min(mn, classes_[size_t(k)]->index.active());
+        return mn == std::numeric_limits<int>::max() ? 0 : mn;
+    }
+    bool layer_classes_viable(int layer, int min_blocks) const {
+        if (!has_layer(layer)) return false;
+        int sum_active = 0;
+        for (int k : layer_classes_[size_t(layer)]) {
+            const auto & c = *classes_[size_t(k)];
+            const int act = c.index.active();
+            const int need = std::min(min_blocks, std::max(1, c.total_experts));
+            if (act < need) return false;
+            sum_active += act;
+        }
+        return sum_active >= min_blocks;
+    }
     int chunks() const { return int(chunk_mem_.size()); }
     size_t chunk_bytes() const { return chunk_bytes_; }
     bool attached(int chunk) const { return chunk_mem_.at(size_t(chunk)) != nullptr; }
@@ -143,8 +209,8 @@ public:
                                              const std::vector<int> & layer_vram_slots = {}) {
         std::vector<size_t> sizes, counts;
         std::vector<int> cls_of;
-        group_size_classes(layer_bytes, sizes, counts, &cls_of);
-        const auto weights = class_weights(layer_bytes, counts, cls_of, experts_per_layer, layer_vram_slots);
+        host_tier_group_size_classes(layer_bytes, sizes, counts, &cls_of);
+        const auto weights = host_tier_class_weights(layer_bytes, counts, cls_of, experts_per_layer, layer_vram_slots);
         const auto packed = host_tier_pack_class_blocks(bytes, sizes, weights);
         std::vector<int> per_layer(layer_bytes.size(), 0);
         for (size_t l = 0; l < layer_bytes.size(); ++l)
@@ -156,26 +222,65 @@ public:
                           int experts_per_layer = 0, const std::vector<int> & layer_vram_slots = {}) {
         std::vector<size_t> sizes, counts;
         std::vector<int> cls_of;
-        group_size_classes(layer_bytes, sizes, counts, &cls_of);
-        const auto weights = class_weights(layer_bytes, counts, cls_of, experts_per_layer, layer_vram_slots);
+        host_tier_group_size_classes(layer_bytes, sizes, counts, &cls_of);
+        const auto weights = host_tier_class_weights(layer_bytes, counts, cls_of, experts_per_layer, layer_vram_slots);
         const auto packed = host_tier_pack_class_blocks(bytes, sizes, weights);
         int n = 0; for (int c : packed) n += c;
         return n;
     }
-    size_t block_bytes(int layer) const { return cls(layer).bytes; }
+    // Per-expert size-class sizing helpers mirroring blocks_for / host_tier_min_chunks.
+    static int expert_blocks_for(int layers, int experts,
+                                 const std::vector<size_t> & expert_bytes, size_t bytes,
+                                 const std::vector<int> & layer_vram_slots = {}) {
+        std::vector<size_t> sizes, counts, total_exps;
+        std::vector<int> ecls;
+        host_tier_group_expert_size_classes(layers, experts, expert_bytes, sizes, counts, total_exps,
+                                            &ecls, nullptr, nullptr, nullptr);
+        const auto weights = host_tier_expert_class_weights(layers, experts, ecls, sizes.size(), layer_vram_slots);
+        const auto packed = host_tier_pack_class_blocks(bytes, sizes, weights);
+        int n = 0; for (int c : packed) n += c;
+        return n;
+    }
+    static int expert_min_chunks(int layers, int experts,
+                                 const std::vector<size_t> & expert_bytes, size_t chunk_bytes,
+                                 size_t min_total_blocks, size_t min_class_blocks,
+                                 const std::vector<int> & layer_vram_slots = {}) {
+        std::vector<size_t> sizes, counts, total_exps;
+        std::vector<int> ecls;
+        host_tier_group_expert_size_classes(layers, experts, expert_bytes, sizes, counts, total_exps,
+                                            &ecls, nullptr, nullptr, nullptr);
+        const auto weights = host_tier_expert_class_weights(layers, experts, ecls, sizes.size(), layer_vram_slots);
+        const auto packed = host_tier_pack_class_blocks(chunk_bytes, sizes, weights);
+        size_t total_pc = 0;
+        for (int c : packed) total_pc += size_t(std::max(0, c));
+        if (!total_pc) return std::numeric_limits<int>::max();
+        size_t need = (min_total_blocks + total_pc - 1u) / total_pc;
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            if (!sizes[k] || !total_exps[k]) continue;
+            if (packed[k] <= 0) return std::numeric_limits<int>::max();
+            const size_t cls_need = std::min(min_class_blocks, total_exps[k]);
+            need = std::max(need, (cls_need + size_t(packed[k]) - 1u) / size_t(packed[k]));
+        }
+        return int(std::min<size_t>(need, size_t(std::numeric_limits<int>::max())));
+    }
+    size_t block_bytes(int layer) const {
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        return layer_max_bytes_[size_t(layer)];
+    }
+    size_t block_bytes(int layer, int expert) const { return cls(layer, expert).bytes; }
     // the expert's bytes if held (touched), else null
-    const char * find(int layer, int expert) { auto & c = cls(layer); const int b = c.index.find(layer, expert); return b < 0 ? nullptr : block(c, b); }
+    const char * find(int layer, int expert) { auto & c = cls(layer, expert); const int b = c.index.find(layer, expert); return b < 0 ? nullptr : block(c, b); }
     // Same as find(), plus pins the block until unpin_all() so interleaved demotions in the same batch cannot evict it.
     const char * find_pinned(int layer, int expert) {
-        auto & c = cls(layer);
+        auto & c = cls(layer, expert);
         const int b = c.index.find(layer, expert);
         if (b < 0) return nullptr;
         c.index.pin(b);
         return block(c, b);
     }
-    int peek(int layer, int expert) const { return cls(layer).index.peek(layer, expert); }
+    int peek(int layer, int expert) const { return cls(layer, expert).index.peek(layer, expert); }
     // Side-effect-free pointer lookup for an already-ensured expert (no hit-stat increment).
-    const char * peek_ptr(int layer, int expert) const { const auto & c = cls(layer); const int b = c.index.peek(layer, expert); return b < 0 ? nullptr : block(c, b); }
+    const char * peek_ptr(int layer, int expert) const { const auto & c = cls(layer, expert); const int b = c.index.peek(layer, expert); return b < 0 ? nullptr : block(c, b); }
     void set_part_loader(int parts, LoadPart fn) {
         if (parts <= 1 || !fn) { parts_ = 1; part_load_ = nullptr; raw_part_load_ = nullptr; return; }
         parts_ = parts;
@@ -194,50 +299,64 @@ public:
     // every id held and pinned until unpin_all(): the missing ones read from the drive in parallel. An id that finds no
     // block (every block pinned) stays missing: find() returns null for it and the caller takes its own path.
     void ensure(int layer, const std::vector<int> & ids, const std::function<void()> & fence) {
-        auto & c = cls(layer);
-        std::vector<std::pair<int, int>> jobs;  // (expert, block)
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        struct Job { int id; int ci; int b; };
+        std::vector<Job> jobs;
         jobs.reserve(ids.size());
         struct AdmitGuard {
-            HostTierIndex * idx;
-            const std::vector<std::pair<int, int>> * jobs;
+            HostExpertTier * self;
+            const std::vector<Job> * jobs;
             bool armed = true;
             ~AdmitGuard() noexcept {
                 if (!armed) return;
-                for (const auto & j : *jobs) idx->drop(j.second);
+                for (const auto & j : *jobs) self->classes_[size_t(j.ci)]->index.drop(j.b);
             }
-        } guard{&c.index, &jobs, true};
+        } guard{this, &jobs, true};
         for (int id : ids) {
+            const int ci = class_idx(layer, id);
+            auto & c = *classes_[size_t(ci)];
             int b = c.index.find(layer, id);
             if (b >= 0) { c.index.pin(b); continue; }
             b = c.index.take(layer, id, fence);
-            if (b >= 0) jobs.push_back({id, b});
+            if (b >= 0) jobs.push_back({id, ci, b});
         }
         size_t n_jobs = jobs.size();
         std::function<void(size_t)> job_fn, undo_fn;
         if (part_load_ && parts_ > 1) {
             const size_t P = size_t(parts_);
             n_jobs = jobs.size() * P;
-            job_fn = [this, layer, P, &c, &jobs](size_t t) {
+            job_fn = [this, layer, P, &jobs](size_t t) {
                 const auto & j = jobs[t / P];
-                part_load_(layer, j.first, int(t % P), block(c, j.second));
+                part_load_(layer, j.id, int(t % P), block(*classes_[size_t(j.ci)], j.b));
             };
-            undo_fn = [P, &c, &jobs](size_t t) { c.index.drop(jobs[t / P].second); };
+            undo_fn = [this, P, &jobs](size_t t) {
+                const auto & j = jobs[t / P];
+                classes_[size_t(j.ci)]->index.drop(j.b);
+            };
         } else {
-            job_fn = [this, layer, &c, &jobs](size_t i) { load_(layer, jobs[i].first, block(c, jobs[i].second)); };
-            undo_fn = [&c, &jobs](size_t i) { c.index.drop(jobs[i].second); };
+            job_fn = [this, layer, &jobs](size_t i) {
+                const auto & j = jobs[i];
+                load_(layer, j.id, block(*classes_[size_t(j.ci)], j.b));
+            };
+            undo_fn = [this, &jobs](size_t i) {
+                const auto & j = jobs[i];
+                classes_[size_t(j.ci)]->index.drop(j.b);
+            };
         }
         guard.armed = false;
         run(n_jobs, job_fn, undo_fn);
-        c.index.mark_layer_seen(layer);
+        mark_layer_seen(layer);
         std::lock_guard<std::mutex> hold(stat_lock_);
         stats_.loads += jobs.size();
-        stats_.load_bytes += uint64_t(jobs.size()) * uint64_t(c.bytes);
-        if (track_unique_reads_) {
-            for (const auto & j : jobs) note_storage_read_locked(layer, j.first, c.bytes);
+        for (const auto & j : jobs) {
+            const size_t cb = classes_[size_t(j.ci)]->bytes;
+            stats_.load_bytes += uint64_t(cb);
+            if (track_unique_reads_) note_storage_read_locked(layer, j.id, cb);
         }
     }
     void mark_layer_seen(int layer) {
-        if (has_layer(layer)) cls(layer).index.mark_layer_seen(layer);
+        if (!has_layer(layer)) return;
+        for (int k : layer_classes_[size_t(layer)]) classes_[size_t(k)]->index.mark_layer_seen(layer);
     }
     // Async CPU-lane fetch: immediately pins & returns pointers for RAM-resident hits so the CPU
     // can execute them in parallel with GPU VRAM hits while ReadPool loads disk misses asynchronously.
@@ -262,6 +381,7 @@ public:
         std::vector<const char *> ptrs;       // non-null for RAM hits immediately; populated as misses stream or finish()
         std::vector<uint8_t> ptr_row_major;   // 1 iff ptrs[i] was loaded via raw_part_load_ (row-major down)
         std::vector<size_t> miss_pos;         // first index in `ids` per unique disk miss
+        std::vector<int> miss_classes;        // class index per unique disk miss
         std::vector<int> miss_blocks;         // >= 0: admitted HostTier block; -1: streamed into scratch
         std::vector<char *> miss_dsts;        // destination pointer per unique disk miss
         std::vector<std::pair<size_t, size_t>> dup_miss;  // (idx in ids, idx in miss_pos) for duplicate miss IDs
@@ -282,36 +402,40 @@ public:
         if (ids.empty()) return;
         for (int id : ids)
             if (id < 0 || id >= experts_) throw std::out_of_range("host tier: expert out of range");
-        auto & c = cls(layer);
-        c.index.mark_layer_seen(layer);
-        const size_t aligned_blk = (c.bytes + 4095u) & ~size_t(4095u);
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        mark_layer_seen(layer);
+        const size_t aligned_blk = (raw_scratch_bytes(layer) + 4095u) & ~size_t(4095u);
         size_t scratch_used = 0;
         std::vector<std::pair<int, size_t>> miss_map;  // (expert_id, index in miss_pos)
-        std::vector<int> hit_blocks;
+        std::vector<std::pair<int, int>> hit_blocks;   // (class_idx, block_idx)
         miss_map.reserve(ids.size());
         hit_blocks.reserve(ids.size());
         out.miss_pos.reserve(ids.size());
+        out.miss_classes.reserve(ids.size());
         out.miss_blocks.reserve(ids.size());
         out.miss_dsts.reserve(ids.size());
         out.dup_miss.reserve(ids.size());
         struct AdmitGuard {
-            HostTierIndex * idx;
+            HostExpertTier * self;
             CpuLaneFetch * fetch;
-            std::vector<int> * hits;
+            std::vector<std::pair<int, int>> * hits;
             bool armed = true;
             ~AdmitGuard() noexcept {
                 if (!armed) return;
-                for (int b : fetch->miss_blocks) if (b >= 0) idx->drop(b);
-                for (int b : *hits) idx->unpin_one_noexcept(b);
+                for (size_t m = 0; m < fetch->miss_blocks.size(); ++m) {
+                    if (fetch->miss_blocks[m] >= 0) self->classes_[size_t(fetch->miss_classes[m])]->index.drop(fetch->miss_blocks[m]);
+                }
+                for (const auto & [ci, b] : *hits) self->classes_[size_t(ci)]->index.unpin_one_noexcept(b);
                 std::fill(fetch->ptrs.begin(), fetch->ptrs.end(), nullptr);
                 std::fill(fetch->ptr_row_major.begin(), fetch->ptr_row_major.end(), uint8_t(0));
                 fetch->miss_pos.clear();
+                fetch->miss_classes.clear();
                 fetch->miss_blocks.clear();
                 fetch->miss_dsts.clear();
                 fetch->dup_miss.clear();
                 fetch->stream.reset();
             }
-        } guard{&c.index, &out, &hit_blocks, true};
+        } guard{this, &out, &hit_blocks, true};
         // Pass 1: pin all existing RAM hits before admitting any miss so an earlier miss in this batch
         // cannot evict a RAM hit needed later in the same verify/decode batch. Deduplicate within Pass 1
         // so repeated miss IDs never double-count stats_.misses or freq_[k].
@@ -325,10 +449,12 @@ public:
                 out.ptrs[i] = out.ptrs[prev];
                 continue;
             }
+            const int ci = class_idx(layer, id);
+            auto & c = *classes_[size_t(ci)];
             const int b = c.index.find_cpu(layer, id);
             if (b >= 0) {
                 c.index.pin(b);
-                hit_blocks.push_back(b);
+                hit_blocks.push_back({ci, b});
                 out.ptrs[i] = block(c, b);
             }
         }
@@ -341,10 +467,13 @@ public:
                 out.dup_miss.push_back({i, it->second});
                 continue;
             }
+            const int ci = class_idx(layer, id);
+            auto & c = *classes_[size_t(ci)];
             const int b = c.index.try_take_admit(layer, id, fence, /*for_cpu=*/true);
             const size_t m_idx = out.miss_pos.size();
             miss_map.push_back({id, m_idx});
             out.miss_pos.push_back(i);
+            out.miss_classes.push_back(ci);
             if (b >= 0) {
                 out.miss_blocks.push_back(b);
                 out.miss_dsts.push_back(block(c, b));
@@ -436,20 +565,23 @@ public:
             abort_pool_job(*pool_);
             out.async_active = false;
             if (has_layer(out.layer)) {
-                auto & c = cls(out.layer);
                 const auto & st = out.stream;
                 for (size_t m = 0; m < out.miss_blocks.size(); ++m) {
                     if (out.miss_blocks[m] < 0) continue;
                     const bool ok = st && m < st->parts_done.size() && st->parts_done[m] == int(P) && !st->failed[m];
-                    if (!ok) c.index.drop(out.miss_blocks[m]);
+                    if (!ok && m < out.miss_classes.size())
+                        classes_[size_t(out.miss_classes[m])]->index.drop(out.miss_blocks[m]);
                 }
             }
         } else if (!out.miss_blocks.empty() && has_layer(out.layer)) {
-            auto & c = cls(out.layer);
-            for (int b : out.miss_blocks) if (b >= 0) c.index.drop(b);
+            for (size_t m = 0; m < out.miss_blocks.size(); ++m) {
+                if (out.miss_blocks[m] >= 0 && m < out.miss_classes.size())
+                    classes_[size_t(out.miss_classes[m])]->index.drop(out.miss_blocks[m]);
+            }
         }
         if (cpu_lane_fetch_owner_ == &out) cpu_lane_fetch_owner_ = nullptr;
         out.miss_pos.clear();
+        out.miss_classes.clear();
         out.miss_blocks.clear();
         out.miss_dsts.clear();
         out.dup_miss.clear();
@@ -491,7 +623,7 @@ public:
             if (cpu_lane_fetch_owner_ == &out) cpu_lane_fetch_owner_ = nullptr;
             return;
         }
-        auto & c = cls(out.layer);
+        if (!has_layer(out.layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
         const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
         const size_t n_miss = out.miss_pos.size();
         std::exception_ptr error;
@@ -520,16 +652,25 @@ public:
                                : std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t_end - out.t0).count();
         auto miss_failed = [&](size_t m) noexcept -> bool { return any_part_failed(failed, m, P); };
-        uint64_t n_admit = 0, n_stream = 0;
+        uint64_t n_admit = 0, n_stream = 0, admit_b = 0, stream_b = 0;
+        const size_t full_b = layer_full_bytes_[size_t(out.layer)];
         for (size_t m = 0; m < n_miss; ++m) {
+            const int ci = out.miss_classes[m];
+            auto & c = *classes_[size_t(ci)];
             if (miss_failed(m)) {
                 if (out.miss_blocks[m] >= 0) c.index.drop(out.miss_blocks[m]);
                 continue;
             }
+            const bool is_rm = (out.miss_blocks[m] < 0 && P > 1 && raw_part_load_);
             out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
-            out.ptr_row_major[out.miss_pos[m]] = (out.miss_blocks[m] < 0 && P > 1 && raw_part_load_) ? 1u : 0u;
-            if (out.miss_blocks[m] >= 0) ++n_admit;
-            else ++n_stream;
+            out.ptr_row_major[out.miss_pos[m]] = is_rm ? 1u : 0u;
+            if (out.miss_blocks[m] >= 0) {
+                ++n_admit;
+                admit_b += uint64_t(c.bytes);
+            } else {
+                ++n_stream;
+                stream_b += uint64_t(is_rm ? full_b : c.bytes);
+            }
         }
         for (const auto & [idx, m] : out.dup_miss) {
             if (!miss_failed(m)) {
@@ -539,7 +680,9 @@ public:
         }
         if (cpu_lane_fetch_owner_ == &out) cpu_lane_fetch_owner_ = nullptr;
         std::vector<size_t> done_pos = std::move(out.miss_pos);
+        std::vector<int> done_cls = std::move(out.miss_classes);
         out.miss_pos.clear();
+        out.miss_classes.clear();
         out.miss_blocks.clear();
         out.miss_dsts.clear();
         out.dup_miss.clear();
@@ -547,13 +690,14 @@ public:
         {
             std::lock_guard<std::mutex> hold(stat_lock_);
             stats_.loads += n_admit;
-            stats_.load_bytes += n_admit * uint64_t(c.bytes);
+            stats_.load_bytes += admit_b;
             stats_.stream_reads += n_stream;
-            stats_.stream_read_bytes += n_stream * uint64_t(c.bytes);
+            stats_.stream_read_bytes += stream_b;
             stats_.load_ms += ms;
             if (track_unique_reads_) {
                 for (size_t m = 0; m < n_miss; ++m) {
-                    if (!miss_failed(m)) note_storage_read_locked(out.layer, out.ids[done_pos[m]], c.bytes);
+                    if (!miss_failed(m))
+                        note_storage_read_locked(out.layer, out.ids[done_pos[m]], classes_[size_t(done_cls[m])]->bytes);
                 }
             }
         }
@@ -583,34 +727,51 @@ public:
                           std::vector<const char *> & out_ptrs) {
         out_ptrs.assign(ids.size(), nullptr);
         if (ids.empty()) return false;
-        auto & c = cls(layer);
-        struct Job { int id; int block; char * dst; size_t first_idx; };
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        struct Job { int id; int ci; int block; char * dst; size_t first_idx; };
         std::vector<Job> jobs;
         std::vector<std::pair<size_t, size_t>> dup_jobs;
         jobs.reserve(ids.size());
         dup_jobs.reserve(ids.size());
         struct AdmitGuard {
-            HostTierIndex * idx;
+            HostExpertTier * self;
             const std::vector<Job> * jobs;
             bool armed = true;
             ~AdmitGuard() noexcept {
                 if (!armed) return;
-                for (const auto & j : *jobs) if (j.block >= 0) idx->drop(j.block);
+                for (const auto & j : *jobs) if (j.block >= 0) self->classes_[size_t(j.ci)]->index.drop(j.block);
             }
-        } guard{&c.index, &jobs, true};
+        } guard{this, &jobs, true};
         size_t n_admit = 0, n_staged = 0;
-        const int share = c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
-        const int reserved_unseen = c.index.unseen_other_layers(layer) * share;
+        const size_t n_cls = classes_.size();
+        std::vector<int> reserved_unseen_c(n_cls, 0);
+        for (int k : layer_classes_[size_t(layer)]) {
+            const auto & ck = *classes_[size_t(k)];
+            if (!per_expert_) {
+                const int share = ck.layer_count > 0 ? (ck.index.active() / ck.layer_count) : 0;
+                reserved_unseen_c[size_t(k)] = ck.index.unseen_other_layers(layer) * share;
+            } else if (ck.total_experts > 0) {
+                int unseen_exps = 0;
+                for (int ol = 0; ol < layers_; ++ol) {
+                    if (ol != layer && !ck.index.layer_seen(ol))
+                        unseen_exps += layer_class_experts_[size_t(ol) * n_cls + size_t(k)];
+                }
+                reserved_unseen_c[size_t(k)] =
+                    int((uint64_t(ck.index.active()) * uint64_t(unseen_exps)) / uint64_t(ck.total_experts));
+            }
+        }
         const bool masked = admit_mask != nullptr && !admit_mask->empty();
         // Reserve free blocks for outstanding uncached primary admissions across lots of this layer so colder
         // overflow experts arriving in earlier lots never starve hotter primary experts arriving in later lots.
-        int primary_rem = 0;
+        std::vector<int> primary_rem_c(n_cls, 0);
         if (masked) {
             const int max_e = std::min<int>(experts_, int(admit_mask->size()));
             for (int e = 0; e < max_e; ++e) {
                 const uint8_t mv = (*admit_mask)[size_t(e)];
-                if ((mv == kAdmitFree || mv == kAdmitHotEvict) && c.index.peek(layer, e) < 0)
-                    ++primary_rem;
+                if (mv == kAdmitFree || mv == kAdmitHotEvict) {
+                    const int ci = try_class_idx(layer, e);
+                    if (ci >= 0 && classes_[size_t(ci)]->index.peek(layer, e) < 0) ++primary_rem_c[size_t(ci)];
+                }
             }
         }
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -620,6 +781,8 @@ public:
                 dup_jobs.push_back({i, size_t(jit - jobs.begin())});
                 continue;
             }
+            const int ci = class_idx(layer, id);
+            auto & c = *classes_[size_t(ci)];
             if (c.index.peek(layer, id) >= 0) {
                 const int b = c.index.find(layer, id);
                 c.index.pin(b);
@@ -628,13 +791,14 @@ public:
             }
             const uint8_t mval = (masked && id >= 0 && size_t(id) < admit_mask->size()) ? (*admit_mask)[size_t(id)] : 0u;
             const int free_now = c.index.active() - c.index.resident();
-            const bool can_take_free = (free_now > reserved_unseen);
+            const int res_unseen = reserved_unseen_c[size_t(ci)];
+            const bool can_take_free = (free_now > res_unseen);
             int admitted_b = -1;
             if (masked) {
                 const bool is_primary = (mval == kAdmitFree || mval == kAdmitHotEvict);
                 const bool is_overflow = (mval == kAdmitOverflow);
-                if (is_primary && primary_rem > 0) --primary_rem;
-                if (is_primary || (is_overflow && free_now > reserved_unseen + primary_rem)) {
+                if (is_primary && primary_rem_c[size_t(ci)] > 0) --primary_rem_c[size_t(ci)];
+                if (is_primary || (is_overflow && free_now > res_unseen + primary_rem_c[size_t(ci)])) {
                     bool evicted_live = false;
                     const bool allow_cold_ev = (mval == kAdmitHotEvict) && (evict_budget > 0);
                     admitted_b = c.index.try_take_prefill_admit(
@@ -649,18 +813,19 @@ public:
                     /*allow_cold_evict=*/false, evicted_live);
             }
             if (admitted_b >= 0) {
-                jobs.push_back({id, admitted_b, block(c, admitted_b), i});
+                jobs.push_back({id, ci, admitted_b, block(c, admitted_b), i});
                 ++n_admit;
             } else {
-                jobs.push_back({id, -1, nullptr, i});
+                jobs.push_back({id, ci, -1, nullptr, i});
                 ++n_staged;
             }
         }
+        const size_t stage_step = layer_max_bytes_[size_t(layer)];
         if (n_staged > 0) {
             char * stg = ensure_staging(n_staged);
             size_t si = 0;
             for (auto & j : jobs) {
-                if (j.block < 0) j.dst = stg + (si++) * c.bytes;
+                if (j.block < 0) j.dst = stg + (si++) * stage_step;
             }
         }
         if (!jobs.empty()) {
@@ -673,13 +838,15 @@ public:
                     const auto & j = jobs[t / P];
                     part_load_(layer, j.id, int(t % P), j.dst);
                 };
-                undo_fn = [P, &c, &jobs](size_t t) {
+                undo_fn = [this, P, &jobs](size_t t) {
                     const auto & j = jobs[t / P];
-                    if (j.block >= 0) c.index.drop(j.block);
+                    if (j.block >= 0) classes_[size_t(j.ci)]->index.drop(j.block);
                 };
             } else {
                 job_fn = [this, layer, &jobs](size_t j) { load_(layer, jobs[j].id, jobs[j].dst); };
-                undo_fn = [&c, &jobs](size_t j) { if (jobs[j].block >= 0) c.index.drop(jobs[j].block); };
+                undo_fn = [this, &jobs](size_t j) {
+                    if (jobs[j].block >= 0) classes_[size_t(jobs[j].ci)]->index.drop(jobs[j].block);
+                };
             }
             guard.armed = false;
             run(n_jobs, job_fn, undo_fn);
@@ -687,16 +854,17 @@ public:
             for (const auto & [idx, ji] : dup_jobs) out_ptrs[idx] = jobs[ji].dst;
             std::lock_guard<std::mutex> hold(stat_lock_);
             stats_.loads += n_admit;
-            stats_.load_bytes += uint64_t(n_admit) * uint64_t(c.bytes);
             stats_.stream_reads += n_staged;
-            stats_.stream_read_bytes += uint64_t(n_staged) * uint64_t(c.bytes);
-            if (track_unique_reads_) {
-                for (const auto & j : jobs) note_storage_read_locked(layer, j.id, c.bytes);
+            for (const auto & j : jobs) {
+                const size_t cb = classes_[size_t(j.ci)]->bytes;
+                if (j.block >= 0) stats_.load_bytes += uint64_t(cb);
+                else stats_.stream_read_bytes += uint64_t(cb);
+                if (track_unique_reads_) note_storage_read_locked(layer, j.id, cb);
             }
         } else {
             guard.armed = false;
         }
-        c.index.mark_layer_seen(layer);
+        mark_layer_seen(layer);
         return n_staged > 0;
     }
     // Async prefill-wave reader: reads missing experts on ReadPool into caller-owned pinned staging
@@ -710,6 +878,7 @@ public:
         std::vector<uint8_t> ptr_row_major;              // 1 iff ptrs[i] was loaded via raw_part_load_ (row-major down)
         std::vector<int> ext_blocks;                     // ext-pinned HostTier blocks (hits + admitted)
         std::vector<size_t> miss_pos;                    // first index in `ids` per unique disk read
+        std::vector<int> miss_classes;                   // size class index per unique disk read
         std::vector<int> miss_blocks;                    // >= 0: reserved HostTier block (unpublished, ext-pinned); -1: caller staging
         std::vector<char *> miss_dsts;                   // destination pointer per unique disk read
         std::vector<std::pair<size_t, size_t>> dup_miss; // (idx in ids, idx in miss_pos)
@@ -737,31 +906,35 @@ public:
         out.ptrs.assign(ids.size(), nullptr);
         out.ptr_row_major.assign(ids.size(), 0u);
         if (ids.empty()) return;
-        auto & c = cls(layer);
-        const size_t stride = stage_stride ? stage_stride : c.bytes;
-        if (stride < c.bytes) throw std::invalid_argument("host tier: read_into stage_stride smaller than block");
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        const size_t max_b = raw_scratch_bytes(layer);
+        const size_t stride = stage_stride ? stage_stride : max_b;
+        if (stride < max_b) throw std::invalid_argument("host tier: read_into stage_stride smaller than block");
         std::vector<std::pair<int, size_t>> miss_map;
         miss_map.reserve(ids.size());
         out.miss_pos.reserve(ids.size());
+        out.miss_classes.reserve(ids.size());
         out.miss_blocks.reserve(ids.size());
         out.miss_dsts.reserve(ids.size());
         out.dup_miss.reserve(ids.size());
         out.ext_blocks.reserve(ids.size());
         struct RollbackGuard {
-            HostTierIndex * idx;
+            HostExpertTier * self;
             ReadIntoJob * job;
             std::vector<int> hit_ext;
             bool armed = true;
             ~RollbackGuard() noexcept {
                 if (!armed) return;
-                for (int b : hit_ext) idx->unpin_ext_noexcept(b);
-                for (int b : job->miss_blocks) {
-                    if (b >= 0) idx->cancel_reserved_admit(b);
+                self->unpin_ext_blocks_noexcept(job->layer, hit_ext);
+                for (size_t m = 0; m < job->miss_blocks.size(); ++m) {
+                    if (job->miss_blocks[m] >= 0)
+                        self->classes_[size_t(job->miss_classes[m])]->index.cancel_reserved_admit(job->miss_blocks[m]);
                 }
                 job->ptrs.clear();
                 job->ptr_row_major.clear();
                 job->ext_blocks.clear();
                 job->miss_pos.clear();
+                job->miss_classes.clear();
                 job->miss_blocks.clear();
                 job->miss_dsts.clear();
                 job->dup_miss.clear();
@@ -769,25 +942,27 @@ public:
                 job->active = false;
                 job->async_active = false;
             }
-        } guard{&c.index, &out, {}, true};
+        } guard{this, &out, {}, true};
         guard.hit_ext.reserve(ids.size());
         // Pass 1: validate IDs and ext-pin existing RAM hits before reserving any released blocks,
         // preventing an earlier miss in the same wave from evicting a later released RAM hit.
         for (size_t i = 0; i < ids.size(); ++i) {
             const int id = ids[i];
             if (id < 0 || id >= experts_) throw std::out_of_range("host tier: expert out of range");
+            const int ci = class_idx(layer, id);
+            auto & c = *classes_[size_t(ci)];
             if (c.index.peek(layer, id) >= 0) {
                 const int b = c.index.find_cpu(layer, id);
                 c.index.pin_ext(b);
-                guard.hit_ext.push_back(b);
-                out.ext_blocks.push_back(b);
+                const int h = encode_ext_handle(ci, b);
+                guard.hit_ext.push_back(h);
+                out.ext_blocks.push_back(h);
                 out.ptrs[i] = block(c, b);
             }
         }
         // Pass 2: deduplicate misses and reserve unpublished free/released (or bounded cold same-layer) blocks
         // (committed only on finish_read_into).
-        const int share = c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
-        int n_reserved = 0;
+        std::vector<int> class_reserved(classes_.size(), 0);
         int cold_used = 0;
         const int cold_budget = (cold_evict_budget && *cold_evict_budget > 0) ? *cold_evict_budget : 0;
         size_t staged_i = 0;
@@ -799,10 +974,13 @@ public:
                 out.dup_miss.push_back({i, it->second});
                 continue;
             }
+            const int ci = class_idx(layer, id);
+            auto & c = *classes_[size_t(ci)];
+            const int share = layer_class_share(layer, ci);
             int admitted_b = -1;
-            if (admit_free && (c.layer_count <= 1 || c.index.layer_resident(layer) + n_reserved < share)) {
+            if (admit_free && (c.layer_count <= 1 || c.index.layer_resident(layer) + class_reserved[size_t(ci)] < share)) {
                 admitted_b = c.index.reserve_prefill_admit(/*allow_free=*/true, /*allow_released=*/true);
-                if (admitted_b >= 0) ++n_reserved;
+                if (admitted_b >= 0) ++class_reserved[size_t(ci)];
             }
             if (admitted_b < 0 && cold_used < cold_budget && admit_mask &&
                 size_t(id) < admit_mask->size() && (*admit_mask)[size_t(id)] == kAdmitHotEvict) {
@@ -811,18 +989,24 @@ public:
                     layer, id, /*allow_free=*/false, /*allow_released=*/false,
                     /*allow_cold_evict=*/true, evicted_live, admit_mask);
                 if (admitted_b >= 0) {
-                    ++n_reserved;
+                    ++class_reserved[size_t(ci)];
                     if (evicted_live) ++cold_used;
                 }
+            }
+            if (admitted_b < 0 && !stage_buf) {
+                // Pure best-effort free-block cold fill (admit_free with null stage_buf and no cold-evict/mask):
+                // skip experts whose per-expert size class has no free/under-share blocks left instead of failing.
+                if (admit_free && !cold_evict_budget && !admit_mask) continue;
+                throw std::invalid_argument("host tier: null stage_buf for read_into");
             }
             const size_t m_idx = out.miss_pos.size();
             miss_map.push_back({id, m_idx});
             out.miss_pos.push_back(i);
+            out.miss_classes.push_back(ci);
             out.miss_blocks.push_back(admitted_b);
             if (admitted_b >= 0) {
                 out.miss_dsts.push_back(block(c, admitted_b));
             } else {
-                if (!stage_buf) throw std::invalid_argument("host tier: null stage_buf for read_into");
                 out.miss_dsts.push_back(stage_buf + (staged_i++) * stride);
             }
         }
@@ -882,10 +1066,10 @@ public:
             out.async_active = false;
         }
         if (has_layer(out.layer)) {
-            auto & c = cls(out.layer);
-            for (int b : out.ext_blocks) c.index.unpin_ext_noexcept(b);
-            for (int b : out.miss_blocks) {
-                if (b >= 0) c.index.cancel_reserved_admit(b);
+            unpin_ext_blocks_noexcept(out.layer, out.ext_blocks);
+            for (size_t m = 0; m < out.miss_blocks.size(); ++m) {
+                if (out.miss_blocks[m] >= 0)
+                    classes_[size_t(out.miss_classes[m])]->index.cancel_reserved_admit(out.miss_blocks[m]);
             }
         }
         read_into_owner_ = nullptr;
@@ -895,6 +1079,7 @@ public:
         out.ptr_row_major.clear();
         out.ext_blocks.clear();
         out.miss_pos.clear();
+        out.miss_classes.clear();
         out.miss_blocks.clear();
         out.miss_dsts.clear();
         out.dup_miss.clear();
@@ -914,7 +1099,7 @@ public:
             out.active = false;
             return;
         }
-        auto & c = cls(out.layer);
+        if (!has_layer(out.layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
         const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
         const size_t n_miss = out.miss_pos.size();
         std::exception_ptr error;
@@ -946,8 +1131,10 @@ public:
                                : std::chrono::steady_clock::now();
         const double ms = std::max(0.0, std::chrono::duration<double, std::milli>(t_end - out.t0).count());
         auto miss_failed = [&](size_t m) noexcept -> bool { return any_part_failed(failed, m, P); };
-        uint64_t n_admit = 0, n_stream = 0;
+        uint64_t n_admit = 0, n_stream = 0, admit_bytes = 0, stream_bytes = 0;
         for (size_t m = 0; m < n_miss; ++m) {
+            const int ci = out.miss_classes[m];
+            auto & c = *classes_[size_t(ci)];
             if (miss_failed(m)) {
                 if (out.miss_blocks[m] >= 0) c.index.cancel_reserved_admit(out.miss_blocks[m]);
                 continue;
@@ -957,15 +1144,16 @@ public:
                 const int b = out.miss_blocks[m];
                 if (c.index.commit_reserved_admit(b, out.layer, id)) {
                     out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
-                    out.ext_blocks.push_back(b);
+                    out.ext_blocks.push_back(encode_ext_handle(ci, b));
                     ++n_admit;
+                    admit_bytes += uint64_t(c.bytes);
                 } else {
                     // Already admitted concurrently by an interleaved call: drop reserved duplicate and reuse live block.
                     c.index.cancel_reserved_admit(b);
                     const int cur_b = c.index.find_cpu(out.layer, id);
                     if (cur_b >= 0) {
                         c.index.pin_ext(cur_b);
-                        out.ext_blocks.push_back(cur_b);
+                        out.ext_blocks.push_back(encode_ext_handle(ci, cur_b));
                         out.miss_dsts[m] = block(c, cur_b);
                         out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
                     }
@@ -974,6 +1162,7 @@ public:
                 out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
                 out.ptr_row_major[out.miss_pos[m]] = (P > 1 && raw_part_load_) ? 1u : 0u;
                 ++n_stream;
+                stream_bytes += uint64_t((P > 1 && raw_part_load_) ? layer_full_bytes_[size_t(out.layer)] : c.bytes);
             }
         }
         for (const auto & [idx, m] : out.dup_miss) {
@@ -982,16 +1171,18 @@ public:
                 out.ptr_row_major[idx] = (out.miss_blocks[m] < 0 && P > 1 && raw_part_load_) ? 1u : 0u;
             }
         }
-        if (n_admit > 0) c.index.mark_layer_seen(out.layer);
+        if (n_admit > 0) mark_layer_seen(out.layer);
         if (error) {
             // Roll back all ext pins so callers don't leak pins on rethrow.
-            for (int b : out.ext_blocks) c.index.unpin_ext_noexcept(b);
+            unpin_ext_blocks_noexcept(out.layer, out.ext_blocks);
             out.ext_blocks.clear();
         }
         read_into_owner_ = nullptr;
         out.active = false;
         std::vector<size_t> done_pos = std::move(out.miss_pos);
+        std::vector<int> done_classes = std::move(out.miss_classes);
         out.miss_pos.clear();
+        out.miss_classes.clear();
         out.miss_blocks.clear();
         out.miss_dsts.clear();
         out.dup_miss.clear();
@@ -999,14 +1190,17 @@ public:
         {
             std::lock_guard<std::mutex> hold(stat_lock_);
             stats_.loads += n_admit;
-            stats_.load_bytes += n_admit * uint64_t(c.bytes);
+            stats_.load_bytes += admit_bytes;
             stats_.stream_reads += n_stream;
-            stats_.stream_read_bytes += n_stream * uint64_t(c.bytes);
+            stats_.stream_read_bytes += stream_bytes;
             stats_.load_ms += ms;
             if (track_unique_reads_) {
                 try {
                     for (size_t m = 0; m < n_miss; ++m) {
-                        if (!miss_failed(m)) note_storage_read_locked(out.layer, out.ids[done_pos[m]], c.bytes);
+                        if (!miss_failed(m)) {
+                            note_storage_read_locked(out.layer, out.ids[done_pos[m]],
+                                                     classes_[size_t(done_classes[m])]->bytes);
+                        }
                     }
                 } catch (...) {
                     // Stats tracking is best-effort; never leak caller ext_pins on OOM.
@@ -1018,7 +1212,9 @@ public:
     // reads experts straight into caller memory (a prefill stream ring), the tier unchanged
     void read_into(int layer, const std::vector<int> & ids, const std::vector<char *> & dst) {
         if (ids.size() != dst.size()) throw std::invalid_argument("host tier: read_into sizes differ");
-        const size_t blk_b = cls(layer).bytes;
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        uint64_t total_b = 0;
+        for (int id : ids) total_b += uint64_t(cls(layer, id).bytes);
         if (part_load_ && parts_ > 1) {
             const size_t P = size_t(parts_);
             run(ids.size() * P,
@@ -1028,15 +1224,15 @@ public:
         }
         std::lock_guard<std::mutex> hold(stat_lock_);
         stats_.stream_reads += ids.size();
-        stats_.stream_read_bytes += uint64_t(ids.size()) * uint64_t(blk_b);
+        stats_.stream_read_bytes += total_b;
         if (track_unique_reads_) {
-            for (int id : ids) note_storage_read_locked(layer, id, blk_b);
+            for (int id : ids) note_storage_read_locked(layer, id, cls(layer, id).bytes);
         }
     }
     // a block for an expert a bank is evicting (the caller copies its device bytes in); null when held already or no
     // block is free of pins / worth evicting under frequency admission.
     char * demote(int layer, int expert, const std::function<void()> & fence, uint16_t hint_freq = 0) {
-        auto & c = cls(layer);
+        auto & c = cls(layer, expert);
         if (const int b = c.index.peek(layer, expert); b >= 0) {
             c.index.ensure_min_freq(layer, expert, hint_freq);
             c.index.restore_mru(b);
@@ -1055,23 +1251,23 @@ public:
     }
     // Discard a failed demotion after draining any copies that may have touched its block.
     void discard(int layer, int expert) {
-        auto & c = cls(layer);
+        auto & c = cls(layer, expert);
         const int b = c.index.peek(layer, expert);
         if (b >= 0) c.index.drop(b);
     }
-    void release(int layer, int expert) { cls(layer).index.release(layer, expert); }
+    void release(int layer, int expert) { cls(layer, expert).index.release(layer, expert); }
     // If an evicted VRAM expert is still held in HostTier (e.g. marked released during an inclusive-decode
     // hot prefill), clear its released marker and restore it to MRU with zero D2H copy.
     void restore_if_held(int layer, int expert) {
         if (!has_layer(layer)) return;
-        auto & c = cls(layer);
+        auto & c = cls(layer, expert);
         if (const int b = c.index.peek(layer, expert); b >= 0) c.index.restore_mru(b);
     }
     void unpin_all() { for (auto & c : classes_) c->index.unpin_all(); }
     // Pin RAM-resident experts with long-lived external pins (immune to unpin_all() during concurrent GPU lots).
     void pin_ram_hits_ext(int layer, const std::vector<int> & ids,
                           std::vector<const char *> & out_ptrs, std::vector<int> & out_blocks) {
-        auto & c = cls(layer);
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
         for (int id : ids) {
             if (id < 0 || id >= experts_) throw std::out_of_range("host tier: expert out of range");
         }
@@ -1079,11 +1275,13 @@ public:
         out_blocks.clear();
         out_blocks.reserve(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
+            const int ci = class_idx(layer, ids[i]);
+            auto & c = *classes_[size_t(ci)];
             const int b = c.index.find_cpu(layer, ids[i]);
             if (b >= 0) {
                 c.index.pin_ext(b);
                 out_ptrs[i] = block(c, b);
-                out_blocks.push_back(b);
+                out_blocks.push_back(encode_ext_handle(ci, b));
             } else {
                 out_ptrs[i] = nullptr;
             }
@@ -1091,10 +1289,13 @@ public:
     }
     void unpin_ext_blocks(int layer, const std::vector<int> & blocks) {
         if (blocks.empty()) return;
-        auto & c = cls(layer);
-        for (int b : blocks) c.index.unpin_ext(b);
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        for (int h : blocks) {
+            const auto [ci, b] = decode_ext_handle(layer, h);
+            classes_[size_t(ci)]->index.unpin_ext(b);
+        }
     }
-    void touch_for_dma(int layer, int expert) { cls(layer).index.touch_dma(layer, expert); }
+    void touch_for_dma(int layer, int expert) { cls(layer, expert).index.touch_dma(layer, expert); }
     uint64_t mark() { uint64_t m = 0; for (auto & c : classes_) m = c->index.mark(); return m; }
     void complete(uint64_t through) { for (auto & c : classes_) c->index.complete(through); }
     // every held block: f(layer, expert, bytes)
@@ -1104,14 +1305,36 @@ public:
         }
     }
     int blocks() const { int n = 0; for (const auto & c : classes_) n += c->index.active(); return n; }
-    // blocks of layer's size class still free (taking one evicts nothing)
-    int room(int layer) const { const auto & c = cls(layer); return c.index.active() - c.index.resident(); }
-    // blocks of layer's size class immediately free and safe to reserve with zero GPU fence
-    int safe_free_blocks(int layer) const { return cls(layer).index.safe_free_blocks(); }
-    // blocks of layer's size class that are free or released (VRAM duplicates; taking one evicts no useful resident)
+    // blocks of layer's size class(es) still free (taking one evicts nothing)
+    int room(int layer) const {
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        int n = 0;
+        for (int k : layer_classes_[size_t(layer)]) n += classes_[size_t(k)]->index.active() - classes_[size_t(k)]->index.resident();
+        return n;
+    }
+    // blocks of layer's size class(es) immediately free and safe to reserve with zero GPU fence
+    int safe_free_blocks(int layer) const {
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        int n = 0;
+        for (int k : layer_classes_[size_t(layer)]) n += classes_[size_t(k)]->index.safe_free_blocks();
+        return n;
+    }
+    bool can_admit_free(int layer, int expert) const noexcept {
+        const int ci = try_class_idx(layer, expert);
+        if (ci < 0) return false;
+        const auto & c = *classes_[size_t(ci)];
+        if (c.index.safe_free_blocks() <= 0) return false;
+        return c.layer_count <= 1 || c.index.layer_resident(layer) < layer_class_share(layer, ci);
+    }
+    // blocks of layer's size class(es) that are free or released (VRAM duplicates; taking one evicts no useful resident)
     int free_or_released(int layer) const {
-        const auto & c = cls(layer);
-        return (c.index.active() - c.index.resident()) + c.index.releasable();
+        if (!has_layer(layer)) throw std::out_of_range("host tier: a layer the tier does not hold");
+        int n = 0;
+        for (int k : layer_classes_[size_t(layer)]) {
+            const auto & c = *classes_[size_t(k)];
+            n += (c.index.active() - c.index.resident()) + c.index.releasable();
+        }
+        return n;
     }
     int resident() const { int n = 0; for (const auto & c : classes_) n += c->index.resident(); return n; }
     size_t usable_bytes() const { size_t n = 0; for (const auto & c : classes_) n += size_t(c->index.active()) * c->bytes; return n; }
@@ -1146,44 +1369,16 @@ public:
     }
 
 private:
-    static void group_size_classes(const std::vector<size_t> & layer_bytes,
-                                   std::vector<size_t> & sizes,
-                                   std::vector<size_t> & counts,
-                                   std::vector<int> * class_of = nullptr) {
-        sizes.clear();
-        counts.clear();
-        if (class_of) class_of->assign(layer_bytes.size(), -1);
-        for (size_t l = 0; l < layer_bytes.size(); ++l) {
-            const size_t b = layer_bytes[l];
-            if (!b) continue;
-            auto it = std::find(sizes.begin(), sizes.end(), b);
-            if (it == sizes.end()) {
-                sizes.push_back(b);
-                counts.push_back(0);
-                it = sizes.end() - 1;
-            }
-            const size_t k = size_t(it - sizes.begin());
-            if (class_of) (*class_of)[l] = int(k);
-            ++counts[k];
-        }
-    }
-    static std::vector<size_t> class_weights(const std::vector<size_t> & layer_bytes,
-                                             const std::vector<size_t> & counts,
-                                             const std::vector<int> & class_of,
-                                             int experts_per_layer,
-                                             const std::vector<int> & layer_vram_slots) {
-        if (experts_per_layer <= 0 || layer_vram_slots.size() != layer_bytes.size()) return counts;
-        std::vector<size_t> w(counts.size(), 0);
-        for (size_t l = 0; l < layer_bytes.size(); ++l) {
-            if (class_of[l] < 0) continue;
-            const int res = std::clamp(layer_vram_slots[l], 0, experts_per_layer);
-            const size_t def = size_t(std::max(1, experts_per_layer - res));
-            w[size_t(class_of[l])] += def;
-        }
-        return w;
-    }
     // blocks [0, base_blocks) in the base memory, then per_chunk blocks per elastic chunk (at chunk_at inside each chunk)
-    struct Class { HostTierIndex index; size_t bytes; char * base; int base_blocks, per_chunk; size_t chunk_at; int layer_count = 0; };
+    struct Class {
+        HostTierIndex index;
+        size_t bytes;
+        char * base;
+        int base_blocks, per_chunk;
+        size_t chunk_at;
+        int layer_count = 0;
+        int total_experts = 0;
+    };
     char * block(const Class & c, int b) const {
         if (b < c.base_blocks) return c.base + size_t(b) * c.bytes;
         const int k = (b - c.base_blocks) / c.per_chunk, i = (b - c.base_blocks) % c.per_chunk;
@@ -1192,12 +1387,55 @@ private:
     static std::vector<int> chunk_blocks(const Class & c, int chunk) {
         std::vector<int> v; for (int i = 0; i < c.per_chunk; ++i) v.push_back(c.base_blocks + chunk * c.per_chunk + i); return v;
     }
-    Class & cls(int layer) {
-        const int k = layer >= 0 && layer < layers_ ? class_of_[size_t(layer)] : -1;
-        if (k < 0) throw std::out_of_range("host tier: a layer the tier does not hold");
-        return *classes_[size_t(k)];
+    int layer_class_share(int layer, int ci) const noexcept {
+        if (ci < 0 || size_t(ci) >= classes_.size()) return 0;
+        const auto & c = *classes_[size_t(ci)];
+        if (!per_expert_) return c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
+        if (c.index.active() <= 0 || c.total_experts <= 0) return 0;
+        const int le = layer_class_experts_[size_t(layer) * classes_.size() + size_t(ci)];
+        if (le <= 0) return 0;
+        return std::max(1, int((uint64_t(c.index.active()) * uint64_t(le)) / uint64_t(c.total_experts)));
     }
-    const Class & cls(int layer) const { return const_cast<HostExpertTier *>(this)->cls(layer); }
+    int encode_ext_handle(int ci, int b) const noexcept {
+        return per_expert_ ? ((ci << 24) | b) : b;
+    }
+    std::pair<int, int> decode_ext_handle(int layer, int handle) const {
+        if (!per_expert_) return {class_of_.at(size_t(layer)), handle};
+        const int ci = (handle >> 24) & 0x7F;
+        const int b = handle & 0xFFFFFF;
+        if (ci < 0 || size_t(ci) >= classes_.size())
+            throw std::out_of_range("host tier: invalid ext block handle");
+        return {ci, b};
+    }
+    void unpin_ext_blocks_noexcept(int layer, const std::vector<int> & blocks) noexcept {
+        for (int h : blocks) {
+            const int ci = per_expert_ ? ((h >> 24) & 0x7F)
+                                       : ((layer >= 0 && layer < layers_) ? class_of_[size_t(layer)] : -1);
+            const int b = per_expert_ ? (h & 0xFFFFFF) : h;
+            if (ci >= 0 && size_t(ci) < classes_.size()) classes_[size_t(ci)]->index.unpin_ext_noexcept(b);
+        }
+    }
+    size_t raw_scratch_bytes(int layer) const noexcept {
+        return (parts_ > 1 && raw_part_load_) ? layer_full_bytes_[size_t(layer)] : layer_max_bytes_[size_t(layer)];
+    }
+    int try_class_idx(int layer, int expert) const noexcept {
+        if (layer < 0 || layer >= layers_) return -1;
+        if (!per_expert_) return class_of_[size_t(layer)];
+        if (expert < 0 || expert >= experts_) return -1;
+        return expert_class_of_[size_t(layer) * size_t(experts_) + size_t(expert)];
+    }
+    int class_idx(int layer, int expert) const {
+        const int k = try_class_idx(layer, expert);
+        if (k < 0) {
+            if (per_expert_ && layer >= 0 && layer < layers_ && (expert < 0 || expert >= experts_))
+                throw std::out_of_range("host tier: expert out of range");
+            throw std::out_of_range(per_expert_ ? "host tier: an expert the tier does not hold"
+                                                : "host tier: a layer the tier does not hold");
+        }
+        return k;
+    }
+    Class & cls(int layer, int expert) { return *classes_[size_t(class_idx(layer, expert))]; }
+    const Class & cls(int layer, int expert) const { return *classes_[size_t(class_idx(layer, expert))]; }
     struct ReadPool {
         std::mutex mu;
         std::condition_variable cv_work, cv_done;
@@ -1422,7 +1660,13 @@ private:
     int parts_ = 1;
     int readers_;
     bool freq_mode_ = false;
+    bool per_expert_ = false;
     std::vector<int> class_of_;
+    std::vector<int> expert_class_of_;
+    std::vector<std::vector<int>> layer_classes_;
+    std::vector<int> layer_class_experts_;
+    std::vector<size_t> layer_max_bytes_;
+    std::vector<size_t> layer_full_bytes_;
     std::vector<std::unique_ptr<Class>> classes_;
     size_t chunk_bytes_;
     std::vector<char *> chunk_mem_;

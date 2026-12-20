@@ -509,6 +509,7 @@ void MixedExpertCache::set_host_tier_down_col_major(bool enabled) {
     checked(cudaStreamSynchronize(s.stream));
     s.down_trans_used = false;
     s.tier_down_col_major = enabled;
+    if (!enabled) s.tier_mxfp4_ragged = nullptr;
     if (enabled) {
         size_t max_need = 0;
         for (const auto & kv : s.banks) {
@@ -516,6 +517,19 @@ void MixedExpertCache::set_host_tier_down_col_major(bool enabled) {
                 max_need = std::max(max_need, kv.second->stride[2] + kv.second->aux_stride[2]);
         }
         if (max_need > 0) (void) s.ensure_down_trans_buf(max_need, /*allow_fail=*/true);
+    }
+}
+void MixedExpertCache::set_host_tier_mxfp4_ragged(const Mxfp4LiveMap * map) {
+    auto & s = *state_;
+    if (map && !s.tier_down_col_major)
+        throw std::invalid_argument("mixed cache: mxfp4_ragged requires down_col_major");
+    if (s.drip_flying && s.drip) checked(cudaStreamSynchronize(s.drip));
+    if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
+    checked(cudaStreamSynchronize(s.stream));
+    s.down_trans_used = false;
+    s.tier_mxfp4_ragged = map;
+    if (map && map->max_compact_bytes() > 0) {
+        (void) s.ensure_down_trans_buf(map->max_compact_bytes(), /*allow_fail=*/true);
     }
 }
 HostExpertTier * MixedExpertCache::host_tier() const { return state_->tier; }
@@ -1115,6 +1129,8 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
         std::vector<size_t> back_bytes, h2d_bytes;
         std::vector<State::DownTransJob> back_col_down;
         std::vector<State::DownTransJob> h2d_col_down;
+        std::vector<State::RaggedTransJob> back_ragged;
+        std::vector<State::RaggedTransJob> h2d_ragged;
         std::vector<Commit> commits;
         bool h2d_started = false;
     };
@@ -1141,7 +1157,8 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                                          [&](const Selected & x) { return x.id == item.expert_id; });
             if (dup) continue;
         }
-        const size_t exp_b = State::expert_bytes(bank);
+        const auto * rm_sel = s.ragged_meta(item.layer, item.expert_id, bank);
+        const size_t exp_b = rm_sel ? rm_sel->compact_bytes : State::expert_bytes(bank);
         if (selected_count > 0 && max_bytes > 0) {
             if (selected_bytes >= max_bytes) break;
             if (selected_bytes + exp_b > max_bytes) continue;
@@ -1149,13 +1166,13 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
 
         const char * packed_src = s.tier->find_pinned(item.layer, item.expert_id);
         if (!packed_src) continue;
-        s.validate_prepacked(bank, packed_src);
+        if (!rm_sel) s.validate_prepacked(bank, packed_src);
         if (git == groups.end()) {
             groups.push_back(LayerGroup{});
             git = groups.end() - 1;
             git->layer = item.layer;
             git->bank = &bank;
-            git->exp_b = exp_b;
+            git->exp_b = State::expert_bytes(bank);
         }
         git->want.push_back({item.expert_id, item.defer_heat, packed_src});
         selected_bytes += exp_b;
@@ -1219,31 +1236,44 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                     const uint16_t hint = s.demote_freq_hint(layer, old_id);
                     if (char * home = s.tier->demote(layer, old_id, s.tier_fence, hint)) {
                         demoted.push_back({layer, old_id});
-                        const size_t d2h_b = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
-                            grp.back_dst.push_back(home + po);
-                            grp.back_src.push_back(dev);
-                            grp.back_bytes.push_back(bytes);
-                        }, col_down);
-                        if (col_down) {
-                            grp.back_col_down.push_back(State::make_bank_down_d2h_job(bank, target, home, down_po));
+                        if (const auto * rm_old = s.ragged_meta(layer, old_id, bank)) {
+                            grp.back_ragged.push_back(State::make_bank_ragged_job(bank, target, rm_old, nullptr, home));
+                            ++s.counters.demote_copies;
+                            s.counters.demote_bytes += rm_old->compact_bytes;
+                        } else {
+                            const size_t d2h_b = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
+                                grp.back_dst.push_back(home + po);
+                                grp.back_src.push_back(dev);
+                                grp.back_bytes.push_back(bytes);
+                            }, col_down);
+                            if (col_down) {
+                                grp.back_col_down.push_back(State::make_bank_down_d2h_job(bank, target, home, down_po));
+                            }
+                            ++s.counters.demote_copies;
+                            s.counters.demote_bytes += d2h_b;
                         }
-                        ++s.counters.demote_copies;
-                        s.counters.demote_bytes += d2h_b;
                     } else if (s.tier->peek(layer, old_id) >= 0) {
                         ++s.counters.demote_skipped;
                     }
                 } else if (s.tier && old_id >= 0 && !bank.temporary) {
                     s.tier->restore_if_held(layer, old_id);
                 }
-                const size_t off = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
-                    grp.h2d_dst.push_back(dev);
-                    grp.h2d_src.push_back(sel.packed_src + po);
-                    grp.h2d_bytes.push_back(bytes);
+                size_t off = 0;
+                if (const auto * rm_new = s.ragged_meta(layer, sel.id, bank)) {
+                    grp.h2d_ragged.push_back(State::make_bank_ragged_job(bank, target, rm_new, sel.packed_src, nullptr));
                     ++s.counters.miss_copies;
-                }, col_down);
-                if (col_down) {
-                    grp.h2d_col_down.push_back(State::make_bank_down_h2d_job(bank, target, sel.packed_src, down_po));
-                    s.counters.miss_copies += 2;
+                    off = rm_new->compact_bytes;
+                } else {
+                    off = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
+                        grp.h2d_dst.push_back(dev);
+                        grp.h2d_src.push_back(sel.packed_src + po);
+                        grp.h2d_bytes.push_back(bytes);
+                        ++s.counters.miss_copies;
+                    }, col_down);
+                    if (col_down) {
+                        grp.h2d_col_down.push_back(State::make_bank_down_h2d_job(bank, target, sel.packed_src, down_po));
+                        s.counters.miss_copies += 2;
+                    }
                 }
                 s.counters.transfer_bytes += off;
                 s.counters.miss_copy_bytes += off;
@@ -1289,6 +1319,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                                                        grp.back_dst.size(), s.drip, true));
             }
             if (!grp.back_col_down.empty()) s.d2h_col_down_batch(grp.back_col_down, s.drip);
+            if (!grp.back_ragged.empty()) s.d2h_ragged_batch(grp.back_ragged, s.drip);
             if (!grp.h2d_dst.empty()) {
                 grp.h2d_started = true;
                 checked(tqllm_cuda::memcpy_batch_async(grp.h2d_dst.data(), grp.h2d_src.data(), grp.h2d_bytes.data(),
@@ -1297,6 +1328,10 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
             if (!grp.h2d_col_down.empty()) {
                 grp.h2d_started = true;
                 s.h2d_col_down_batch(grp.h2d_col_down, s.drip);
+            }
+            if (!grp.h2d_ragged.empty()) {
+                grp.h2d_started = true;
+                s.h2d_ragged_batch(grp.h2d_ragged, s.drip);
             }
             if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
             checked(cudaEventRecord(bank.ready, s.drip));
@@ -1550,16 +1585,30 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
     std::vector<const void *> srcs;
     std::vector<size_t> bytes;
     std::vector<State::DownTransJob> down_jobs;
+    std::vector<State::RaggedTransJob> ragged_jobs;
     dsts.reserve(size_t(count) * 6u);
     srcs.reserve(size_t(count) * 6u);
     bytes.reserve(size_t(count) * 6u);
     if (col_down) down_jobs.reserve(size_t(count));
+    if (s.layer_has_ragged(layer, bank)) ragged_jobs.reserve(size_t(count));
     size_t total_b = 0;
     for (int i = 0; i < count; ++i) {
         const char * src = ptrs[size_t(i)];
         if (s.tier && expert_ids[size_t(i)] >= 0) s.tier->touch_for_dma(layer, expert_ids[size_t(i)]);
-        const bool col_down_i = col_down && !(ptr_row_major && ptr_row_major[i]);
+        const bool row_maj_i = (ptr_row_major && ptr_row_major[i]);
         const int slot = slot_base + i;
+        if (!row_maj_i) {
+            if (const auto * rm = s.ragged_meta(layer, expert_ids[size_t(i)], bank)) {
+                ragged_jobs.push_back({rm, src, nullptr,
+                                       static_cast<char *>(const_cast<void *>(mats[1].p)) + size_t(slot) * bank.stride[1],
+                                       static_cast<char *>(const_cast<void *>(mats[1].aux)) + size_t(slot) * bank.aux_stride[1],
+                                       static_cast<char *>(const_cast<void *>(mats[2].p)) + size_t(slot) * bank.stride[2],
+                                       static_cast<char *>(const_cast<void *>(mats[2].aux)) + size_t(slot) * bank.aux_stride[2]});
+                total_b += rm->compact_bytes;
+                continue;
+            }
+        }
+        const bool col_down_i = col_down && !row_maj_i;
         size_t po = 0;
         for (int p = 0; p < 3; ++p) {
             if (!bank.stride[p]) continue;
@@ -1584,18 +1633,39 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
         }
         total_b += po;
     }
+    // If any later H2D batch or event record throws after DMA was enqueued, drain `up` before unwinding so
+    // caller HostTier pin guards never release pinned host blocks while asynchronous copies still read them.
+    struct DmaUnwindGuard {
+        cudaStream_t st;
+        bool armed = false;
+        ~DmaUnwindGuard() noexcept {
+            if (armed) {
+                (void) cudaStreamSynchronize(st);
+                (void) cudaGetLastError();
+            }
+        }
+    } dma_guard{up, false};
     if (!dsts.empty()) {
         checked(tqllm_cuda::memcpy_batch_async(dsts.data(), srcs.data(), bytes.data(), dsts.size(), up, split));
+        dma_guard.armed = true;
     }
-    if (!down_jobs.empty()) s.h2d_col_down_batch(down_jobs, up);
+    if (!down_jobs.empty()) {
+        dma_guard.armed = true;
+        s.h2d_col_down_batch(down_jobs, up);
+    }
+    if (!ragged_jobs.empty()) {
+        dma_guard.armed = true;
+        s.h2d_ragged_batch(ragged_jobs, up);
+    }
     s.counters.transfer_bytes += total_b;
     s.counters.miss_copy_bytes += total_b;
-    s.counters.miss_copies += dsts.size() + down_jobs.size() * 2u;
+    s.counters.miss_copies += dsts.size() + down_jobs.size() * 2u + ragged_jobs.size();
     if (split) {
         if (!s.scratch_ready[group]) checked(cudaEventCreateWithFlags(&s.scratch_ready[group], cudaEventDisableTiming));
         checked(cudaEventRecord(s.scratch_ready[group], up));
     }
     if (s.tier) s.tier_epoch();
+    dma_guard.armed = false;
     return {mats[0], mats[1], mats[2], slot_base, count, group};
 }
 

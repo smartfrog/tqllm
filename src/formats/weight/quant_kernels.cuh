@@ -518,6 +518,18 @@ void mxfp4_col_to_row(const void * src_w, const void * src_aux, void * dst_w, vo
                       int rows, int cols, cudaStream_t);
 void mxfp4_row_to_col(const void * src_w, const void * src_aux, void * dst_w, void * dst_aux,
                       int rows, int cols, cudaStream_t);
+// Ragged MXFP4 expand/compact kernels for HostTier RAM compaction (mask[ff/32], grp_beg[ff/32 + 1] on device):
+// - up [ff, hidden]: expand compacted live rows -> full VRAM slot (zeroing dead rows); compact VRAM -> live rows.
+void mxfp4_up_expand(const void * src_w, const void * src_aux, const uint32_t * mask, const uint16_t * grp_beg,
+                     void * dst_w, void * dst_aux, int ff, int hidden, cudaStream_t);
+void mxfp4_up_compact(const void * src_w, const void * src_aux, const uint32_t * mask, const uint16_t * grp_beg,
+                      void * dst_w, void * dst_aux, int ff, int hidden, cudaStream_t);
+// - down [rows=hidden, cols=ff]: expand compacted col-major -> full row-major VRAM slot (zeroing dead cols);
+//   compact full row-major VRAM slot -> compacted col-major + full E8M0 scale matrix [cols/32, rows].
+void mxfp4_col_to_row_expand(const void * src_w, const void * src_aux, const uint32_t * mask, const uint16_t * grp_beg,
+                             void * dst_w, void * dst_aux, int rows, int cols, cudaStream_t);
+void mxfp4_row_to_col_compact(const void * src_w, const void * src_aux, const uint32_t * mask, const uint16_t * grp_beg,
+                              void * dst_w, void * dst_aux, int rows, int cols, cudaStream_t);
 // FP8T: rows of k E4M3 bytes, one F32 scale per row (k % 64 == 0); 1..16 columns, tensor cores; ldy 0 = rows
 void fp8t_matvec(const void * w, const float * scale, const __half * x, void * y, bool f32_out, int rows, int k, int n,
                  cudaStream_t, int ldy);

@@ -484,9 +484,12 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
     // - Q6_K on dense FFN, shared experts, latent up/down, DSA q/o, and lm_head (exercises tile_dense -> K6T)
     // - Heterogeneous 4-D routed experts: trunk IQ2_XXS or IQ3_XXS + post-attention MTP blk.4 MXFP4
     //   (exercises 2-class HostExpertTier + AVX2 HostTierCpuExec iq2xxs/iq3xxs/mxfp4 + transient scratch + 2-GPU split).
-    auto run_mixed_quant_variant = [&](uint32_t trunk_exp_type, const char * tag, [[maybe_unused]] bool test_2gpu) {
+    auto run_mixed_quant_variant = [&](uint32_t trunk_exp_type, const char * tag, [[maybe_unused]] bool test_2gpu,
+                                       bool mxfp4_ragged_dead = false) {
         Rng mrng;
-        mrng.state = (trunk_exp_type == GGML_IQ2_XXS) ? 0x9e3779b97f4a7c15ull : 0xd1b54a32d192ed03ull;
+        mrng.state = (trunk_exp_type == GGML_IQ2_XXS) ? 0x9e3779b97f4a7c15ull
+                     : (trunk_exp_type == GGML_MXFP4) ? 0x6a09e667bb67ae85ull
+                                                      : 0xd1b54a32d192ed03ull;
         auto next_u8 = [&]() -> uint8_t { return uint8_t(mrng.next_u32() >> 24); };
         auto put_u16 = [](char * dst, uint16_t v) { std::memcpy(dst, &v, 2); };
 
@@ -664,10 +667,58 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 add_mf32v(pl + "ffn_routed_norm.weight", ML, 1.0f, 0.05f);
                 add_q6(pl + "ffn_up_shexp.weight", MFe, MD);
                 add_q6(pl + "ffn_down_shexp.weight", MD, MFe);
-                mg.add_tensor(pl + "ffn_up_exps.weight", trunk_exp_type,
-                              {uint64_t(ML), uint64_t(MFe), uint64_t(ME), 1}, make_iq_exp(trunk_exp_type, MFe, ML, ME));
-                mg.add_tensor(pl + "ffn_down_exps.weight", trunk_exp_type,
-                              {uint64_t(MFe), uint64_t(ML), uint64_t(ME), 1}, make_iq_exp(trunk_exp_type, ML, MFe, ME));
+                if (trunk_exp_type == GGML_MXFP4 && mxfp4_ragged_dead && b == 1) {
+                    // Sparse blk.1: e=0 100% dead, e=1 0% dead outlier, e=2..ME-1 ~70% dead (+/-0.0 mix).
+                    const size_t u_exp_b = size_t(MFe) * size_t(ML / 32) * 17u;
+                    const size_t d_exp_b = size_t(ML) * size_t(MFe / 32) * 17u;
+                    std::vector<char> up_all(size_t(ME) * u_exp_b, 0), dn_all(size_t(ME) * d_exp_b, 0);
+                    for (int e = 0; e < ME; ++e) {
+                        std::vector<uint8_t> live(size_t(MFe), 0u);
+                        if (e == 1) {
+                            std::fill(live.begin(), live.end(), 1u);
+                        } else if (e >= 2) {
+                            const int nlive = 224 + (e % 5) * 32;
+                            for (int c = 0; c < nlive; ++c) live[size_t((c * 7 + e * 3) % MFe)] = 1u;
+                        }
+                        char * up_e = up_all.data() + size_t(e) * u_exp_b;
+                        for (int r = 0; r < MFe; ++r) {
+                            for (int g = 0; g < ML / 32; ++g) {
+                                char * p = up_e + (size_t(r) * size_t(ML / 32) + size_t(g)) * 17u;
+                                p[0] = char(uint8_t(120u + (next_u8() & 1u)));
+                                for (int j = 1; j < 17; ++j)
+                                    p[j] = live[size_t(r)] ? char(next_u8()) : char(0x80u);
+                            }
+                        }
+                        char * dn_e = dn_all.data() + size_t(e) * d_exp_b;
+                        for (int r = 0; r < ML; ++r) {
+                            for (int g = 0; g < MFe / 32; ++g) {
+                                char * p = dn_e + (size_t(r) * size_t(MFe / 32) + size_t(g)) * 17u;
+                                p[0] = char(uint8_t(120u + (next_u8() & 1u)));
+                                for (int j = 0; j < 16; ++j) {
+                                    auto nib = [&](int c) -> uint8_t {
+                                        if (!live[size_t(c)]) return ((r + c) & 1) ? 0x8u : 0x0u;
+                                        return uint8_t(((next_u8() & 1u) << 3) | (1u + (next_u8() % 7u)));
+                                    };
+                                    p[1 + j] = char(uint8_t(nib(g * 32 + j) | (nib(g * 32 + j + 16) << 4)));
+                                }
+                            }
+                        }
+                    }
+                    mg.add_tensor(pl + "ffn_up_exps.weight", GGML_MXFP4,
+                                  {uint64_t(ML), uint64_t(MFe), uint64_t(ME), 1}, std::move(up_all));
+                    mg.add_tensor(pl + "ffn_down_exps.weight", GGML_MXFP4,
+                                  {uint64_t(MFe), uint64_t(ML), uint64_t(ME), 1}, std::move(dn_all));
+                } else if (trunk_exp_type == GGML_MXFP4) {
+                    mg.add_tensor(pl + "ffn_up_exps.weight", GGML_MXFP4,
+                                  {uint64_t(ML), uint64_t(MFe), uint64_t(ME), 1}, make_mxfp4_exp(MFe, ML, ME));
+                    mg.add_tensor(pl + "ffn_down_exps.weight", GGML_MXFP4,
+                                  {uint64_t(MFe), uint64_t(ML), uint64_t(ME), 1}, make_mxfp4_exp(ML, MFe, ME));
+                } else {
+                    mg.add_tensor(pl + "ffn_up_exps.weight", trunk_exp_type,
+                                  {uint64_t(ML), uint64_t(MFe), uint64_t(ME), 1}, make_iq_exp(trunk_exp_type, MFe, ML, ME));
+                    mg.add_tensor(pl + "ffn_down_exps.weight", trunk_exp_type,
+                                  {uint64_t(MFe), uint64_t(ML), uint64_t(ME), 1}, make_iq_exp(trunk_exp_type, ML, MFe, ME));
+                }
             }
         }
         // Post-attention MTP blk.4 with native MXFP4 routed experts (different slot size -> 2-class HostExpertTier!)
@@ -790,12 +841,25 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             CHECK(stm[1] > 0);
             CHECK(gm_out == gb);
 
-            auto eng_full = make_nemochonk_engine(gm, cfg_m, 64, {0, uint32_t(cfg_m.n_layer)}, {},
+            auto eng_full = make_nemochonk_engine(gm, cfg_m, 160, {0, uint32_t(cfg_m.n_layer)}, {},
                                                   size_t(96) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
-            auto eng_part = make_nemochonk_engine(gm, cfg_m, 64, {0, uint32_t(cfg_m.n_layer)}, {},
+            auto eng_part = make_nemochonk_engine(gm, cfg_m, 160, {0, uint32_t(cfg_m.n_layer)}, {},
                                                   partial_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
             eng_full->set_ignore_eos(true);
             eng_part->set_ignore_eos(true);
+            if (mxfp4_ragged_dead) {
+                const auto * nc_f = dynamic_cast<const NemoChonkCuda *>(eng_full.get());
+                const auto * nc_p = dynamic_cast<const NemoChonkCuda *>(eng_part.get());
+                CHECK(nc_f && nc_p && !nc_f->mxfp4_live_map);
+                CHECK(nc_p->mxfp4_live_map != nullptr && nc_p->mxfp4_live_map->any_compacted());
+                CHECK(nc_p->mxfp4_live_map->layer(0)->has_compacted);
+                CHECK(!nc_p->mxfp4_live_map->layer(1)->has_compacted);
+                CHECK(!nc_p->mxfp4_live_map->layer(2)->has_compacted);
+                CHECK(nc_p->mxfp4_live_map->is_compacted(0, 0) && nc_p->mxfp4_live_map->expert(0, 0)->f_live == 0);
+                CHECK(!nc_p->mxfp4_live_map->is_compacted(0, 1));
+                CHECK(nc_p->mxfp4_live_map->stats().saved_bytes > 0);
+                CHECK(nc_p->host_tier_total_experts_b < nc_f->host_tier_total_experts_b);
+            }
 
             // Turn 1: warm VRAM banks + HostExpertTier and overflow MTP MXFP4 slots into CPU-lane (limit=12, drafts=2).
             std::vector<uint32_t> pf20(20);
@@ -847,6 +911,25 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             std::fprintf(stderr, "nemochonk-parity [mixed-quant-%s] partial-VRAM + 2-class HostTier/CPU: warm_pf cos=%.7f dec_step cos=%.7f (max_abs=%.6f) drafted=%llu\n",
                          tag, c_pw, c_dec, d_dec, (unsigned long long)stp[1]);
             CHECK(d_dec < 0.08 && c_dec > 0.999);
+            if (mxfp4_ragged_dead) {
+                CHECK(gp == gf_out);
+                // Also verify super-window prefill parity (128 tokens) with ragged MXFP4 HostTier + CPU-lane + transient scratch.
+                auto * nc_f = dynamic_cast<NemoChonkCuda *>(eng_full.get());
+                auto * nc_p = dynamic_cast<NemoChonkCuda *>(eng_part.get());
+                std::vector<uint32_t> pf128(128);
+                for (size_t i = 0; i < pf128.size(); ++i) pf128[i] = uint32_t(3 + (i * 13) % (MV - 3));
+                std::vector<float> l_fsw(static_cast<size_t>(MV)), l_psw(static_cast<size_t>(MV));
+                (void)nc_f->prefill_super_window(pf128.data(), 0, int(pf128.size()),
+                                                 true, true, true, false, uint32_t(pf128.size()));
+                CHECK(cudaMemcpy(l_fsw.data(), nc_f->scores, size_t(MV) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                (void)nc_p->prefill_super_window(pf128.data(), 0, int(pf128.size()),
+                                                 true, true, true, false, uint32_t(pf128.size()));
+                CHECK(cudaMemcpy(l_psw.data(), nc_p->scores, size_t(MV) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                const double d_sw = max_abs_diff(l_fsw, l_psw);
+                const double c_sw = cosine_sim(l_fsw, l_psw);
+                std::fprintf(stderr, "nemochonk-parity [mxfp4-ragged 128t super-window]: max_abs=%.6f cos=%.7f\n", d_sw, c_sw);
+                CHECK(d_sw < 0.08 && c_sw > 0.9995);
+            }
 
             // 3b) n=128 multi-slab Int8Gemm (IQ4L + K6T) + super-window MMQ INT8 expert GEMM + --prefill-int8 off
             //     + multi-slab FP16 allow_i8=false down parity + heavy-RAM sw_nvme_wave_slots agreement.
@@ -972,6 +1055,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
     };
     run_mixed_quant_variant(GGML_IQ2_XXS, "iq2xxs", /*test_2gpu=*/true);
     run_mixed_quant_variant(GGML_IQ3_XXS, "iq3xxs", /*test_2gpu=*/false);
+    run_mixed_quant_variant(GGML_MXFP4, "mxfp4-ragged", /*test_2gpu=*/false, /*mxfp4_ragged_dead=*/true);
 
     // ---- Native HF EXL3 (MistralLarge5ForCausalLM) + v_hr_order/beta_hr_order + sidecar MXFP4 MTP GGUF ----
     auto run_nemochonk_exl3_ref_tests = [&]() {

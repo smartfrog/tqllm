@@ -32,6 +32,11 @@
 namespace tqllm {
 
 bool nemochonk_linux_thp_available() noexcept;
+inline size_t nemochonk_host_tier_pt_bytes_per_gib() noexcept {
+    return (nemochonk_linux_thp_available() && host_ram_bytes() > (size_t(32) << 30))
+               ? (size_t(2) << 20)   // 2 MiB THP + cudaHostRegister (~1.94 MiB/GiB)
+               : (size_t(4) << 20);
+}
 void * nemochonk_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept;
 void nemochonk_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept;
 
@@ -458,6 +463,8 @@ struct NemoChonkCuda final : Engine {
     size_t host_tier_model_total_b = 0;
     size_t host_tier_vram_bank_b = 0;
     size_t host_tier_reserve_b = 0;
+    size_t host_tier_usable_b = 0;
+    double host_tier_ent_mult = 1.0;
     int host_tier_min_viable_chunks = 0;
     int host_tier_target_chunks = 0;
     int host_tier_rebalance_steps = 0;
@@ -496,7 +503,8 @@ struct NemoChonkCuda final : Engine {
     int cluster_nvme_spill_tier = 0;
     bool uses_cum_prob_mtp_gate() const noexcept { return cluster_nvme_spill_tier > 0; }
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
-    // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
+    // Declaration order: mxfp4_live_map outlives host_tier, bank, and cpu_exec; host_tier outlives bank.
+    std::unique_ptr<Mxfp4LiveMap> mxfp4_live_map;
     std::unique_ptr<HostExpertTier> host_tier;
     std::vector<size_t> host_tier_chunk_mmap_bytes;  // >0 iff chunk k was allocated with mmap + cudaHostRegister
     char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true) noexcept;
@@ -707,6 +715,7 @@ struct NemoChonkCuda final : Engine {
     size_t setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail);
     void detach_host_tier_from_bank(const char * what);
     bool apply_host_tier_bank_policy(int attached, int before);
+    void sync_host_tier_targets();
     void rebalance_host_tier_across_ranks();
     void log_host_tier_profile() const;
     void allocate_state();
@@ -742,9 +751,21 @@ struct NemoChonkCuda final : Engine {
         }
         return bytes > 0 ? bytes : uint64_t(host_tier_vram_bank_b);
     }
+    size_t host_tier_saved_bytes() const noexcept {
+        return (host_tier && mxfp4_live_map) ? mxfp4_live_map->stats().saved_bytes : 0u;
+    }
+    uint64_t host_tier_vram_eq_bytes(uint64_t vram_b) const noexcept {
+        const uint64_t comp = uint64_t(host_tier_total_experts_b);
+        const uint64_t saved = uint64_t(host_tier_saved_bytes());
+        const uint64_t full = (saved <= std::numeric_limits<uint64_t>::max() - comp)
+                                  ? (comp + saved)
+                                  : std::numeric_limits<uint64_t>::max();
+        return nemochonk_vram_to_compacted_bytes(vram_b, comp, full);
+    }
     bool host_tier_heavy_ram() const {
+        const uint64_t full_b = uint64_t(host_tier_total_experts_b) + uint64_t(host_tier_saved_bytes());
         return host_tier_enabled_in_bank &&
-               nemochonk_heavy_ram_offload(current_vram_bank_bytes(), uint64_t(host_tier_total_experts_b));
+               nemochonk_heavy_ram_offload(current_vram_bank_bytes(), full_b);
     }
     bool sw_host_tier_offload() const {
         return host_tier_partial_ram || host_tier_heavy_ram();

@@ -251,6 +251,20 @@ inline constexpr uint64_t nemochonk_mul_div_u64(uint64_t x, uint64_t num, uint64
     return (x / den) * num + ((x % den) * num) / den;
 }
 
+// Scale uncompressed VRAM expert bytes to compacted HostTier RAM equivalent bytes so combined
+// VRAM+RAM coverage and deficit comparisons share one byte unit when ragged compaction is active.
+inline constexpr uint64_t nemochonk_vram_to_compacted_bytes(
+    uint64_t vram_bytes, uint64_t compacted_bytes, uint64_t full_bytes) noexcept {
+    if (full_bytes == 0 || compacted_bytes >= full_bytes) return vram_bytes;
+    uint64_t num = compacted_bytes;
+    uint64_t den = full_bytes;
+    while (den >= (uint64_t(1) << 31)) {
+        num >>= 1;
+        den >>= 1;
+    }
+    return nemochonk_mul_div_u64(vram_bytes, num, den);
+}
+
 // Whether the model cannot coexist cleanly in OS page cache alongside a 60%-capped HostExpertTier
 // (lifting the auto HostTier cap from 60% to 88% with O_DIRECT / 75% without, while keeping reserve_bytes free).
 inline constexpr bool nemochonk_host_tier_high_cap(uint64_t model_experts_bytes, uint64_t model_total_bytes,
@@ -623,5 +637,102 @@ inline constexpr NemoChonkDenseI8Path nemochonk_dense_i8_path(
         return ok ? NemoChonkDenseI8Path::Direct : NemoChonkDenseI8Path::None;
     }
     return (dq_align > 0 && (rows % dq_align) == 0) ? NemoChonkDenseI8Path::Slab : NemoChonkDenseI8Path::None;
+}
+
+// Per-rank snapshot gathered before initial HostExpertTier attachment so asymmetric per-rank
+// ragged compaction redistributes freed host RAM accurately across all local ranks.
+struct NemoChonkInitTierRank {
+    uint64_t experts_b = 0;
+    uint64_t saved_b = 0;
+    uint64_t vram_b = 0;
+    uint64_t usable_b = 0;
+    uint64_t chunk_b = 0;
+    double ent_mult = 1.0;
+    int32_t target_chunks = 0;
+    int32_t min_viable = 0;
+    int32_t max_chunks = 0;
+    int32_t has_tier = 0;
+};
+
+// Recompute per-rank initial HostExpertTier chunk targets from cluster-wide compacted deficits.
+// Returns unchanged target_chunks whenever no rank saved bytes via ragged compaction.
+inline std::vector<int> nemochonk_plan_synced_host_tier_targets(const std::vector<NemoChonkInitTierRank> & ranks) {
+    const size_t n = ranks.size();
+    std::vector<int> out(n, 0);
+    uint64_t total_saved = 0;
+    uint64_t cluster_usable = std::numeric_limits<uint64_t>::max();
+    int active_n = 0;
+    for (size_t r = 0; r < n; ++r) {
+        out[r] = int(ranks[r].target_chunks);
+        total_saved += ranks[r].saved_b;
+        if (ranks[r].has_tier && ranks[r].chunk_b > 0 && ranks[r].max_chunks > 0) {
+            ++active_n;
+            if (ranks[r].usable_b > 0) cluster_usable = std::min(cluster_usable, ranks[r].usable_b);
+        }
+    }
+    if (total_saved == 0 || active_n < 2 || cluster_usable == std::numeric_limits<uint64_t>::max() || cluster_usable == 0)
+        return out;
+
+    std::vector<uint64_t> cap_b(n, 0);
+    std::vector<double> weight(n, 0.0);
+    std::vector<uint8_t> active(n, 0u), frozen(n, 0u);
+    std::vector<uint64_t> alloc_b(n, 0);
+    double w_total = 0.0;
+    for (size_t r = 0; r < n; ++r) {
+        if (!ranks[r].has_tier || ranks[r].chunk_b == 0 || ranks[r].max_chunks <= 0) continue;
+        active[r] = 1u;
+        const uint64_t max_b = uint64_t(ranks[r].max_chunks) * ranks[r].chunk_b;
+        cap_b[r] = (ranks[r].experts_b > 0) ? std::min(ranks[r].experts_b, max_b) : max_b;
+        const uint64_t full_b =
+            (ranks[r].saved_b <= std::numeric_limits<uint64_t>::max() - ranks[r].experts_b)
+                ? (ranks[r].experts_b + ranks[r].saved_b)
+                : std::numeric_limits<uint64_t>::max();
+        const uint64_t vram_eq = nemochonk_vram_to_compacted_bytes(ranks[r].vram_b, ranks[r].experts_b, full_b);
+        const uint64_t def = (ranks[r].experts_b > vram_eq) ? (ranks[r].experts_b - vram_eq) : 0u;
+        const double mult = (ranks[r].ent_mult > 0.0) ? ranks[r].ent_mult : 1.0;
+        weight[r] = double(def) * mult;
+        w_total += weight[r];
+    }
+    if (w_total <= 0.0) {
+        for (size_t r = 0; r < n; ++r) {
+            if (!active[r]) continue;
+            weight[r] = double(cap_b[r]);
+            w_total += weight[r];
+        }
+    }
+    if (w_total <= 0.0) return out;
+
+    uint64_t rem = cluster_usable;
+    for (size_t iter = 0; iter < n && rem > 0; ++iter) {
+        double sum_w = 0.0;
+        for (size_t r = 0; r < n; ++r)
+            if (active[r] && !frozen[r]) sum_w += weight[r];
+        if (sum_w <= 0.0) break;
+        bool capped_any = false;
+        for (size_t r = 0; r < n; ++r) {
+            if (!active[r] || frozen[r]) continue;
+            const double share = double(rem) * (weight[r] / sum_w);
+            if (share >= double(cap_b[r])) {
+                alloc_b[r] = cap_b[r];
+                frozen[r] = 1u;
+                rem = (rem > cap_b[r]) ? (rem - cap_b[r]) : 0u;
+                capped_any = true;
+            }
+        }
+        if (!capped_any) {
+            for (size_t r = 0; r < n; ++r) {
+                if (!active[r] || frozen[r]) continue;
+                alloc_b[r] = std::min(cap_b[r], uint64_t(double(rem) * (weight[r] / sum_w)));
+                frozen[r] = 1u;
+            }
+            break;
+        }
+    }
+    for (size_t r = 0; r < n; ++r) {
+        if (!active[r]) continue;
+        const int ch = int(std::min<uint64_t>(alloc_b[r] / ranks[r].chunk_b, uint64_t(ranks[r].max_chunks)));
+        if (ch >= int(ranks[r].min_viable) && ch > 0) out[r] = ch;
+    }
+    return out;
 }
 }  // namespace tqllm

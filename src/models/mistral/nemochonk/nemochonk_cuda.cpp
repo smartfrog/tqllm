@@ -649,13 +649,13 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         // Classify cluster offload tier AFTER shrink_kv_and_regrow() + ensure_kv_mapped() so live VRAM bank
         // residency reflects the exact post-KV-resize capacities used during prefill and decode.
         {
-            const uint64_t vram_b = current_vram_bank_bytes();
+            const uint64_t vram_eq_b = host_tier_vram_eq_bytes(current_vram_bank_bytes());
             const uint64_t ht_att_b = (host_tier && host_tier_enabled_in_bank)
                                           ? uint64_t(host_tier->attached_chunks()) * uint64_t(host_tier->chunk_bytes())
                                           : 0u;
             int32_t local_spill = nemochonk_nvme_spill_tier(
-                host_tier_scan_bypass, vram_b + ht_att_b,
-                uint64_t(host_tier_total_experts_b), vram_b, /*host_tier_active=*/ht_att_b > 0);
+                host_tier_scan_bypass, vram_eq_b + ht_att_b,
+                uint64_t(host_tier_total_experts_b), vram_eq_b, /*host_tier_active=*/ht_att_b > 0);
             if (tp) {
                 std::vector<int32_t> all_spill(size_t(tp->world()), 0);
                 tp->ctl_all_gather(&local_spill, all_spill.data(), sizeof(local_spill));
@@ -1004,6 +1004,10 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
 
 void nemochonk_calibrate_cpu_lane(Engine & engine) {
     if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->calibrate_cpu_lane_once();
+}
+
+void nemochonk_sync_host_tier_targets(Engine & engine) {
+    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->sync_host_tier_targets();
 }
 
 void nemochonk_fit_host_tier(Engine & engine) {

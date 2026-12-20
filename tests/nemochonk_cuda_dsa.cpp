@@ -7,8 +7,12 @@
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_super_work.hpp"
 
+#include "cpu_kquant.hpp"
 #include "gguf.hpp"
+#include "host_expert_tier.hpp"
+#include "mxfp4_live_map.hpp"
 #include "quant_kernels.cuh"
+#include "tq3_expert_cache.hpp"
 #include "weight_format.hpp"
 
 #include <cuda_bf16.h>
@@ -558,10 +562,315 @@ void test_dequant_rows_h_and_iq2xxs_mmq() {
     std::fprintf(stderr, "nemochonk-cuda: dequant_rows_h (IQ4L/K6/K6T/K5/K5T/Q8E/Q8ET/NVF4/NVF4T) & IQ2_XXS MMQ GEMM cos=%.6f OK\n", cos);
 }
 
+void test_mxfp4_ragged_gpu_kernels_and_cache() {
+    Rng rng{0x51A7F00DCAFE1234ull};
+    cudaStream_t st = nullptr, ms = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+    CHECK(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking) == cudaSuccess);
+    struct StreamGuard {
+        cudaStream_t a, b;
+        ~StreamGuard() {
+            if (b) cudaStreamDestroy(b);
+            if (a) cudaStreamDestroy(a);
+        }
+    } sg{st, ms};
+
+    constexpr int H = 256, F = 512, G = F / 32, G_IN = H / 32;
+    const size_t uw = size_t(F) * size_t(H / 2), ua = size_t(F) * size_t(G_IN);
+    const size_t dw = size_t(H) * size_t(F / 2), da = size_t(H) * size_t(G);
+    const size_t full_b = uw + ua + dw + da;
+
+    auto make_raw_up = [&](const std::vector<uint8_t> & live) {
+        std::vector<uint8_t> raw(size_t(F) * size_t(G_IN) * 17u, 0u);
+        for (int r = 0; r < F; ++r) {
+            for (int g = 0; g < G_IN; ++g) {
+                uint8_t * blk = raw.data() + (size_t(r) * size_t(G_IN) + size_t(g)) * 17u;
+                blk[0] = uint8_t(121u + ((r + g) & 3));
+                for (int j = 0; j < 16; ++j)
+                    blk[1 + j] = live[size_t(r)] ? uint8_t(rng.next() & 0xFFu) : uint8_t(0x80u);
+            }
+        }
+        return raw;
+    };
+    auto make_raw_dn = [&](const std::vector<uint8_t> & live) {
+        std::vector<uint8_t> raw(size_t(H) * size_t(G) * 17u, 0u);
+        for (int r = 0; r < H; ++r) {
+            for (int g = 0; g < G; ++g) {
+                uint8_t * blk = raw.data() + (size_t(r) * size_t(G) + size_t(g)) * 17u;
+                blk[0] = uint8_t(121u + ((r + g) & 3));
+                for (int j = 0; j < 16; ++j) {
+                    auto nib = [&](int c) -> uint8_t {
+                        if (!live[size_t(c)]) return ((r + c) & 1) ? 0x8u : 0x0u;
+                        return uint8_t(((rng.next() & 1u) << 3) | (1u + (rng.next() % 7u)));
+                    };
+                    blk[1 + j] = uint8_t(nib(g * 32 + j) | (nib(g * 32 + j + 16) << 4));
+                }
+            }
+        }
+        return raw;
+    };
+    auto split_row_major = [](const std::vector<uint8_t> & raw, int rows, int cols,
+                              std::vector<uint8_t> & w, std::vector<uint8_t> & a) {
+        const int ng = cols / 32;
+        w.assign(size_t(rows) * size_t(cols / 2), 0u);
+        a.assign(size_t(rows) * size_t(ng), 0u);
+        for (int r = 0; r < rows; ++r) {
+            for (int g = 0; g < ng; ++g) {
+                const uint8_t * s = raw.data() + (size_t(r) * size_t(ng) + size_t(g)) * 17u;
+                a[size_t(r) * size_t(ng) + size_t(g)] = s[0];
+                std::memcpy(w.data() + (size_t(r) * size_t(ng) + size_t(g)) * 16u, s + 1, 16u);
+            }
+        }
+    };
+
+    // 1) Direct GPU expand + compact round-trip across f_live in {0, 37, 192, 512}.
+    for (int target_live : {0, 37, 192, F}) {
+        std::vector<uint8_t> live(F, 0u);
+        for (int c = 0; c < target_live; ++c) live[size_t((c * 13 + 5) % F)] = 1u;
+        const auto raw_up = make_raw_up(live);
+        const auto raw_dn = make_raw_dn(live);
+        std::vector<uint32_t> mask(G, 0u);
+        std::vector<uint16_t> grp_beg(G + 1, 0u);
+        const uint16_t fl = mxfp4_scan_down_live_mask(raw_dn.data(), H, F, mask.data(), grp_beg.data());
+        CHECK(int(fl) == target_live);
+
+        const size_t cuw = size_t(fl) * size_t(H / 2), cua = size_t(fl) * size_t(G_IN);
+        const size_t cdw = size_t(fl) * size_t(H / 2);
+        std::vector<uint8_t> cpu_cuw(std::max<size_t>(1, cuw), 0u), cpu_cua(std::max<size_t>(1, cua), 0u);
+        std::vector<uint8_t> cpu_cdw(std::max<size_t>(1, cdw), 0u), cpu_cda(da, 0u);
+        cpu::mxfp4_raw_up_compact_rows(raw_up.data(), H, 0, F, mask.data(), grp_beg.data(), cpu_cuw.data(), cpu_cua.data());
+        cpu::mxfp4_raw_to_col_rows_ragged(raw_dn.data(), H, F, 0, H, mask.data(), grp_beg.data(), cpu_cdw.data(), cpu_cda.data());
+
+        DevBuf<uint32_t> d_mask(G); d_mask.upload(mask);
+        DevBuf<uint16_t> d_grp(G + 1); d_grp.upload(grp_beg);
+        DevBuf<uint8_t> d_cuw(std::max<size_t>(1, cuw)), d_cua(std::max<size_t>(1, cua));
+        DevBuf<uint8_t> d_cdw(std::max<size_t>(1, cdw)), d_cda(da);
+        d_cuw.upload(cpu_cuw); d_cua.upload(cpu_cua); d_cdw.upload(cpu_cdw); d_cda.upload(cpu_cda);
+
+        DevBuf<uint8_t> d_fuw(uw), d_fua(ua), d_fdw(dw), d_fda(da);
+        CHECK(cudaMemsetAsync(d_fuw.p, 0xCC, uw, st) == cudaSuccess);
+        CHECK(cudaMemsetAsync(d_fua.p, 0xCC, ua, st) == cudaSuccess);
+        CHECK(cudaMemsetAsync(d_fdw.p, 0xCC, dw, st) == cudaSuccess);
+        CHECK(cudaMemsetAsync(d_fda.p, 0xCC, da, st) == cudaSuccess);
+
+        tqllm_cuda::mxfp4_up_expand(d_cuw.p, d_cua.p, d_mask.p, d_grp.p, d_fuw.p, d_fua.p, F, H, st);
+        tqllm_cuda::mxfp4_col_to_row_expand(d_cdw.p, d_cda.p, d_mask.p, d_grp.p, d_fdw.p, d_fda.p, H, F, st);
+
+        DevBuf<uint8_t> d_rt_uw(std::max<size_t>(1, cuw)), d_rt_ua(std::max<size_t>(1, cua));
+        DevBuf<uint8_t> d_rt_dw(std::max<size_t>(1, cdw)), d_rt_da(da);
+        tqllm_cuda::mxfp4_up_compact(d_fuw.p, d_fua.p, d_mask.p, d_grp.p, d_rt_uw.p, d_rt_ua.p, F, H, st);
+        tqllm_cuda::mxfp4_row_to_col_compact(d_fdw.p, d_fda.p, d_mask.p, d_grp.p, d_rt_dw.p, d_rt_da.p, H, F, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+
+        // Verify expanded full matrices: live values exact, dead values exact 0.
+        std::vector<uint8_t> ref_uw, ref_ua, ref_dw, ref_da;
+        split_row_major(raw_up, F, H, ref_uw, ref_ua);
+        split_row_major(raw_dn, H, F, ref_dw, ref_da);
+        const auto got_fuw = d_fuw.download(uw), got_fua = d_fua.download(ua);
+        const auto got_fdw = d_fdw.download(dw), got_fda = d_fda.download(da);
+        for (int r = 0; r < F; ++r) {
+            if (live[size_t(r)]) {
+                CHECK(std::memcmp(got_fuw.data() + size_t(r) * size_t(H / 2),
+                                  ref_uw.data() + size_t(r) * size_t(H / 2), size_t(H / 2)) == 0);
+                CHECK(std::memcmp(got_fua.data() + size_t(r) * size_t(G_IN),
+                                  ref_ua.data() + size_t(r) * size_t(G_IN), size_t(G_IN)) == 0);
+            } else {
+                for (int j = 0; j < H / 2; ++j) CHECK(got_fuw[size_t(r) * size_t(H / 2) + size_t(j)] == 0u);
+                for (int g = 0; g < G_IN; ++g) CHECK(got_fua[size_t(r) * size_t(G_IN) + size_t(g)] == 0u);
+            }
+        }
+        CHECK(got_fda == ref_da);
+        for (int r = 0; r < H; ++r) {
+            for (int g = 0; g < G; ++g) {
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t gb = got_fdw[(size_t(r) * size_t(G) + size_t(g)) * 16u + size_t(j)];
+                    const uint8_t rb = ref_dw[(size_t(r) * size_t(G) + size_t(g)) * 16u + size_t(j)];
+                    const uint8_t exp_lo = live[size_t(g * 32 + j)] ? (rb & 0x0Fu) : 0u;
+                    const uint8_t exp_hi = live[size_t(g * 32 + j + 16)] ? ((rb >> 4) & 0x0Fu) : 0u;
+                    CHECK((gb & 0x0Fu) == exp_lo && ((gb >> 4) & 0x0Fu) == exp_hi);
+                }
+            }
+        }
+        // Verify GPU compact round-trip == CPU compact bit-for-bit.
+        if (fl > 0) {
+            CHECK(d_rt_uw.download(cuw) == cpu_cuw);
+            CHECK(d_rt_ua.download(cua) == cpu_cua);
+            CHECK(d_rt_dw.download(cdw) == cpu_cdw);
+        }
+        CHECK(d_rt_da.download(da) == cpu_cda);
+    }
+
+    // 2) MixedExpertCache + per-expert HostExpertTier + ragged H2D/D2H/drip/transient_scratch parity.
+    constexpr int E = 12;
+    std::vector<std::vector<uint8_t>> raw_ups(E), raw_dns(E);
+    for (int e = 0; e < E; ++e) {
+        std::vector<uint8_t> live(F, 0u);
+        if (e == 0 || e == 1) {
+            std::fill(live.begin(), live.end(), 1u);  // uncompacted outliers
+        } else if (e == 2) {
+            // 100% dead (f_live == 0)
+        } else {
+            const int nl = (e & 1) ? 160 : 256;
+            for (int c = 0; c < nl; ++c) live[size_t((c * 7 + e) % F)] = 1u;
+        }
+        raw_ups[size_t(e)] = make_raw_up(live);
+        raw_dns[size_t(e)] = make_raw_dn(live);
+    }
+
+    Mxfp4ScanLayerSource ssrc{};
+    ssrc.layer_idx = 0;
+    ssrc.eligible = true;
+    ssrc.tensor_name = "blk.0.ffn_down_exps.weight";
+    ssrc.full_slot_bytes = full_b;
+    ssrc.custom_reader = [&](int e, uint8_t * dst, size_t bytes) {
+        std::memcpy(dst, raw_dns[size_t(e)].data(), bytes);
+        return true;
+    };
+    auto lmap = Mxfp4LiveMap::build({ssrc}, H, F, E, 2, 0.10, /*use_disk_cache=*/false);
+    CHECK(lmap && lmap->any_compacted() && !lmap->is_compacted(0, 0) && lmap->is_compacted(0, 2) &&
+          lmap->expert(0, 2)->f_live == 0 && lmap->is_compacted(0, 3));
+
+    const auto ebytes = lmap->expert_block_bytes({full_b});
+    const size_t chunk_b = size_t(4) << 20;  // 4 MiB pinned host chunk holds all 12 experts easily
+    char * host_chunk = nullptr;
+    CHECK(cudaMallocHost(&host_chunk, chunk_b) == cudaSuccess);
+    struct HostFree {
+        char * p;
+        ~HostFree() { if (p) cudaFreeHost(p); }
+    } hf{host_chunk};
+
+    auto load_part = [&](int, int e, int part, char * dst, bool allow_col) {
+        const auto * rm = allow_col ? lmap->expert(0, e) : nullptr;
+        const bool is_rag = rm && rm->compacted();
+        if (part == 0) {
+            if (is_rag) {
+                mxfp4_write_ragged_header(*rm, dst);
+                cpu::mxfp4_raw_up_compact_rows(raw_ups[size_t(e)].data(), H, 0, F,
+                                               rm->mask.data(), rm->grp_beg.data(),
+                                               reinterpret_cast<uint8_t *>(dst + rm->up_w_off),
+                                               reinterpret_cast<uint8_t *>(dst + rm->up_a_off));
+            } else {
+                std::vector<uint8_t> w, a;
+                split_row_major(raw_ups[size_t(e)], F, H, w, a);
+                std::memcpy(dst, w.data(), uw);
+                std::memcpy(dst + uw, a.data(), ua);
+            }
+        } else {
+            if (is_rag) {
+                cpu::mxfp4_raw_to_col_rows_ragged(raw_dns[size_t(e)].data(), H, F, 0, H,
+                                                  rm->mask.data(), rm->grp_beg.data(),
+                                                  reinterpret_cast<uint8_t *>(dst + rm->dn_w_off),
+                                                  reinterpret_cast<uint8_t *>(dst + rm->dn_a_off));
+            } else if (allow_col) {
+                cpu::mxfp4_raw_to_col_rows(raw_dns[size_t(e)].data(), H, F, 0, H,
+                                           reinterpret_cast<uint8_t *>(dst + uw + ua),
+                                           reinterpret_cast<uint8_t *>(dst + uw + ua + dw));
+            } else {
+                std::vector<uint8_t> w, a;
+                split_row_major(raw_dns[size_t(e)], H, F, w, a);
+                std::memcpy(dst + uw + ua, w.data(), dw);
+                std::memcpy(dst + uw + ua + dw, a.data(), da);
+            }
+        }
+    };
+
+    HostExpertTier tier(1, E, {full_b}, ebytes, nullptr, 0,
+                        [&](int l, int e, char * dst) { load_part(l, e, 0, dst, true); load_part(l, e, 1, dst, true); },
+                        2, chunk_b, 1);
+    tier.set_part_loader(2, [&](int l, int e, int p, char * dst) { load_part(l, e, p, dst, true); });
+    tier.set_raw_part_loader([&](int l, int e, int p, char * dst) { load_part(l, e, p, dst, false); });
+    tier.attach(0, host_chunk);
+
+    MixedExpertCache::Source src = [&](int, int e) {
+        std::array<ExpertPayload, 3> out{};
+        out[1] = {GGML_MXFP4, {reinterpret_cast<const char *>(raw_ups[size_t(e)].data()), raw_ups[size_t(e)].size()}, {}};
+        out[2] = {GGML_MXFP4, {reinterpret_cast<const char *>(raw_dns[size_t(e)].data()), raw_dns[size_t(e)].size()}, {}};
+        return out;
+    };
+
+    MixedExpertCache ref_cache(1, E, H, F, E, size_t(32) << 20, src, st);
+    MixedExpertCache rag_cache(1, E, H, F, 4, size_t(16) << 20, src, st);
+    rag_cache.set_miss_stream(ms);
+    rag_cache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false, /*decode_exclusive=*/false);
+    rag_cache.set_host_tier_down_col_major(true);
+    rag_cache.set_host_tier_mxfp4_ragged(lmap.get());
+    CHECK(rag_cache.init_transient_scratch(8, full_b) > 0);
+
+    const auto x_f = rng.vec(size_t(H), 0.5f);
+    std::vector<__half> x_h(H);
+    for (int i = 0; i < H; ++i) x_h[size_t(i)] = __float2half(x_f[size_t(i)]);
+    DevBuf<__half> d_x(H), d_act(4u * size_t(F));
+    DevBuf<__nv_bfloat16> d_up(4u * size_t(F)), d_dn_ref(4u * size_t(H)), d_dn_rag(4u * size_t(H));
+    DevBuf<int> d_ids(4);
+    d_x.upload(x_h);
+
+    auto run_eval = [&](const Mat & u, const Mat & d, const std::vector<int> & slots, DevBuf<__nv_bfloat16> & out) {
+        d_ids.upload(slots);
+        u.fmt->expert_matvec(u, d_x.p, d_up.p, F, d_ids.p, 1, int(slots.size()), false, st);
+        clamped_relu_sqr_bf16_to_half(d_up.p, d_act.p, int(slots.size()) * F, 16.0f, st);
+        d.fmt->expert_matvec(d, d_act.p, out.p, H, d_ids.p, 1, int(slots.size()), true, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+    };
+
+    const std::vector<int> wave1{0, 2, 3, 4};
+    const std::vector<int> wave2{5, 6, 7, 8};
+    const auto ref_s1 = ref_cache.prepare_for_compute(0, wave1);
+    run_eval(ref_cache.up(), ref_cache.down(), ref_s1, d_dn_ref);
+    const auto h_ref1 = d_dn_ref.download(4u * size_t(H));
+
+    // Wave 1 (H2D expand) -> Wave 2 (D2H compact evictions + H2D expand) -> Wave 1 again (re-promote from D2H-compacted RAM!).
+    (void)rag_cache.prepare_for_compute(0, wave1);
+    (void)rag_cache.prepare_for_compute(0, wave2);
+    const auto rag_s1 = rag_cache.prepare_for_compute(0, wave1);
+    run_eval(rag_cache.up(), rag_cache.down(), rag_s1, d_dn_rag);
+    const auto h_rag1 = d_dn_rag.download(4u * size_t(H));
+    CHECK(std::memcmp(h_rag1.data(), h_ref1.data(), h_ref1.size() * sizeof(__nv_bfloat16)) == 0);
+    for (int i = 0; i < H; ++i) CHECK(__bfloat162float(h_rag1[size_t(H + i)]) == 0.0f);  // e=2 (f_live==0) exact 0
+
+    // Drip async promote (tests promote_async_batch ragged D2H + H2D) + demote_bank via release_bank(0).
+    CHECK(rag_cache.promote_async(0, {5, 6}) > 0);
+    rag_cache.release_bank(0);
+    const auto rag_s1_after_demote = rag_cache.prepare_for_compute(0, wave1);
+    run_eval(rag_cache.up(), rag_cache.down(), rag_s1_after_demote, d_dn_rag);
+    const auto h_rag1_dem = d_dn_rag.download(4u * size_t(H));
+    CHECK(std::memcmp(h_rag1_dem.data(), h_ref1.data(), h_ref1.size() * sizeof(__nv_bfloat16)) == 0);
+
+    // Transient scratch with mixed ptr_row_major = {0 (outlier col), 0 (f_live=0 rag), 0 (compacted rag), 1 (raw bypass)}.
+    const std::vector<int> scr_e{0, 2, 3, 9};
+    const auto ref_s_scr = ref_cache.prepare_for_compute(0, scr_e);
+    run_eval(ref_cache.up(), ref_cache.down(), ref_s_scr, d_dn_ref);
+    const auto h_ref_scr = d_dn_ref.download(4u * size_t(H));
+
+    char * raw_bypass = nullptr;
+    CHECK(cudaMallocHost(&raw_bypass, full_b) == cudaSuccess);
+    HostFree hf_raw{raw_bypass};
+    load_part(0, 9, 0, raw_bypass, false);
+    load_part(0, 9, 1, raw_bypass, false);
+    std::vector<const char *> ext_ptrs;
+    std::vector<int> ext_blks;
+    rag_cache.pin_host_tier_ram_hits_ext(0, {0, 2, 3}, ext_ptrs, ext_blks);
+    CHECK(ext_ptrs.size() == 3 && ext_ptrs[0] && ext_ptrs[1] && ext_ptrs[2]);
+    const std::vector<const char *> stg_ptrs{ext_ptrs[0], ext_ptrs[1], ext_ptrs[2], raw_bypass};
+    const uint8_t stg_rm[4] = {0u, 0u, 0u, 1u};
+    const auto sb = rag_cache.stage_transient_scratch(0, scr_e, stg_ptrs, /*group=*/0, stg_rm);
+    rag_cache.wait_transient_scratch(0);
+    run_eval(sb.up, sb.down, {sb.slot_base, sb.slot_base + 1, sb.slot_base + 2, sb.slot_base + 3}, d_dn_rag);
+    rag_cache.release_transient_scratch(0);
+    rag_cache.unpin_host_tier_ext(0, ext_blks);
+    const auto h_rag_scr = d_dn_rag.download(4u * size_t(H));
+    CHECK(std::memcmp(h_rag_scr.data(), h_ref_scr.data(), h_ref_scr.size() * sizeof(__nv_bfloat16)) == 0);
+
+    rag_cache.clear();
+    tier.complete(tier.mark() + 1);
+    CHECK(tier.detach(0) == host_chunk);
+    std::fprintf(stderr, "nemochonk-cuda: MXFP4 ragged GPU expand/compact & MixedExpertCache H2D/D2H/drip/scratch BIT-EXACT OK\n");
+}
+
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests() {
     test_dsa_indexer_tensor_core();
     test_dsa_mqa_tensor_core();
     test_dequant_rows_h_and_iq2xxs_mmq();
+    test_mxfp4_ragged_gpu_kernels_and_cache();
 }

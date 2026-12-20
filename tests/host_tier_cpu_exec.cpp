@@ -1269,6 +1269,261 @@ void test_x3_nband_chunks() {
     }
 }
 
+void test_mxfp4_ragged_clamped_relu_sqr() {
+    // Bit-exact lossless ragged MXFP4 2-mat ClampedReluSqr CPU-lane test:
+    // - Mixes uncompacted outlier (0% dead), 50% dead, 75% dead, and 100% dead (f_live == 0) in one layer.
+    // - Builds ragged blocks via multi-part mxfp4_raw_up_compact_rows + mxfp4_raw_to_col_rows_ragged.
+    // - Verifies 1t == 4t bit-identity, exact parity vs uncompacted down_col_major, exact zero output
+    //   for f_live == 0, FP32 oracle parity even when dead w1 rows are non-zero, and calibrate() safety.
+    constexpr int H = 256, F = 512, N_TOK = 6, E = 4;
+    const size_t uw = size_t(F) * size_t(H / 2), ua = size_t(F) * size_t(H / 32);
+    const size_t dw = size_t(H) * size_t(F / 2), da = size_t(H) * size_t(F / 32);
+    const size_t full_b = uw + ua + dw + da;
+    const int groups = F / 32;
+
+    static constexpr float kE2M1[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    auto e8m0_to_f32 = [](uint8_t e) -> float {
+        if (e == 0) return std::ldexp(1.0f, -127);
+        const uint32_t u = uint32_t(e) << 23;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    auto make_raw_up = [&](const std::vector<uint8_t> & live, bool zero_dead_up) {
+        const int g_in = H / 32;
+        std::vector<uint8_t> raw(size_t(F) * size_t(g_in) * 17u, 0u);
+        for (int r = 0; r < F; ++r) {
+            for (int g = 0; g < g_in; ++g) {
+                uint8_t * blk = raw.data() + (size_t(r) * size_t(g_in) + size_t(g)) * 17u;
+                blk[0] = uint8_t(121u + ((r + g) & 3));
+                for (int j = 0; j < 16; ++j) {
+                    if (zero_dead_up && !live[size_t(r)]) {
+                        blk[1 + j] = 0x80u;  // exact +/-0.0
+                    } else {
+                        blk[1 + j] = uint8_t(lcg() >> 24);
+                    }
+                }
+            }
+        }
+        return raw;
+    };
+    auto make_raw_dn = [&](const std::vector<uint8_t> & live) {
+        std::vector<uint8_t> raw(size_t(H) * size_t(groups) * 17u, 0u);
+        for (int r = 0; r < H; ++r) {
+            for (int g = 0; g < groups; ++g) {
+                uint8_t * blk = raw.data() + (size_t(r) * size_t(groups) + size_t(g)) * 17u;
+                blk[0] = uint8_t(121u + ((r + g) & 3));
+                for (int j = 0; j < 16; ++j) {
+                    const int c0 = g * 32 + j, c1 = g * 32 + j + 16;
+                    auto nib = [&](int c) -> uint8_t {
+                        if (!live[size_t(c)]) return ((r + c) & 1) ? 0x8u : 0x0u;
+                        return uint8_t(((lcg() & 1u) << 3) | (1u + ((lcg() >> 8) % 7u)));
+                    };
+                    blk[1 + j] = uint8_t(nib(c0) | (nib(c1) << 4));
+                }
+            }
+        }
+        return raw;
+    };
+    auto pack_full_block = [&](const std::vector<uint8_t> & raw_up, const std::vector<uint8_t> & raw_dn) {
+        std::vector<char> blk(full_b, 0);
+        auto * up_w = reinterpret_cast<uint8_t *>(blk.data());
+        auto * up_a = up_w + uw;
+        const int g_in = H / 32;
+        for (int r = 0; r < F; ++r) {
+            for (int g = 0; g < g_in; ++g) {
+                const uint8_t * s = raw_up.data() + (size_t(r) * size_t(g_in) + size_t(g)) * 17u;
+                up_a[size_t(r) * size_t(g_in) + size_t(g)] = s[0];
+                std::memcpy(up_w + (size_t(r) * size_t(g_in) + size_t(g)) * 16u, s + 1, 16u);
+            }
+        }
+        auto * dn_w = up_a + ua;
+        auto * dn_a = dn_w + dw;
+        cpu::mxfp4_raw_to_col_rows(raw_dn.data(), H, F, 0, H, dn_w, dn_a);
+        return blk;
+    };
+
+    Mxfp4LayerLiveMap lmap{};
+    lmap.ff = F;
+    lmap.hidden = H;
+    lmap.has_compacted = true;
+    lmap.avg_live_ratio = 0.4375;
+    lmap.experts.resize(E);
+
+    std::vector<std::vector<uint8_t>> raw_ups(E), raw_dns(E);
+    std::vector<std::vector<char>> full_blks(E), rag_blks(E);
+    for (int e = 0; e < E; ++e) {
+        std::vector<uint8_t> live(F, 0u);
+        if (e == 0) {
+            std::fill(live.begin(), live.end(), 1u);  // 0% dead outlier (stays uncompacted)
+        } else if (e == 1) {
+            for (int c = 0; c < F; ++c) live[size_t(c)] = uint8_t((c % 2) == 0 ? 1 : 0);  // 50% dead
+        } else if (e == 2) {
+            for (int c = 0; c < F; ++c) live[size_t(c)] = uint8_t((c % 4) == 0 ? 1 : 0);  // 75% dead
+        } else {
+            // e == 3: 100% dead (f_live == 0)
+        }
+        // Keep dead w1 rows zero on e=1,3 (real checkpoint behavior -> bit-exact vs uncompacted)
+        // and non-zero on e=2 (verify FP32 oracle parity even when dead w1 rows are arbitrary!).
+        raw_ups[size_t(e)] = make_raw_up(live, /*zero_dead_up=*/(e != 2));
+        raw_dns[size_t(e)] = make_raw_dn(live);
+        full_blks[size_t(e)] = pack_full_block(raw_ups[size_t(e)], raw_dns[size_t(e)]);
+
+        auto & meta = lmap.experts[size_t(e)];
+        if (e == 0) {
+            meta.f_live = uint16_t(F);
+            meta.block_bytes = full_b;
+            rag_blks[size_t(e)] = full_blks[size_t(e)];
+            continue;
+        }
+        meta.mask.assign(size_t(groups), 0u);
+        meta.grp_beg.assign(size_t(groups + 1), 0u);
+        uint16_t run_live = 0;
+        for (int g = 0; g < groups; ++g) {
+            meta.grp_beg[size_t(g)] = run_live;
+            uint32_t m = 0u;
+            for (int c = 0; c < 32; ++c) {
+                if (live[size_t(g * 32 + c)]) {
+                    m |= (1u << c);
+                    ++run_live;
+                }
+            }
+            meta.mask[size_t(g)] = m;
+        }
+        meta.grp_beg[size_t(groups)] = run_live;
+        meta.f_live = run_live;
+        const auto lay = mxfp4_ragged_layout(H, F, int(run_live));
+        meta.hdr_bytes = lay.hdr_bytes;
+        meta.up_w_off = lay.up_w_off;
+        meta.up_a_off = lay.up_a_off;
+        meta.dn_w_off = lay.dn_w_off;
+        meta.dn_a_off = lay.dn_a_off;
+        meta.compact_bytes = lay.compact_bytes;
+        meta.block_bytes = lay.compact_bytes;
+
+        std::vector<char> rblk(lay.compact_bytes, 0);
+        mxfp4_write_ragged_header(meta, rblk.data());
+        // Multi-part up compaction (4 disjoint slices of 128 rows) + multi-part down compaction (4 slices of 64 rows).
+        constexpr int kParts = 4;
+        const size_t up_row_b = size_t(H / 32) * 17u;
+        for (int p = 0; p < kParts; ++p) {
+            const int r0 = p * (F / kParts), r1 = r0 + (F / kParts);
+            cpu::mxfp4_raw_up_compact_rows(raw_ups[size_t(e)].data() + size_t(r0) * up_row_b, H, r0, r1,
+                                           meta.mask.data(), meta.grp_beg.data(),
+                                           reinterpret_cast<uint8_t *>(rblk.data() + meta.up_w_off),
+                                           reinterpret_cast<uint8_t *>(rblk.data() + meta.up_a_off));
+        }
+        const size_t dn_row_b = size_t(groups) * 17u;
+        for (int p = 0; p < kParts; ++p) {
+            const int r0 = p * (H / kParts), r1 = r0 + (H / kParts);
+            cpu::mxfp4_raw_to_col_rows_ragged(raw_dns[size_t(e)].data() + size_t(r0) * dn_row_b, H, F, r0, r1,
+                                              meta.mask.data(), meta.grp_beg.data(),
+                                              reinterpret_cast<uint8_t *>(rblk.data() + meta.dn_w_off),
+                                              reinterpret_cast<uint8_t *>(rblk.data() + meta.dn_a_off));
+        }
+        rag_blks[size_t(e)] = std::move(rblk);
+    }
+
+    HostTierCpuLayerDesc d_full{};
+    d_full.up_type = GGML_MXFP4;
+    d_full.down_type = GGML_MXFP4;
+    d_full.piece[2] = uw; d_full.piece[3] = ua;
+    d_full.piece[4] = dw; d_full.piece[5] = da;
+    d_full.activation = HostTierMoeAct::ClampedReluSqr;
+    d_full.relu_clamp = 16.0f;
+    d_full.down_col_major = true;
+
+    HostTierCpuLayerDesc d_rag = d_full;
+    d_rag.mxfp4_ragged = &lmap;
+    check(HostTierCpuExec::supports_layer(d_rag, H, F), "supports ragged 2-mat MXFP4 ClampedReluSqr");
+    HostTierCpuLayerDesc d_bad = d_rag;
+    d_bad.down_col_major = false;
+    check(!HostTierCpuExec::supports_layer(d_bad, H, F), "rejects mxfp4_ragged without down_col_major");
+
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.01f;
+
+    HostTierCpuExec exec1(H, F, 1), exec4(H, F, 4);
+
+    // Mixed batch across all 4 experts (e0 uncompacted, e1 50% dead, e2 75% dead, e3 100% dead) with nt = 1..6.
+    std::vector<HostTierCpuAssignment> asg_full, asg_rag;
+    const int nts[E] = {2, 6, 4, 3};
+    int row = 0;
+    for (int e = 0; e < E; ++e) {
+        for (int t = 0; t < nts[e]; ++t) {
+            asg_full.push_back({t, row, e, full_blks[size_t(e)].data()});
+            asg_rag.push_back({t, row, e, rag_blks[size_t(e)].data()});
+            ++row;
+        }
+    }
+    std::vector<uint16_t> out_full(size_t(row) * size_t(H), 0);
+    std::vector<uint16_t> out_rag1(size_t(row) * size_t(H), 0xA5A5u);
+    std::vector<uint16_t> out_rag4(size_t(row) * size_t(H), 0x5A5Au);
+    exec4.run(d_full, x.data(), N_TOK, asg_full.data(), row, out_full.data());
+    exec1.run(d_rag, x.data(), N_TOK, asg_rag.data(), row, out_rag1.data());
+    exec4.run(d_rag, x.data(), N_TOK, asg_rag.data(), row, out_rag4.data());
+
+    check(out_rag1 == out_rag4, "ragged MXFP4 ClampedReluSqr 1t == 4t bit-identical");
+
+    // e0 (rows 0..1), e1 (rows 2..7), and e3 (rows 12..14) must be BIT-EXACT vs full uncompacted down_col_major!
+    for (int r : {0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14}) {
+        const size_t off = size_t(r) * size_t(H);
+        for (int h = 0; h < H; ++h) {
+            check(out_rag4[off + size_t(h)] == out_full[off + size_t(h)],
+                  "ragged MXFP4 bit-exact vs uncompacted down_col_major");
+            if (r >= 12) check(bf2f(out_rag4[off + size_t(h)]) == 0.0f, "f_live == 0 expert outputs exact 0.0");
+        }
+    }
+
+    // e2 (rows 8..11, dead w1 rows had random non-zero weights): check against exact FP32 oracle!
+    {
+        const int r_e2 = 8;  // token 0 of e2
+        const int g_in = H / 32;
+        std::vector<float> hid(F, 0.0f);
+        for (int f = 0; f < F; ++f) {
+            double acc = 0.0;
+            for (int g = 0; g < g_in; ++g) {
+                const uint8_t * s = raw_ups[2].data() + (size_t(f) * size_t(g_in) + size_t(g)) * 17u;
+                const float sc = e8m0_to_f32(s[0]);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t b = s[1 + j];
+                    acc += double(kE2M1[b & 0xF] * sc) * double(x[size_t(g * 32 + j)]);
+                    acc += double(kE2M1[b >> 4] * sc) * double(x[size_t(g * 32 + j + 16)]);
+                }
+            }
+            const float v = float(acc);
+            if (v > 0.0f) {
+                const float c = 16.0f * std::tanh(v / 16.0f);
+                hid[size_t(f)] = c * c;
+            }
+        }
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int h = 0; h < H; ++h) {
+            double ref = 0.0;
+            for (int g = 0; g < groups; ++g) {
+                const uint8_t * s = raw_dns[2].data() + (size_t(h) * size_t(groups) + size_t(g)) * 17u;
+                const float sc = e8m0_to_f32(s[0]);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t b = s[1 + j];
+                    ref += double(kE2M1[b & 0xF] * sc) * double(hid[size_t(g * 32 + j)]);
+                    ref += double(kE2M1[b >> 4] * sc) * double(hid[size_t(g * 32 + j + 16)]);
+                }
+            }
+            const double got = bf2f(out_rag4[size_t(r_e2) * size_t(H) + size_t(h)]);
+            dot += got * ref; na += got * got; nb += ref * ref;
+        }
+        check(na > 0.0 && nb > 0.0 && (dot / (std::sqrt(na) * std::sqrt(nb))) > 0.999,
+              "ragged MXFP4 matches exact FP32 oracle even with non-zero dead w1 rows");
+    }
+
+    // calibrate() must handle desc.mxfp4_ragged != nullptr safely (ignores ragged metadata on synthetic full ring).
+    const auto cal = exec4.calibrate(d_rag);
+    check(cal.valid() && cal.estimate_ms(1) > 0.0, "calibrate() safe with non-null mxfp4_ragged");
+}
+
 }  // namespace
 
 int main() try {
@@ -1285,6 +1540,7 @@ int main() try {
     test_clamped_relu_sqr_down_col_major();
     test_x3_clamped_relu_sqr();
     test_iq2xxs_clamped_relu_sqr_fused_q8();
+    test_mxfp4_ragged_clamped_relu_sqr();
     std::puts("host_tier_cpu_exec: ok");
     return 0;
 } catch (const std::exception & e) {

@@ -14,6 +14,8 @@
 
 namespace tqllm {
 
+class Mxfp4LiveMap;
+
 // drip_refill's experts per queued layer per call: the budget split over the layers, at least one. Size_t throughout: the
 // drain (a budget of SIZE_MAX / 4) truncated to an int quota of 0 at the 32K prompt's 8 layers x 1.9 MB, so rank 0 issued
 // none of its 3632 queued experts before the first token and dripped them into decode instead.
@@ -209,6 +211,9 @@ public:
     // Opt in when HostExpertTier stores MXFP4 down projections (p == 2) in column-major layout for sparse CPU
     // execution: GPU H2D/D2H transfers transpose down transparently on the copy stream (~15 us/expert).
     void set_host_tier_down_col_major(bool enabled);
+    // Opt in when HostExpertTier stores compacted ragged MXFP4 2-mat experts (header + live up + live col-major down):
+    // H2D expands and D2H compacts transparently via down_trans_dev on the copy stream (0 extra VRAM).
+    void set_host_tier_mxfp4_ragged(const Mxfp4LiveMap * map);
     HostExpertTier * host_tier() const;
     bool scan_bypass() const;
     bool decode_exclusive() const;

@@ -265,4 +265,116 @@ inline std::vector<int> host_tier_pack_class_blocks(size_t bytes, const std::vec
     return blocks;
 }
 
+// Group non-zero per-layer block sizes into distinct size classes (`sizes`, `counts`, optional `class_of`).
+inline void host_tier_group_size_classes(const std::vector<size_t> & layer_bytes,
+                                         std::vector<size_t> & sizes,
+                                         std::vector<size_t> & counts,
+                                         std::vector<int> * class_of = nullptr) {
+    sizes.clear();
+    counts.clear();
+    if (class_of) class_of->assign(layer_bytes.size(), -1);
+    for (size_t l = 0; l < layer_bytes.size(); ++l) {
+        const size_t b = layer_bytes[l];
+        if (!b) continue;
+        auto it = std::find(sizes.begin(), sizes.end(), b);
+        if (it == sizes.end()) {
+            sizes.push_back(b);
+            counts.push_back(0);
+            it = sizes.end() - 1;
+        }
+        const size_t k = size_t(it - sizes.begin());
+        if (class_of) (*class_of)[l] = int(k);
+        ++counts[k];
+    }
+}
+
+// Per-size-class weights proportional to non-VRAM expert deficit when `layer_vram_slots` is provided.
+inline std::vector<size_t> host_tier_class_weights(const std::vector<size_t> & layer_bytes,
+                                                   const std::vector<size_t> & counts,
+                                                   const std::vector<int> & class_of,
+                                                   int experts_per_layer,
+                                                   const std::vector<int> & layer_vram_slots) {
+    if (experts_per_layer <= 0 || layer_vram_slots.size() != layer_bytes.size()) return counts;
+    std::vector<size_t> w(counts.size(), 0);
+    for (size_t l = 0; l < layer_bytes.size(); ++l) {
+        if (class_of[l] < 0) continue;
+        const int res = std::clamp(layer_vram_slots[l], 0, experts_per_layer);
+        const size_t def = size_t(std::max(1, experts_per_layer - res));
+        w[size_t(class_of[l])] += def;
+    }
+    return w;
+}
+
+// Group non-zero per-expert block sizes `[layers * experts]` into distinct size classes.
+inline void host_tier_group_expert_size_classes(int layers, int experts,
+                                                const std::vector<size_t> & expert_bytes,
+                                                std::vector<size_t> & sizes,
+                                                std::vector<size_t> & counts,
+                                                std::vector<size_t> & total_exps,
+                                                std::vector<int> * expert_class_of,
+                                                std::vector<std::vector<int>> * layer_classes,
+                                                std::vector<int> * layer_class_experts,
+                                                std::vector<size_t> * layer_max_bytes) {
+    sizes.clear();
+    counts.clear();
+    total_exps.clear();
+    std::vector<int> ecls(size_t(layers) * size_t(experts), -1);
+    std::vector<size_t> lmax(size_t(layers), 0u);
+    for (int l = 0; l < layers; ++l) {
+        for (int e = 0; e < experts; ++e) {
+            const size_t b = expert_bytes[size_t(l) * size_t(experts) + size_t(e)];
+            if (!b) continue;
+            auto it = std::find(sizes.begin(), sizes.end(), b);
+            if (it == sizes.end()) {
+                sizes.push_back(b);
+                total_exps.push_back(0u);
+                it = sizes.end() - 1;
+            }
+            const size_t k = size_t(it - sizes.begin());
+            ecls[size_t(l) * size_t(experts) + size_t(e)] = int(k);
+            ++total_exps[k];
+            if (b > lmax[size_t(l)]) lmax[size_t(l)] = b;
+        }
+    }
+    const size_t K = sizes.size();
+    counts.assign(K, 0u);
+    std::vector<int> lce(size_t(layers) * K, 0);
+    std::vector<std::vector<int>> lclasses(static_cast<size_t>(layers));
+    for (int l = 0; l < layers; ++l) {
+        for (int e = 0; e < experts; ++e) {
+            const int k = ecls[size_t(l) * size_t(experts) + size_t(e)];
+            if (k >= 0) ++lce[size_t(l) * K + size_t(k)];
+        }
+        for (size_t k = 0; k < K; ++k) {
+            if (lce[size_t(l) * K + k] > 0) {
+                lclasses[size_t(l)].push_back(int(k));
+                ++counts[k];
+            }
+        }
+    }
+    if (expert_class_of) *expert_class_of = std::move(ecls);
+    if (layer_classes) *layer_classes = std::move(lclasses);
+    if (layer_class_experts) *layer_class_experts = std::move(lce);
+    if (layer_max_bytes) *layer_max_bytes = std::move(lmax);
+}
+
+// Per-expert size-class weights proportional to per-layer non-VRAM expert deficit.
+inline std::vector<size_t> host_tier_expert_class_weights(int layers, int experts,
+                                                          const std::vector<int> & expert_class_of,
+                                                          size_t n_classes,
+                                                          const std::vector<int> & layer_vram_slots) {
+    std::vector<size_t> w(n_classes, 0u);
+    const bool use_def = (experts > 0 && layer_vram_slots.size() == size_t(layers));
+    for (int l = 0; l < layers; ++l) {
+        const size_t def = use_def
+            ? size_t(std::max(1, experts - std::clamp(layer_vram_slots[size_t(l)], 0, experts)))
+            : 1u;
+        for (int e = 0; e < experts; ++e) {
+            const int k = expert_class_of[size_t(l) * size_t(experts) + size_t(e)];
+            if (k >= 0) w[size_t(k)] += def;
+        }
+    }
+    return w;
+}
+
 }  // namespace tqllm

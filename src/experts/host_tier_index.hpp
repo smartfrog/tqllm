@@ -37,6 +37,9 @@ public:
             if (unseen_layers_ > 0) --unseen_layers_;
         }
     }
+    bool layer_seen(int layer) const noexcept {
+        return layer >= 0 && layer < layers_ && layer_seen_[size_t(layer)] != 0u;
+    }
     int unseen_other_layers(int layer) const {
         const int self_unseen = (layer >= 0 && layer < layers_ && !layer_seen_[size_t(layer)]) ? 1 : 0;
         return unseen_layers_ > self_unseen ? (unseen_layers_ - self_unseen) : 0;

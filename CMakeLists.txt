@@ -495,7 +495,7 @@ if(TQLLM_CUDA)
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
   target_sources(tqllm PRIVATE src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/builtin_cuda.cpp
     src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/models/nemotron/nemotron_h/nemotron_h_engine.cpp src/models/nemotron/nemotron_h/mamba2_scan.cu src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_multigpu.cpp src/models/muse/glimmer/muse_kernels.cu src/models/muse/glimmer/muse_kv_quant.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
-    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_x3.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp
+    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_x3.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp src/experts/mxfp4_live_map.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_qsa_gather.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
@@ -1570,6 +1570,12 @@ if(BUILD_TESTING)
   target_compile_options(test-host-expert-tier PRIVATE -UNDEBUG)
   target_link_libraries(test-host-expert-tier PRIVATE Threads::Threads)
   add_test(NAME host_expert_tier COMMAND test-host-expert-tier)
+  add_executable(test-mxfp4-live-map tests/mxfp4_live_map.cpp src/experts/mxfp4_live_map.cpp src/core/gguf_mapped.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-dequant-host>)
+  target_include_directories(test-mxfp4-live-map PRIVATE src/experts src/core)
+  target_compile_options(test-mxfp4-live-map PRIVATE -UNDEBUG)
+  target_link_libraries(test-mxfp4-live-map PRIVATE Threads::Threads)
+  add_test(NAME mxfp4_live_map COMMAND test-mxfp4-live-map)
+  set_tests_properties(mxfp4_live_map PROPERTIES LABELS cpu)
   add_executable(test-cold-expert-readers tests/cold_expert_readers.cpp)
   target_compile_options(test-cold-expert-readers PRIVATE -UNDEBUG)
   target_link_libraries(test-cold-expert-readers PRIVATE Threads::Threads)

@@ -701,6 +701,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                 if (!disk_row_asgs.empty()) {
                     HostTierCpuLayerDesc row_desc = moe_cpu_desc[size_t(mi)];
                     row_desc.down_col_major = false;
+                    row_desc.mxfp4_ragged = nullptr;
                     cpu_exec->run(row_desc, cpu_x_f32.data(), n,
                                   disk_row_asgs.data(), int(disk_row_asgs.size()), pinned_cpu_out);
                 }

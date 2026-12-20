@@ -40,6 +40,7 @@ bool have_avx2() {
 #endif
 
 void mxfp4_raw_to_col_rows_scalar(const uint8_t * raw_slice, int total_rows, int cols, int r0, int r1,
+                                  const uint32_t * mask, const uint16_t * grp_beg,
                                   uint8_t * dst_w, uint8_t * dst_aux) {
     const int nb = cols >> 5;
     const size_t row_raw = size_t(nb) * 17u;
@@ -52,15 +53,37 @@ void mxfp4_raw_to_col_rows_scalar(const uint8_t * raw_slice, int total_rows, int
             for (int i = 0; i < 32; ++i) {
                 a_dst[i] = raw_slice[size_t(r_loc + i) * row_raw + size_t(fb) * 17u];
             }
-            for (int i = 0; i < 16; ++i) {
-                const uint8_t * pa = raw_slice + size_t(r_loc + i) * row_raw + size_t(fb) * 17u + 1u;
-                const uint8_t * pb = raw_slice + size_t(r_loc + i + 16) * row_raw + size_t(fb) * 17u + 1u;
-                for (int c = 0; c < 16; ++c) {
-                    const uint8_t va = pa[c], vb = pb[c];
-                    dst_w[size_t(fb * 32 + c) * col_stride + r_off + size_t(i)] =
-                        uint8_t((va & 0x0Fu) | ((vb & 0x0Fu) << 4));
-                    dst_w[size_t(fb * 32 + 16 + c) * col_stride + r_off + size_t(i)] =
-                        uint8_t((va >> 4) | (vb & 0xF0u));
+            const uint32_t live_m = mask ? mask[fb] : 0xFFFFFFFFu;
+            if (live_m == 0u) continue;
+            if (!mask) {
+                for (int i = 0; i < 16; ++i) {
+                    const uint8_t * pa = raw_slice + size_t(r_loc + i) * row_raw + size_t(fb) * 17u + 1u;
+                    const uint8_t * pb = raw_slice + size_t(r_loc + i + 16) * row_raw + size_t(fb) * 17u + 1u;
+                    for (int c = 0; c < 16; ++c) {
+                        const uint8_t va = pa[c], vb = pb[c];
+                        dst_w[size_t(fb * 32 + c) * col_stride + r_off + size_t(i)] =
+                            uint8_t((va & 0x0Fu) | ((vb & 0x0Fu) << 4));
+                        dst_w[size_t(fb * 32 + 16 + c) * col_stride + r_off + size_t(i)] =
+                            uint8_t((va >> 4) | (vb & 0xF0u));
+                    }
+                }
+            } else {
+                uint8_t tmp[32][16];
+                for (int i = 0; i < 16; ++i) {
+                    const uint8_t * pa = raw_slice + size_t(r_loc + i) * row_raw + size_t(fb) * 17u + 1u;
+                    const uint8_t * pb = raw_slice + size_t(r_loc + i + 16) * row_raw + size_t(fb) * 17u + 1u;
+                    for (int c = 0; c < 16; ++c) {
+                        const uint8_t va = pa[c], vb = pb[c];
+                        tmp[c][i] = uint8_t((va & 0x0Fu) | ((vb & 0x0Fu) << 4));
+                        tmp[16 + c][i] = uint8_t((va >> 4) | (vb & 0xF0u));
+                    }
+                }
+                uint32_t mm = live_m;
+                int dcol = int(grp_beg[fb]);
+                while (mm) {
+                    const int c = std::countr_zero(mm);
+                    mm &= (mm - 1u);
+                    std::memcpy(dst_w + size_t(dcol++) * col_stride + r_off, tmp[c], 16u);
                 }
             }
         }
@@ -70,6 +93,7 @@ void mxfp4_raw_to_col_rows_scalar(const uint8_t * raw_slice, int total_rows, int
 #ifdef TQ_KQ_X86
 __attribute__((target("avx2")))
 void mxfp4_raw_to_col_rows_avx2(const uint8_t * raw_slice, int total_rows, int cols, int r0, int r1,
+                                const uint32_t * mask, const uint16_t * grp_beg,
                                 uint8_t * dst_w, uint8_t * dst_aux) {
     const int nb = cols >> 5;
     const size_t row_raw = size_t(nb) * 17u;
@@ -86,6 +110,22 @@ void mxfp4_raw_to_col_rows_avx2(const uint8_t * raw_slice, int total_rows, int c
     for (; rb + 128 <= r1; rb += 128) {
         const size_t r_off = size_t(rb >> 1);
         for (int fb = 0; fb < nb; ++fb) {
+            const uint32_t live_m = mask ? mask[fb] : 0xFFFFFFFFu;
+            if (live_m == 0u) {
+                for (int i = 0; i < 128; ++i) {
+                    tile_a[i] = raw_slice[size_t(rb - r0 + i) * row_raw + size_t(fb) * 17u];
+                }
+                uint8_t * ad = dst_aux + size_t(fb) * size_t(total_rows) + size_t(rb);
+                if (stream_a && (reinterpret_cast<uintptr_t>(ad) & 31u) == 0) {
+                    for (int k = 0; k < 4; ++k) {
+                        _mm256_stream_si256(reinterpret_cast<__m256i *>(ad + k * 32),
+                                            _mm256_load_si256(reinterpret_cast<const __m256i *>(tile_a + k * 32)));
+                    }
+                } else {
+                    std::memcpy(ad, tile_a, 128);
+                }
+                continue;
+            }
             const int f0 = fb * 32;
             for (int sub = 0; sub < 4; ++sub) {
                 const int r = rb + sub * 32;
@@ -139,17 +179,40 @@ void mxfp4_raw_to_col_rows_avx2(const uint8_t * raw_slice, int total_rows, int c
             } else {
                 std::memcpy(ad, tile_a, 128);
             }
-            if (stream_w && ((r_off & 31u) == 0)) {
-                for (int c = 0; c < 32; ++c) {
-                    uint8_t * dp = dst_w + size_t(f0 + c) * col_stride + r_off;
-                    _mm256_stream_si256(reinterpret_cast<__m256i *>(dp),
-                                        _mm256_load_si256(reinterpret_cast<const __m256i *>(tile_w[c])));
-                    _mm256_stream_si256(reinterpret_cast<__m256i *>(dp + 32),
-                                        _mm256_load_si256(reinterpret_cast<const __m256i *>(tile_w[c] + 32)));
+            const bool do_nt = stream_w && ((r_off & 31u) == 0);
+            if (!mask) {
+                if (do_nt) {
+                    for (int c = 0; c < 32; ++c) {
+                        uint8_t * dp = dst_w + size_t(f0 + c) * col_stride + r_off;
+                        _mm256_stream_si256(reinterpret_cast<__m256i *>(dp),
+                                            _mm256_load_si256(reinterpret_cast<const __m256i *>(tile_w[c])));
+                        _mm256_stream_si256(reinterpret_cast<__m256i *>(dp + 32),
+                                            _mm256_load_si256(reinterpret_cast<const __m256i *>(tile_w[c] + 32)));
+                    }
+                } else {
+                    for (int c = 0; c < 32; ++c) {
+                        std::memcpy(dst_w + size_t(f0 + c) * col_stride + r_off, tile_w[c], 64);
+                    }
                 }
             } else {
-                for (int c = 0; c < 32; ++c) {
-                    std::memcpy(dst_w + size_t(f0 + c) * col_stride + r_off, tile_w[c], 64);
+                uint32_t mm = live_m;
+                int dcol = int(grp_beg[fb]);
+                if (do_nt) {
+                    while (mm) {
+                        const int c = std::countr_zero(mm);
+                        mm &= (mm - 1u);
+                        uint8_t * dp = dst_w + size_t(dcol++) * col_stride + r_off;
+                        _mm256_stream_si256(reinterpret_cast<__m256i *>(dp),
+                                            _mm256_load_si256(reinterpret_cast<const __m256i *>(tile_w[c])));
+                        _mm256_stream_si256(reinterpret_cast<__m256i *>(dp + 32),
+                                            _mm256_load_si256(reinterpret_cast<const __m256i *>(tile_w[c] + 32)));
+                    }
+                } else {
+                    while (mm) {
+                        const int c = std::countr_zero(mm);
+                        mm &= (mm - 1u);
+                        std::memcpy(dst_w + size_t(dcol++) * col_stride + r_off, tile_w[c], 64);
+                    }
                 }
             }
         }
@@ -157,12 +220,17 @@ void mxfp4_raw_to_col_rows_avx2(const uint8_t * raw_slice, int total_rows, int c
     if (stream_w || stream_a) _mm_sfence();
     // Tail (< 128 remaining rows, multiples of 32).
     for (int fb = 0; rb < r1 && fb < nb; ++fb) {
+        const uint32_t live_m = mask ? mask[fb] : 0xFFFFFFFFu;
         uint8_t * a_base = dst_aux + size_t(fb) * size_t(total_rows);
         const int f0 = fb * 32;
         for (int r = rb; r < r1; r += 32) {
             const int r_loc = r - r0;
             const size_t r_off = size_t(r >> 1);
             uint8_t * a_dst = a_base + size_t(r);
+            if (live_m == 0u) {
+                for (int i = 0; i < 32; ++i) a_dst[i] = raw_slice[size_t(r_loc + i) * row_raw + size_t(fb) * 17u];
+                continue;
+            }
             __m256i rvec[16];
             for (int i = 0; i < 16; ++i) {
                 const uint8_t * pa = raw_slice + size_t(r_loc + i) * row_raw + size_t(fb) * 17u;
@@ -192,20 +260,92 @@ void mxfp4_raw_to_col_rows_avx2(const uint8_t * raw_slice, int total_rows, int c
                     t0[8 * i + 2 * k + 1] = _mm256_unpackhi_epi32(t1[8 * i + k], t1[8 * i + k + 4]);
                 }
             }
-            for (int k = 0; k < 8; ++k) {
-                const __m256i ce = _mm256_unpacklo_epi64(t0[k], t0[k + 8]);
-                const __m256i co = _mm256_unpackhi_epi64(t0[k], t0[k + 8]);
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_w + size_t(f0 + 2 * k + 0) * col_stride + r_off),
-                                 _mm256_castsi256_si128(ce));
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_w + size_t(f0 + 2 * k + 1) * col_stride + r_off),
-                                 _mm256_castsi256_si128(co));
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_w + size_t(f0 + 16 + 2 * k + 0) * col_stride + r_off),
-                                 _mm256_extracti128_si256(ce, 1));
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_w + size_t(f0 + 16 + 2 * k + 1) * col_stride + r_off),
-                                 _mm256_extracti128_si256(co, 1));
+            if (!mask) {
+                for (int k = 0; k < 8; ++k) {
+                    const __m256i ce = _mm256_unpacklo_epi64(t0[k], t0[k + 8]);
+                    const __m256i co = _mm256_unpackhi_epi64(t0[k], t0[k + 8]);
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_w + size_t(f0 + 2 * k + 0) * col_stride + r_off),
+                                     _mm256_castsi256_si128(ce));
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_w + size_t(f0 + 2 * k + 1) * col_stride + r_off),
+                                     _mm256_castsi256_si128(co));
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_w + size_t(f0 + 16 + 2 * k + 0) * col_stride + r_off),
+                                     _mm256_extracti128_si256(ce, 1));
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_w + size_t(f0 + 16 + 2 * k + 1) * col_stride + r_off),
+                                     _mm256_extracti128_si256(co, 1));
+                }
+            } else {
+                for (int k = 0; k < 8; ++k) {
+                    const __m256i ce = _mm256_unpacklo_epi64(t0[k], t0[k + 8]);
+                    const __m256i co = _mm256_unpackhi_epi64(t0[k], t0[k + 8]);
+                    _mm_store_si128(reinterpret_cast<__m128i *>(tile_w[2 * k + 0]), _mm256_castsi256_si128(ce));
+                    _mm_store_si128(reinterpret_cast<__m128i *>(tile_w[2 * k + 1]), _mm256_castsi256_si128(co));
+                    _mm_store_si128(reinterpret_cast<__m128i *>(tile_w[16 + 2 * k + 0]), _mm256_extracti128_si256(ce, 1));
+                    _mm_store_si128(reinterpret_cast<__m128i *>(tile_w[16 + 2 * k + 1]), _mm256_extracti128_si256(co, 1));
+                }
+                uint32_t mm = live_m;
+                int dcol = int(grp_beg[fb]);
+                while (mm) {
+                    const int c = std::countr_zero(mm);
+                    mm &= (mm - 1u);
+                    std::memcpy(dst_w + size_t(dcol++) * col_stride + r_off, tile_w[c], 16u);
+                }
             }
         }
     }
+}
+
+__attribute__((target("avx2")))
+void mxfp4_raw_up_compact_rows_avx2(const uint8_t * raw_slice, int cols, int r0, int r1,
+                                    const uint32_t * mask, const uint16_t * grp_beg,
+                                    uint8_t * dst_w, uint8_t * dst_aux) {
+    const int nb = cols >> 5;
+    const size_t row_raw = size_t(nb) * 17u;
+    const size_t row_w = size_t(nb) * 16u;
+    const size_t row_a = size_t(nb);
+    const bool stream_w = ((reinterpret_cast<uintptr_t>(dst_w) & 31u) == 0) && ((row_w & 31u) == 0);
+    const int fb0 = r0 >> 5, fb1 = r1 >> 5;
+    for (int fb = fb0; fb < fb1; ++fb) {
+        uint32_t mm = mask[fb];
+        int drow = int(grp_beg[fb]);
+        while (mm) {
+            const int c = std::countr_zero(mm);
+            mm &= (mm - 1u);
+            const int loc_r = ((fb << 5) + c) - r0;
+            const uint8_t * src = raw_slice + size_t(loc_r) * row_raw;
+            uint8_t * wd = dst_w + size_t(drow) * row_w;
+            uint8_t * ad = dst_aux + size_t(drow) * row_a;
+            ++drow;
+            int b = 0;
+            if (stream_w) {
+                for (; b + 4 <= nb; b += 4) {
+                    const uint8_t * s0 = src + size_t(b) * 17u;
+                    const uint8_t sc[4] = {s0[0], s0[17], s0[34], s0[51]};
+                    std::memcpy(ad + b, sc, 4);
+                    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 1));
+                    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 18));
+                    const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 35));
+                    const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 52));
+                    uint8_t * w0 = wd + size_t(b) * 16u;
+                    _mm256_stream_si256(reinterpret_cast<__m256i *>(w0), _mm256_set_m128i(v1, v0));
+                    _mm256_stream_si256(reinterpret_cast<__m256i *>(w0 + 32), _mm256_set_m128i(v3, v2));
+                }
+                for (; b + 2 <= nb; b += 2) {
+                    const uint8_t * s0 = src + size_t(b) * 17u;
+                    ad[b] = s0[0];
+                    ad[b + 1] = s0[17];
+                    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 1));
+                    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 18));
+                    _mm256_stream_si256(reinterpret_cast<__m256i *>(wd + size_t(b) * 16u), _mm256_set_m128i(v1, v0));
+                }
+            }
+            for (; b < nb; ++b) {
+                const uint8_t * blk = src + size_t(b) * 17u;
+                ad[b] = blk[0];
+                std::memcpy(wd + size_t(b) * 16u, blk + 1, 16);
+            }
+        }
+    }
+    if (stream_w) _mm_sfence();
 }
 
 __attribute__((target("avx2")))
@@ -1027,6 +1167,41 @@ void mxfp4_col_sparse_scalar(const uint8_t * W_col, const uint8_t * A_col, int r
     }
 }
 
+inline void quantize_sparse_group(int n, int cols, int fb, int beg, int n_tot,
+                                  const float * const * act, const float * amax, const bool * finite,
+                                  SparseMxfp4Act & out, int & n_grp) {
+    auto & g = out.grps[size_t(n_grp++)];
+    g.fb = fb;
+    g.beg = beg;
+    g.cnt = n_tot - beg;
+    for (int j = 0; j < n; ++j) {
+        uint8_t * aqj = out.aq.data() + size_t(j) * size_t(cols);
+        if (!finite[j] || !(amax[j] > 0.0f)) {
+            g.a_sc[j] = 0.0f;
+            std::memset(aqj + beg, 0, size_t(g.cnt));
+            continue;
+        }
+        const float d = amax[j] * (1.0f / 255.0f);
+        if (!(d > 0.0f)) {
+            g.a_sc[j] = 0.0f;
+            std::memset(aqj + beg, 0, size_t(g.cnt));
+            continue;
+        }
+        g.a_sc[j] = d;
+        const bool normal_d = d >= std::numeric_limits<float>::min();
+        const float inv = normal_d ? (1.0f / d) : 0.0f;
+        for (int ai = beg; ai < n_tot; ++ai) {
+            const float v = act[j][out.acols[size_t(ai)]];
+            if (!(v > 0.0f)) {
+                aqj[ai] = 0u;
+            } else {
+                const int q = normal_d ? int(v * inv + 0.5f) : int(std::lrint(double(v) / double(d)));
+                aqj[ai] = uint8_t(std::clamp(q, 0, 255));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void mxfp4_raw_to_col_rows(const uint8_t * raw_slice, int total_rows, int cols, int r0, int r1,
@@ -1037,11 +1212,65 @@ void mxfp4_raw_to_col_rows(const uint8_t * raw_slice, int total_rows, int cols, 
     }
 #ifdef TQ_KQ_X86
     if (have_avx2()) {
-        mxfp4_raw_to_col_rows_avx2(raw_slice, total_rows, cols, r0, r1, dst_w, dst_aux);
+        mxfp4_raw_to_col_rows_avx2(raw_slice, total_rows, cols, r0, r1, nullptr, nullptr, dst_w, dst_aux);
         return;
     }
 #endif
-    mxfp4_raw_to_col_rows_scalar(raw_slice, total_rows, cols, r0, r1, dst_w, dst_aux);
+    mxfp4_raw_to_col_rows_scalar(raw_slice, total_rows, cols, r0, r1, nullptr, nullptr, dst_w, dst_aux);
+}
+
+void mxfp4_raw_to_col_rows_ragged(const uint8_t * raw_slice, int total_rows, int cols, int r0, int r1,
+                                  const uint32_t * mask, const uint16_t * grp_beg,
+                                  uint8_t * dst_w, uint8_t * dst_aux) {
+    if (!raw_slice || !mask || !grp_beg || !dst_w || !dst_aux || total_rows <= 0 || cols <= 0 ||
+        (total_rows & 31) || (cols & 31) || r0 < 0 || r1 > total_rows || r0 >= r1 || (r0 & 31) || (r1 & 31)) {
+        throw std::invalid_argument("cpu_kquant: invalid mxfp4_raw_to_col_rows_ragged arguments");
+    }
+#ifdef TQ_KQ_X86
+    if (have_avx2()) {
+        mxfp4_raw_to_col_rows_avx2(raw_slice, total_rows, cols, r0, r1, mask, grp_beg, dst_w, dst_aux);
+        return;
+    }
+#endif
+    mxfp4_raw_to_col_rows_scalar(raw_slice, total_rows, cols, r0, r1, mask, grp_beg, dst_w, dst_aux);
+}
+
+void mxfp4_raw_up_compact_rows(const uint8_t * raw_slice, int cols, int r0, int r1,
+                               const uint32_t * mask, const uint16_t * grp_beg,
+                               uint8_t * dst_w, uint8_t * dst_aux) {
+    if (!raw_slice || !mask || !grp_beg || !dst_w || !dst_aux ||
+        cols <= 0 || (cols & 31) || r0 < 0 || r1 <= r0 || (r0 & 31) || (r1 & 31)) {
+        throw std::invalid_argument("cpu_kquant: invalid mxfp4_raw_up_compact_rows arguments");
+    }
+#ifdef TQ_KQ_X86
+    if (have_avx2()) {
+        mxfp4_raw_up_compact_rows_avx2(raw_slice, cols, r0, r1, mask, grp_beg, dst_w, dst_aux);
+        return;
+    }
+#endif
+    const int nb = cols >> 5;
+    const size_t row_raw = size_t(nb) * 17u;
+    const size_t row_w = size_t(nb) * 16u;
+    const size_t row_a = size_t(nb);
+    const int fb0 = r0 >> 5, fb1 = r1 >> 5;
+    for (int fb = fb0; fb < fb1; ++fb) {
+        uint32_t mm = mask[fb];
+        int drow = int(grp_beg[fb]);
+        while (mm) {
+            const int c = std::countr_zero(mm);
+            mm &= (mm - 1u);
+            const int loc_r = ((fb << 5) + c) - r0;
+            const uint8_t * src = raw_slice + size_t(loc_r) * row_raw;
+            uint8_t * wd = dst_w + size_t(drow) * row_w;
+            uint8_t * ad = dst_aux + size_t(drow) * row_a;
+            ++drow;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * blk = src + size_t(b) * 17u;
+                ad[b] = blk[0];
+                std::memcpy(wd + size_t(b) * 16u, blk + 1, 16);
+            }
+        }
+    }
 }
 
 void mxfp4_raw_to_col(const uint8_t * raw, int rows, int cols, uint8_t * dst_w, uint8_t * dst_aux) {
@@ -1102,36 +1331,59 @@ void build_sparse_mxfp4_act(int n, int cols, const float * const * act, SparseMx
             }
             if (n_tot == beg) continue;
         }
-        auto & g = out.grps[size_t(n_grp++)];
-        g.fb = fb;
-        g.beg = beg;
-        g.cnt = n_tot - beg;
-        for (int j = 0; j < n; ++j) {
-            uint8_t * aqj = out.aq.data() + size_t(j) * size_t(cols);
-            if (!finite[j] || !(amax[j] > 0.0f)) {
-                g.a_sc[j] = 0.0f;
-                std::memset(aqj + beg, 0, size_t(g.cnt));
-                continue;
-            }
-            const float d = amax[j] * (1.0f / 255.0f);
-            if (!(d > 0.0f)) {
-                g.a_sc[j] = 0.0f;
-                std::memset(aqj + beg, 0, size_t(g.cnt));
-                continue;
-            }
-            g.a_sc[j] = d;
-            const bool normal_d = d >= std::numeric_limits<float>::min();
-            const float inv = normal_d ? (1.0f / d) : 0.0f;
-            for (int ai = beg; ai < n_tot; ++ai) {
-                const float v = act[j][out.acols[size_t(ai)]];
-                if (!(v > 0.0f)) {
-                    aqj[ai] = 0u;
-                } else {
-                    const int q = normal_d ? int(v * inv + 0.5f) : int(std::lrint(double(v) / double(d)));
-                    aqj[ai] = uint8_t(std::clamp(q, 0, 255));
+        quantize_sparse_group(n, cols, fb, beg, n_tot, act, amax, finite, out, n_grp);
+    }
+    out.n_grp = n_grp;
+    out.n_tot = n_tot;
+}
+
+void build_sparse_mxfp4_act_ragged(int n, int full_cols, const uint16_t * grp_beg,
+                                   const float * const * act, SparseMxfp4Act & out) {
+    if (n <= 0 || n > SparseMxfp4Act::kMaxN || full_cols <= 0 || (full_cols & 31) || !grp_beg || !act)
+        throw std::invalid_argument("cpu_kquant: invalid build_sparse_mxfp4_act_ragged arguments");
+    const int groups = full_cols >> 5;
+    const int f_live = int(grp_beg[groups]);
+    if (f_live < 0 || f_live > full_cols)
+        throw std::invalid_argument("cpu_kquant: invalid ragged f_live");
+    const int act_cols = std::max(32, (f_live + 31) & ~31);
+    out.n = n;
+    out.cols = act_cols;
+    if (int(out.grps.size()) < groups) out.grps.resize(size_t(groups));
+    if (int(out.acols.size()) < act_cols) out.acols.resize(size_t(act_cols));
+    const size_t need_aq = size_t(n) * size_t(act_cols);
+    if (out.aq.size() < need_aq) out.aq.resize(need_aq);
+    if (f_live == 0) {
+        out.n_grp = 0;
+        out.n_tot = 0;
+        return;
+    }
+
+    int n_grp = 0;
+    int n_tot = 0;
+    for (int fb = 0; fb < groups; ++fb) {
+        const int c0 = int(grp_beg[fb]);
+        const int c1 = int(grp_beg[fb + 1]);
+        if (c1 <= c0) continue;
+        if (c0 < 0 || c1 > f_live) throw std::invalid_argument("cpu_kquant: invalid ragged grp_beg range");
+        const int beg = n_tot;
+        float amax[SparseMxfp4Act::kMaxN]{};
+        bool finite[SparseMxfp4Act::kMaxN];
+        for (int j = 0; j < n; ++j) finite[j] = true;
+        for (int c = c0; c < c1; ++c) {
+            bool any = false;
+            for (int j = 0; j < n; ++j) {
+                const float v = act[j][c];
+                if (!std::isfinite(v)) {
+                    finite[j] = false;
+                } else if (v > 0.0f) {
+                    any = true;
+                    if (v > amax[j]) amax[j] = v;
                 }
             }
+            if (any) out.acols[size_t(n_tot++)] = c;
         }
+        if (n_tot == beg) continue;
+        quantize_sparse_group(n, act_cols, fb, beg, n_tot, act, amax, finite, out, n_grp);
     }
     out.n_grp = n_grp;
     out.n_tot = n_tot;

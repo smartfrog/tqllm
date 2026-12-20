@@ -677,6 +677,8 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                 int32_t t_id = turn;
                 comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);
             }
+            // Sync compacted HostTier chunk targets across local ranks before Pass 2 attaches pinned RAM.
+            nemochonk_sync_host_tier_targets(e);
             // Pass 2: attach elastic host-tier chunks one rank at a time (rank 0 first so early higher-density
             // MoE layers get 100% 2 MiB THP without racing on cudaHostRegister/cudaMallocHost).
             for (int turn = 0; turn < comm->world(); ++turn) {

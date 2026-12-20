@@ -1,6 +1,7 @@
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 
+#include "debug.hpp"
 #include "dequant.hpp"
 #include "device_caps.hpp"
 #include "device_free.hpp"
@@ -1157,55 +1158,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                           ? free_vram - keep_free - padding - lazy_kv_unmapped_b
                           : 0);
     const bool likely_partial = avail_for_bank_full < total_all_experts_b;
-    size_t tier_chunk_b = std::min(kNemoChonkHostTierChunk,
-                                   std::max(size_t(16) << 20, total_all_experts_b));
-    // Eliminate dead tail bytes per elastic chunk when all banked layers share one expert slot size
-    // (e.g. Flash 422B MXFP4 11.156 MiB/expert -> 45 blocks = 502.03 MiB vs 512 MiB, saving ~1.95 GiB pinned RAM).
-    if (tier_ok && max_slot_b > 0) {
-        bool homogeneous = true;
-        for (size_t sb : slot_bytes) {
-            if (sb && sb != max_slot_b) { homogeneous = false; break; }
-        }
-        if (homogeneous && tier_chunk_b >= max_slot_b) {
-            const size_t packed = (tier_chunk_b / max_slot_b) * max_slot_b;
-            const size_t aligned = (packed + 4095u) & ~size_t(4095u);
-            if (aligned <= tier_chunk_b && aligned >= max_slot_b) tier_chunk_b = aligned;
-        }
-    }
-    std::vector<int> class_per_chunk(slot_bytes.size(), 0);
-    if (tier_ok) {
-        class_per_chunk = HostExpertTier::class_blocks_for(slot_bytes, tier_chunk_b);
-        for (size_t mi = 0; mi < slot_bytes.size(); ++mi) {
-            if (slot_bytes[mi] && class_per_chunk[mi] <= 0) {
-                tier_ok = false;
-                break;
-            }
-        }
-    }
     const size_t min_class_blocks = size_t(std::max(cfg.n_expert_used * 2, 32));
     const size_t min_total_blocks = size_t(std::max(cfg.n_expert_used * n_local_moe, 64));
-    const size_t total_blocks_per_chunk = tier_ok ? size_t(HostExpertTier::blocks_for(slot_bytes, tier_chunk_b)) : 0;
-    host_tier_min_viable_chunks = tier_ok
-        ? host_tier_min_chunks(min_total_blocks, total_blocks_per_chunk, slot_bytes, class_per_chunk, min_class_blocks)
-        : std::numeric_limits<int>::max();
-
-    const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
-    const int world_ranks = std::max(local_ranks, tp ? tp->world() : 1);
-    const bool direct_io_ok = host_tier_os_direct_io_supported() && !any_unbuffered_make_slice;
-    const bool model_exceeds_ram =
-        host_ram_bytes() > 0 && std::max(model_all_experts_b, model_total_b) > host_ram_bytes();
-    const bool high_ht_cap =
-        nemochonk_host_tier_high_cap(uint64_t(model_all_experts_b), uint64_t(model_total_b), uint64_t(host_ram_bytes()));
-    HostTierPlan ht_plan{};
-    size_t cpu_lane_dev_vram = 0;
-    size_t transient_scratch_vram = 0;
-    size_t down_trans_vram = 0;
-    int transient_slots = 0;
-    cpu_pf_max_asg = nemochonk_cpu_pf_max_asg(chunk, cfg.n_expert_used, kNemoChonkCpuSmallMax);
-    // Reserve 16 MiB post-plan CUDA allocator/stream slack so bank/CPU-lane/scratch allocations below
-    // never push device_free_bytes() - planned_exp below keep_free and trigger false --fit retries.
-    constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
-    const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
     const int cpu_threads = HostTierCpuExec::default_threads();
     auto make_cpu_desc = [&](int mi, bool down_col_major) -> HostTierCpuLayerDesc {
         const auto & pr = (*projs)[size_t(mi)];
@@ -1236,93 +1190,252 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         if (layer_col_down_eligible(mi)) want_col_down = true;
         else all_col_down = false;
     }
-    if (!coherent && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
-        const size_t min_bytes = min_total_blocks * max_slot_b;
-        double rank_tier_w = 0.0, total_tier_w = 0.0;
-        host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, avail_for_bank_full, local_ranks,
-                                  rank_tier_w, total_tier_w);
-        // On multi-GPU single-node NVMe-spill splits (e.g. Flash 422B), modulate each rank's actual
-        // non-VRAM expert deficit by its relative early-layer routing entropy, skipping the skew when
-        // MTP has its own larger size class (e.g. MXFP4 MTP beside EXL3 trunk).
-        const bool mtp_distinct_cls =
-            mtp_enabled && cfg.has_mtp && mtp_slot_b > 0 && first_trunk_slot_b > 0 && mtp_slot_b != first_trunk_slot_b;
-        if (local_ranks > 1 && local_ranks == world_ranks && model_exceeds_ram && cfg.n_layer > 0 && !mtp_distinct_cls) {
-            const int mid_layer = cfg.n_layer / 2;
-            constexpr double early_w = 1.18;
-            constexpr double mtp_w = 0.58;
-            double my_w = 0.0, all_w = 0.0;
-            int my_moe_n = 0, all_moe_n = 0;
-            for (int blk = 0; blk < cfg.n_layer; ++blk) {
-                if (!cfg.layers[size_t(blk)].has_moe) continue;
-                const double lw = (blk < mid_layer) ? early_w : 1.00;
-                all_w += lw;
-                ++all_moe_n;
-                if (blk >= lo && blk < hi) { my_w += lw; ++my_moe_n; }
-            }
-            if (mtp_enabled && cfg.has_mtp) {
-                all_w += mtp_w;
-                ++all_moe_n;
-                if (mtp.loaded) { my_w += mtp_w; ++my_moe_n; }
-            }
-            if (my_w > 0.0 && all_w > my_w && my_moe_n > 0 && all_moe_n > my_moe_n &&
-                rank_tier_w > 0.0 && total_tier_w > rank_tier_w) {
-                const double my_ent_mult = (my_w / all_w) / (double(my_moe_n) / double(all_moe_n));
-                const double other_ent_mult = ((all_w - my_w) / all_w) / (double(all_moe_n - my_moe_n) / double(all_moe_n));
-                const double other_def = total_tier_w - rank_tier_w;
-                rank_tier_w *= my_ent_mult;
-                total_tier_w = rank_tier_w + other_def * other_ent_mult;
+
+    // Data-driven lossless MXFP4 ragged HostTier compaction (drops exact +/-0.0 w2 columns in RAM).
+    // 100% dynamic: fast 8-expert/layer probe skips layers with < 10% dead neurons; TQLLM_DEBUG=mxfp4_ragged:0 disables.
+    const size_t orig_total_all_experts_b = total_all_experts_b;
+    const size_t orig_model_all_experts_b = model_all_experts_b;
+    std::vector<size_t> expert_tier_bytes;
+    int ragged_min_viable_chunks = std::numeric_limits<int>::max();
+    const auto * ragged_dbg = debug_value("mxfp4_ragged");
+    const bool ragged_enabled = !ragged_dbg || *ragged_dbg != "0";
+    if (!coherent && tier_ok && likely_partial && want_col_down && ragged_enabled &&
+        slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
+        std::vector<Mxfp4ScanLayerSource> scan_srcs(static_cast<size_t>(n_local_moe));
+        bool any_scan_elig = false;
+        for (int mi = 0; mi < n_local_moe; ++mi) {
+            auto & src = scan_srcs[size_t(mi)];
+            src.layer_idx = mi;
+            const auto & pr_u = (*projs)[size_t(mi)][1];
+            const auto & pr_d = (*projs)[size_t(mi)][2];
+            if (layer_col_down_eligible(mi) && pr_u.type == GGML_MXFP4 && pr_u.aux_stride > 0 &&
+                !pr_u.make_slice && !pr_d.make_slice && pr_d.map != nullptr) {
+                std::string fpath;
+                uint64_t foff = 0;
+                size_t fbytes = 0;
+                if (pr_d.map->expert_range(pr_d.name, 0, fpath, foff, fbytes) && fbytes > 0) {
+                    src.eligible = true;
+                    src.tensor_name = pr_d.name;
+                    src.file_path = std::move(fpath);
+                    src.tensor_offset = foff;
+                    src.full_slot_bytes = slot_bytes[size_t(mi)];
+                    src.map = pr_d.map;
+                    src.raw_file = pr_d.raw_file;
+                    any_scan_elig = true;
+                }
             }
         }
-        // Leave ~8 GiB host-OS headroom when model exceeds RAM (e.g. Flash 422B on 128 GiB) so embeddings,
-        // page tables, and client processes stay out of swap; chunk-tail packing recovers ~1.95 GiB back.
-        const size_t max_host_reserve = high_ht_cap ? (size_t(8) << 30) : (size_t(5) << 30);
-        const size_t min_host_reserve = high_ht_cap
-                                            ? std::clamp(host_ram_bytes() / 16u, size_t(4) << 30, max_host_reserve)
-                                            : (size_t(4) << 30);
-        const size_t kPtBytesPerGib =
-            (nemochonk_linux_thp_available() && host_ram_bytes() > (size_t(32) << 30))
-                ? (size_t(2) << 20)   // 2 MiB THP + cudaHostRegister (~1.94 MiB/GiB)
-                : (size_t(4) << 20);
-        ht_plan = plan_host_tier(host_avail, host_ram_bytes(), total_all_experts_b, model_all_experts_b,
-                                 local_ranks, world_ranks, min_bytes, tier_chunk_b,
-                                 min_host_reserve, max_host_reserve, kPtBytesPerGib,
-                                 ht_env, is_wsl(), rank_tier_w, total_tier_w, 0,
-                                 direct_io_ok, high_ht_cap);
-        if (ht_plan.elastic_chunks < host_tier_min_viable_chunks) {
-            ht_plan.elastic_chunks = 0;
-            ht_plan.want_bytes = 0;
-            ht_plan.vram_overhead = 0;
+        if (any_scan_elig) {
+            const int scan_threads = std::max(1, std::min(12, int(std::thread::hardware_concurrency())));
+            auto live_map = Mxfp4LiveMap::build(scan_srcs, cfg.moe_latent_dim, cfg.ff_exp_default,
+                                                cfg.n_expert, scan_threads);
+            if (live_map && live_map->any_compacted()) {
+                auto ebytes = live_map->expert_block_bytes(slot_bytes);
+                size_t ragged_total_b = 0;
+                for (size_t b : ebytes) ragged_total_b += b;
+                const size_t ragged_chunk_b =
+                    std::min(kNemoChonkHostTierChunk, std::max(size_t(16) << 20, ragged_total_b));
+                const int min_ch = HostExpertTier::expert_min_chunks(
+                    n_local_moe, cfg.n_expert, ebytes, ragged_chunk_b, min_total_blocks, min_class_blocks);
+                if (min_ch < std::numeric_limits<int>::max() && ragged_total_b < total_all_experts_b) {
+                    const size_t saved_local = total_all_experts_b - ragged_total_b;
+                    ragged_min_viable_chunks = min_ch;
+                    total_all_experts_b = ragged_total_b;
+                    host_tier_total_experts_b = total_all_experts_b;
+                    if (model_all_experts_b > saved_local) model_all_experts_b -= saved_local;
+                    host_tier_model_experts_b = model_all_experts_b;
+                    expert_tier_bytes = std::move(ebytes);
+                    mxfp4_live_map = std::move(live_map);
+                    const auto & st = mxfp4_live_map->stats();
+                    std::fprintf(stderr,
+                                 "nemochonk: blocks %d..%d, ragged MXFP4 compaction: %d/%d layers, %d experts across %d buckets, "
+                                 "%.2f -> %.2f GiB (saved %.2f GiB, %.0f ms%s)\n",
+                                 lo, hi - 1, st.layers_compacted, st.layers_probed, st.experts_compacted, st.compact_buckets,
+                                 double(st.full_bytes) / double(size_t(1) << 30),
+                                 double(st.bucketed_bytes) / double(size_t(1) << 30),
+                                 double(st.saved_bytes) / double(size_t(1) << 30),
+                                 st.scan_ms, st.cache_hit ? ", cache hit" : "");
+                }
+            }
+        }
+    }
+
+    const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
+    const int world_ranks = std::max(local_ranks, tp ? tp->world() : 1);
+    const bool direct_io_ok = host_tier_os_direct_io_supported() && !any_unbuffered_make_slice;
+    size_t tier_chunk_b = 0;
+    std::vector<int> class_per_chunk(slot_bytes.size(), 0);
+    bool model_exceeds_ram = false;
+    bool high_ht_cap = false;
+    HostTierPlan ht_plan{};
+    size_t cpu_lane_dev_vram = 0;
+    size_t transient_scratch_vram = 0;
+    size_t down_trans_vram = 0;
+    int transient_slots = 0;
+    cpu_pf_max_asg = nemochonk_cpu_pf_max_asg(chunk, cfg.n_expert_used, kNemoChonkCpuSmallMax);
+    // Reserve 16 MiB post-plan CUDA allocator/stream slack so bank/CPU-lane/scratch allocations below
+    // never push device_free_bytes() - planned_exp below keep_free and trigger false --fit retries.
+    constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
+    const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
+
+    // Plan chunk sizing + HostTier budget; if ragged multi-bucket min_viable exceeds available elastic chunks,
+    // fall back once to uncompacted uniform slot_bytes instead of disabling HostTier.
+    for (int plan_attempt = 0; plan_attempt < 2; ++plan_attempt) {
+        bool cur_tier_ok = tier_ok;
+        tier_chunk_b = std::min(kNemoChonkHostTierChunk,
+                                std::max(size_t(16) << 20, total_all_experts_b));
+        // Eliminate dead tail bytes per elastic chunk when all banked layers share one expert slot size
+        // (e.g. Flash 422B MXFP4 11.156 MiB/expert -> 45 blocks = 502.03 MiB vs 512 MiB, saving ~1.95 GiB pinned RAM).
+        if (cur_tier_ok && expert_tier_bytes.empty() && max_slot_b > 0) {
+            bool homogeneous = true;
+            for (size_t sb : slot_bytes) {
+                if (sb && sb != max_slot_b) { homogeneous = false; break; }
+            }
+            if (homogeneous && tier_chunk_b >= max_slot_b) {
+                const size_t packed = (tier_chunk_b / max_slot_b) * max_slot_b;
+                const size_t aligned = (packed + 4095u) & ~size_t(4095u);
+                if (aligned <= tier_chunk_b && aligned >= max_slot_b) tier_chunk_b = aligned;
+            }
+        }
+        class_per_chunk.assign(slot_bytes.size(), 0);
+        if (cur_tier_ok) {
+            if (!expert_tier_bytes.empty()) {
+                host_tier_min_viable_chunks = ragged_min_viable_chunks;
+                if (host_tier_min_viable_chunks == std::numeric_limits<int>::max()) cur_tier_ok = false;
+            } else {
+                class_per_chunk = HostExpertTier::class_blocks_for(slot_bytes, tier_chunk_b);
+                for (size_t mi = 0; mi < slot_bytes.size(); ++mi) {
+                    if (slot_bytes[mi] && class_per_chunk[mi] <= 0) {
+                        cur_tier_ok = false;
+                        break;
+                    }
+                }
+                const size_t total_blocks_per_chunk =
+                    cur_tier_ok ? size_t(HostExpertTier::blocks_for(slot_bytes, tier_chunk_b)) : 0;
+                host_tier_min_viable_chunks = cur_tier_ok
+                    ? host_tier_min_chunks(min_total_blocks, total_blocks_per_chunk, slot_bytes,
+                                           class_per_chunk, min_class_blocks)
+                    : std::numeric_limits<int>::max();
+            }
         } else {
-            if (cpu_threads > 0 && cpu_pf_max_asg > 0) {
-                cpu_lane_dev_vram = cpu_pf_max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int));
+            host_tier_min_viable_chunks = std::numeric_limits<int>::max();
+        }
+        model_exceeds_ram =
+            host_ram_bytes() > 0 && std::max(model_all_experts_b, model_total_b) > host_ram_bytes();
+        high_ht_cap = nemochonk_host_tier_high_cap(
+            uint64_t(model_all_experts_b), uint64_t(model_total_b), uint64_t(host_ram_bytes()));
+        host_tier_ent_mult = 1.0;
+        host_tier_usable_b = 0;
+        ht_plan = HostTierPlan{};
+        cpu_lane_dev_vram = 0;
+        transient_scratch_vram = 0;
+        down_trans_vram = 0;
+        transient_slots = 0;
+        sw_transient_slots = 0;
+
+        if (!coherent && cur_tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
+            const size_t min_bytes = min_total_blocks * max_slot_b;
+            const size_t avail_for_bank_eq = size_t(nemochonk_vram_to_compacted_bytes(
+                uint64_t(avail_for_bank_full), uint64_t(total_all_experts_b), uint64_t(orig_total_all_experts_b)));
+            double rank_tier_w = 0.0, total_tier_w = 0.0;
+            host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, avail_for_bank_eq, local_ranks,
+                                      rank_tier_w, total_tier_w);
+            // On multi-GPU single-node NVMe-spill splits (e.g. Flash 422B), modulate each rank's actual
+            // non-VRAM expert deficit by its relative early-layer routing entropy, skipping the skew when
+            // MTP has its own larger size class (e.g. MXFP4 MTP beside EXL3 trunk).
+            const bool mtp_distinct_cls =
+                mtp_enabled && cfg.has_mtp && mtp_slot_b > 0 && first_trunk_slot_b > 0 && mtp_slot_b != first_trunk_slot_b;
+            if (local_ranks > 1 && local_ranks == world_ranks && model_exceeds_ram && cfg.n_layer > 0 && !mtp_distinct_cls) {
+                const int mid_layer = cfg.n_layer / 2;
+                constexpr double early_w = 1.18;
+                constexpr double mtp_w = 0.58;
+                double my_w = 0.0, all_w = 0.0;
+                int my_moe_n = 0, all_moe_n = 0;
+                for (int blk = 0; blk < cfg.n_layer; ++blk) {
+                    if (!cfg.layers[size_t(blk)].has_moe) continue;
+                    const double lw = (blk < mid_layer) ? early_w : 1.00;
+                    all_w += lw;
+                    ++all_moe_n;
+                    if (blk >= lo && blk < hi) { my_w += lw; ++my_moe_n; }
+                }
+                if (mtp_enabled && cfg.has_mtp) {
+                    all_w += mtp_w;
+                    ++all_moe_n;
+                    if (mtp.loaded) { my_w += mtp_w; ++my_moe_n; }
+                }
+                if (my_w > 0.0 && all_w > my_w && my_moe_n > 0 && all_moe_n > my_moe_n &&
+                    rank_tier_w > 0.0 && total_tier_w > rank_tier_w) {
+                    const double my_ent_mult = (my_w / all_w) / (double(my_moe_n) / double(all_moe_n));
+                    const double other_ent_mult = ((all_w - my_w) / all_w) / (double(all_moe_n - my_moe_n) / double(all_moe_n));
+                    const double other_def = total_tier_w - rank_tier_w;
+                    host_tier_ent_mult = my_ent_mult;
+                    rank_tier_w *= my_ent_mult;
+                    total_tier_w = rank_tier_w + other_def * other_ent_mult;
+                }
             }
-            if (want_col_down) down_trans_vram = max_slot_b;
-            const size_t base_overhead =
-                keep_free + padding + lazy_kv_unmapped_b + ht_plan.vram_overhead + cpu_lane_dev_vram + down_trans_vram + kPostPlanVramSlack;
-            const size_t bank_floor = budget > 0 ? budget : min_bank;
-            const size_t spare_after_banks =
-                (free_vram > base_overhead && (free_vram - base_overhead) > bank_floor)
-                    ? ((free_vram - base_overhead) - bank_floor)
-                    : 0;
-            transient_slots = nemochonk_transient_scratch_slots(
-                spare_after_banks, max_slot_b, kExpertBankMaxPadding, cfg.n_expert, cfg.n_expert_used);
-            const size_t est_floor_budget =
-                budget > 0 ? budget : (free_vram > base_overhead ? free_vram - base_overhead : 0);
-            const bool est_nvme_spill =
-                likely_partial &&
-                (ht_plan.want_bytes > 0
-                     ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, est_floor_budget)
-                     : (model_all_experts_b > host_avail));
-            if (all_col_down && est_nvme_spill && transient_slots >= 2) {
-                // Sparse col-major decode under NVMe spill uses 0 transient scratch slots; borrow them transiently
-                // during super-window prefill so +178.5 MiB/GPU goes to permanent VRAM expert banks (full-RAM
-                // chunked-prefill models like Nano 95B retain permanent 8+8 transient scratch waves).
-                sw_transient_slots = transient_slots;
-                transient_slots = 0;
-            } else if (transient_slots >= 2) {
-                transient_scratch_vram = max_slot_b * size_t(transient_slots) + kExpertBankMaxPadding;
+            // Leave ~8 GiB host-OS headroom when model exceeds RAM (e.g. Flash 422B on 128 GiB) so embeddings,
+            // page tables, and client processes stay out of swap; chunk-tail packing recovers ~1.95 GiB back.
+            const size_t max_host_reserve = high_ht_cap ? (size_t(8) << 30) : (size_t(5) << 30);
+            const size_t min_host_reserve = high_ht_cap
+                                                ? std::clamp(host_ram_bytes() / 16u, size_t(4) << 30, max_host_reserve)
+                                                : (size_t(4) << 30);
+            ht_plan = plan_host_tier(host_avail, host_ram_bytes(), total_all_experts_b, model_all_experts_b,
+                                     local_ranks, world_ranks, min_bytes, tier_chunk_b,
+                                     min_host_reserve, max_host_reserve, nemochonk_host_tier_pt_bytes_per_gib(),
+                                     ht_env, is_wsl(), rank_tier_w, total_tier_w, 0,
+                                     direct_io_ok, high_ht_cap);
+            if (ht_plan.elastic_chunks < host_tier_min_viable_chunks) {
+                if (!expert_tier_bytes.empty()) {
+                    mxfp4_live_map.reset();
+                    expert_tier_bytes.clear();
+                    total_all_experts_b = orig_total_all_experts_b;
+                    host_tier_total_experts_b = orig_total_all_experts_b;
+                    model_all_experts_b = orig_model_all_experts_b;
+                    host_tier_model_experts_b = orig_model_all_experts_b;
+                    continue;
+                }
+                ht_plan.elastic_chunks = 0;
+                ht_plan.want_bytes = 0;
+                ht_plan.vram_overhead = 0;
+            } else {
+                size_t u = host_avail > ht_plan.reserve_bytes ? (host_avail - ht_plan.reserve_bytes) : 0u;
+                if (ht_plan.host_cap_bytes > 0) u = std::min(u, ht_plan.host_cap_bytes);
+                host_tier_usable_b = u;
+                if (cpu_threads > 0 && cpu_pf_max_asg > 0) {
+                    cpu_lane_dev_vram = cpu_pf_max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int));
+                }
+                if (want_col_down) down_trans_vram = max_slot_b;
+                const size_t base_overhead =
+                    keep_free + padding + lazy_kv_unmapped_b + ht_plan.vram_overhead + cpu_lane_dev_vram + down_trans_vram + kPostPlanVramSlack;
+                const size_t bank_floor = budget > 0 ? budget : min_bank;
+                const size_t spare_after_banks =
+                    (free_vram > base_overhead && (free_vram - base_overhead) > bank_floor)
+                        ? ((free_vram - base_overhead) - bank_floor)
+                        : 0;
+                transient_slots = nemochonk_transient_scratch_slots(
+                    spare_after_banks, max_slot_b, kExpertBankMaxPadding, cfg.n_expert, cfg.n_expert_used);
+                const size_t est_floor_budget =
+                    budget > 0 ? budget : (free_vram > base_overhead ? free_vram - base_overhead : 0);
+                const size_t est_floor_eq = size_t(nemochonk_vram_to_compacted_bytes(
+                    uint64_t(est_floor_budget), uint64_t(total_all_experts_b), uint64_t(orig_total_all_experts_b)));
+                const bool est_nvme_spill =
+                    likely_partial &&
+                    (ht_plan.want_bytes > 0
+                         ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, est_floor_eq)
+                         : (model_all_experts_b > host_avail));
+                if (all_col_down && est_nvme_spill && transient_slots >= 2) {
+                    // Sparse col-major decode under NVMe spill uses 0 transient scratch slots; borrow them transiently
+                    // during super-window prefill so +178.5 MiB/GPU goes to permanent VRAM expert banks (full-RAM
+                    // chunked-prefill models like Nano 95B retain permanent 8+8 transient scratch waves).
+                    sw_transient_slots = transient_slots;
+                    transient_slots = 0;
+                } else if (transient_slots >= 2) {
+                    transient_scratch_vram = max_slot_b * size_t(transient_slots) + kExpertBankMaxPadding;
+                }
             }
         }
+        tier_ok = cur_tier_ok;
+        break;
     }
 
     size_t padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + transient_scratch_vram + down_trans_vram + kPostPlanVramSlack;
@@ -1360,11 +1473,13 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     std::vector<double> spread(size_t(n_local_moe), mtp.loaded ? 1.0 : 0.0);
     if (mtp.loaded && mtp.layer.moe_idx >= 0) {
         // Under partial-RAM NVMe spill (e.g. Flash 422B), prioritize MTP VRAM residency so drafting avoids SSD stalls.
+        const size_t floor_eq = size_t(nemochonk_vram_to_compacted_bytes(
+            uint64_t(floor_budget), uint64_t(total_all_experts_b), uint64_t(orig_total_all_experts_b)));
         const bool expect_nvme_spill =
             likely_partial &&
             (model_exceeds_ram ||
              (ht_plan.want_bytes > 0
-                  ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, floor_budget)
+                  ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, floor_eq)
                   : (model_all_experts_b > host_avail)));
         spread[size_t(mtp.layer.moe_idx)] = nemochonk_mtp_vram_spread(expect_nvme_spill);
     }
@@ -1451,21 +1566,31 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     }
     bool use_deficit_class_weights = false;
     if (tier_ok && ht_plan.elastic_chunks > 0) {
-        const auto weighted_per_chunk = HostExpertTier::class_blocks_for(
-            slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots);
-        bool ok = true;
-        for (size_t mi = 0; mi < slot_bytes.size(); ++mi) {
-            if (slot_bytes[mi] && weighted_per_chunk[mi] <= 0) { ok = false; break; }
-        }
-        if (ok) {
-            const size_t weighted_tot = size_t(HostExpertTier::blocks_for(
-                slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots));
-            const int weighted_min_chunks = host_tier_min_chunks(
-                min_total_blocks, weighted_tot, slot_bytes, weighted_per_chunk, min_class_blocks);
+        if (!expert_tier_bytes.empty()) {
+            const int weighted_min_chunks = HostExpertTier::expert_min_chunks(
+                n_local_moe, cfg.n_expert, expert_tier_bytes, ht_plan.chunk_bytes,
+                min_total_blocks, min_class_blocks, tier_vram_slots);
             if (weighted_min_chunks <= ht_plan.elastic_chunks) {
-                class_per_chunk = weighted_per_chunk;
                 host_tier_min_viable_chunks = weighted_min_chunks;
                 use_deficit_class_weights = true;
+            }
+        } else {
+            const auto weighted_per_chunk = HostExpertTier::class_blocks_for(
+                slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots);
+            bool ok = true;
+            for (size_t mi = 0; mi < slot_bytes.size(); ++mi) {
+                if (slot_bytes[mi] && weighted_per_chunk[mi] <= 0) { ok = false; break; }
+            }
+            if (ok) {
+                const size_t weighted_tot = size_t(HostExpertTier::blocks_for(
+                    slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots));
+                const int weighted_min_chunks = host_tier_min_chunks(
+                    min_total_blocks, weighted_tot, slot_bytes, weighted_per_chunk, min_class_blocks);
+                if (weighted_min_chunks <= ht_plan.elastic_chunks) {
+                    class_per_chunk = weighted_per_chunk;
+                    host_tier_min_viable_chunks = weighted_min_chunks;
+                    use_deficit_class_weights = true;
+                }
             }
         }
     }
@@ -1479,10 +1604,14 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         // closed-loop cross-rank rebalancing can transfer chunks from cold ranks to miss-heavy ranks.
         int tier_meta_chunks = ht_plan.elastic_chunks;
         if (local_ranks > 1 && local_ranks == world_ranks && ht_plan.chunk_bytes > 0) {
-            const int blk_per_chunk = std::max(1, HostExpertTier::blocks_for(
-                slot_bytes, ht_plan.chunk_bytes,
-                use_deficit_class_weights ? cfg.n_expert : 0,
-                use_deficit_class_weights ? tier_vram_slots : std::vector<int>{}));
+            const int blk_per_chunk = std::max(1, !expert_tier_bytes.empty()
+                ? HostExpertTier::expert_blocks_for(
+                      n_local_moe, cfg.n_expert, expert_tier_bytes, ht_plan.chunk_bytes,
+                      use_deficit_class_weights ? tier_vram_slots : std::vector<int>{})
+                : HostExpertTier::blocks_for(
+                      slot_bytes, ht_plan.chunk_bytes,
+                      use_deficit_class_weights ? cfg.n_expert : 0,
+                      use_deficit_class_weights ? tier_vram_slots : std::vector<int>{}));
             size_t total_rank_blocks = 0;
             for (size_t sb : slot_bytes) {
                 if (sb) total_rank_blocks += size_t(cfg.n_expert);
@@ -1508,12 +1637,16 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                       !pr_u.make_slice && !pr_d.make_slice)) {
                     use_6part = false;
                     use_14part = false;
-                } else if ((((size_t(pr_u.rows / 8) * size_t(pr_u.cols >> 1)) & 31u) != 0) ||
+                } else if ((pr_u.rows % 256) != 0 ||
+                           (((size_t(pr_u.rows / 8) * size_t(pr_u.cols >> 1)) & 31u) != 0) ||
                            (pr_d.rows % (6 * 128)) != 0) {
                     use_14part = false;
                 }
             }
             bank->set_host_tier_down_col_major(true);
+            if (mxfp4_live_map && mxfp4_live_map->any_compacted()) {
+                bank->set_host_tier_mxfp4_ragged(mxfp4_live_map.get());
+            }
         }
 
         const int up_parts = use_14part ? 8 : (use_6part ? 2 : 1);
@@ -1525,7 +1658,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const int readers = (multi_part || direct_io_ok)
                                 ? std::max(1, std::min(max_readers, hw_conc))
                                 : std::max(1, std::min(max_readers, hw_conc / local_ranks));
-        auto load_part_impl = [projs, discard = host_tier_discard_pages, multi_part, up_parts, dn_parts](
+        const Mxfp4LiveMap * ragged_map = mxfp4_live_map.get();
+        auto load_part_impl = [projs, discard = host_tier_discard_pages, ragged_map, multi_part, up_parts, dn_parts](
                                   int mi, int expert, int part_idx, char * dst, bool allow_col_major) {
             // 2-part: 0=up, 1=down.
             // Multi-part (MXFP4): 0..up_parts-1=up row slices, up_parts..=down row slices
@@ -1536,6 +1670,12 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             thread_local std::vector<char> slice_buf;
             const bool drop_pages = discard && discard->load(std::memory_order_relaxed);
             const auto & pr = (*projs)[size_t(mi)][size_t(p)];
+            const Mxfp4RaggedExpertMeta * rmeta =
+                (allow_col_major && ragged_map) ? ragged_map->expert(mi, expert) : nullptr;
+            const bool is_ragged = rmeta && rmeta->compacted();
+            if (is_ragged && p == 1 && slice_idx == 0) {
+                mxfp4_write_ragged_header(*rmeta, dst);
+            }
             char * dst_p = dst + pr.dst_off;
             char * dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;
             if (pr.read_slice_body && !pr.aux_stride) {
@@ -1545,6 +1685,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             const int r_step = pr.rows / slice_cnt;
             const int r0 = slice_idx * r_step;
             const int r1 = r0 + r_step;
+            if (is_ragged && p == 1 && rmeta->grp_beg[size_t(r1 >> 5)] == rmeta->grp_beg[size_t(r0 >> 5)]) {
+                return;  // 0 live up rows in this slice: skip storage read completely
+            }
             const size_t sub_raw_off = multi_part ? (size_t(r0) * size_t(pr.cols >> 5) * 17u) : 0u;
             const size_t sub_raw_len = multi_part ? (size_t(r_step) * size_t(pr.cols >> 5) * 17u) : 0u;
             GgufBytes raw{};
@@ -1592,7 +1735,23 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 }
             }
             if (!raw.data) throw std::logic_error("nemochonk: host tier missing expert payload for " + pr.name);
-            if (p == 2 && pr.down_col_major && allow_col_major) {
+            if (is_ragged && p == 1) {
+                const size_t need_raw = size_t(r_step) * size_t(pr.cols >> 5) * 17u;
+                if (raw.size != need_raw)
+                    throw std::logic_error("nemochonk: host tier ragged MXFP4 up raw size mismatch for " + pr.name);
+                cpu::mxfp4_raw_up_compact_rows(reinterpret_cast<const uint8_t *>(raw.data), pr.cols, r0, r1,
+                                               rmeta->mask.data(), rmeta->grp_beg.data(),
+                                               reinterpret_cast<uint8_t *>(dst + rmeta->up_w_off),
+                                               reinterpret_cast<uint8_t *>(dst + rmeta->up_a_off));
+            } else if (is_ragged && p == 2) {
+                const size_t need_raw = size_t(r_step) * size_t(pr.cols >> 5) * 17u;
+                if (raw.size != need_raw)
+                    throw std::logic_error("nemochonk: host tier ragged MXFP4 down raw size mismatch for " + pr.name);
+                cpu::mxfp4_raw_to_col_rows_ragged(reinterpret_cast<const uint8_t *>(raw.data), pr.rows, pr.cols, r0, r1,
+                                                  rmeta->mask.data(), rmeta->grp_beg.data(),
+                                                  reinterpret_cast<uint8_t *>(dst + rmeta->dn_w_off),
+                                                  reinterpret_cast<uint8_t *>(dst + rmeta->dn_a_off));
+            } else if (p == 2 && pr.down_col_major && allow_col_major) {
                 const size_t need_raw = size_t(r_step) * size_t(pr.cols >> 5) * 17u;
                 if (raw.size != need_raw || !dst_aux) {
                     throw std::logic_error("nemochonk: host tier MXFP4 col-major raw size mismatch for " + pr.name);
@@ -1625,7 +1784,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             for (int pt = 0; pt < n_parts; ++pt) load_part_fn(mi, expert, pt, dst);
         };
         host_tier = std::make_unique<HostExpertTier>(
-            n_local_moe, cfg.n_expert, slot_bytes,
+            n_local_moe, cfg.n_expert, slot_bytes, expert_tier_bytes,
             nullptr, 0, std::move(load_fn), readers,
             ht_plan.chunk_bytes, tier_meta_chunks,
             use_deficit_class_weights ? cfg.n_expert : 0,
@@ -1645,6 +1804,10 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 (void)cudaGetLastError();  // optional acceleration: degrade cleanly to 0 transient slots on OOM
             }
         }
+    } else {
+        mxfp4_live_map.reset();
+        host_tier_total_experts_b = orig_total_all_experts_b;
+        host_tier_model_experts_b = orig_model_all_experts_b;
     }
 
     // Optional CPU-lane expert executor (runs cold MXFP4/K/IQ experts from pinned RAM with ClampedReluSqr)
@@ -1656,7 +1819,11 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         for (int mi = 0; mi < n_local_moe; ++mi) {
             if (!slot_bytes[size_t(mi)] ||
                 (plan.slots[size_t(mi)] >= cfg.n_expert && floor_plan.slots[size_t(mi)] >= cfg.n_expert)) continue;
-            const HostTierCpuLayerDesc d = make_cpu_desc(mi, (*projs)[size_t(mi)][2].down_col_major);
+            HostTierCpuLayerDesc d = make_cpu_desc(mi, (*projs)[size_t(mi)][2].down_col_major);
+            if (mxfp4_live_map && (*projs)[size_t(mi)][2].down_col_major) {
+                const auto * lm = mxfp4_live_map->layer(mi);
+                if (lm && lm->has_compacted) d.mxfp4_ragged = lm;
+            }
             if (HostTierCpuExec::supports_layer(d, cfg.moe_latent_dim, cfg.ff_exp_default)) {
                 moe_cpu_desc[size_t(mi)] = d;
                 moe_cpu_eligible[size_t(mi)] = 1;

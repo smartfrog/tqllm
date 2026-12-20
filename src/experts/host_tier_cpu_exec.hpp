@@ -22,6 +22,7 @@
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "cpu_x3.hpp"
+#include "mxfp4_live_map.hpp"
 
 namespace tqllm {
 
@@ -41,6 +42,7 @@ struct HostTierCpuLayerDesc {
     HostTierMoeAct activation = HostTierMoeAct::SwiGLU;
     float relu_clamp = 0.0f;
     bool down_col_major = false;  // ClampedReluSqr + split MXFP4 down stored column-major for sparse CPU execution
+    const Mxfp4LayerLiveMap * mxfp4_ragged = nullptr;  // optional per-expert ragged MXFP4 layout (down_col_major only)
 };
 
 struct HostTierCpuAssignment {

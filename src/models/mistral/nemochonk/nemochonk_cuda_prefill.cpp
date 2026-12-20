@@ -523,9 +523,13 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             }
             if (pass_a_guard.job.active) return;
             while (true) {
+                if (bg_cold_mi >= 0 && bg_cold_e >= E) {
+                    if (size_t(bg_cold_mi) < bg_cold_exhausted.size()) bg_cold_exhausted[size_t(bg_cold_mi)] = 1u;
+                    bg_cold_mi = -1;
+                }
                 if (bg_cold_mi < 0 ||
                     host_tier->layer_resident(bg_cold_mi) >= host_tier->layer_blocks_share(bg_cold_mi) ||
-                    host_tier->safe_free_blocks(bg_cold_mi) <= 0 || bg_cold_e >= E) {
+                    host_tier->safe_free_blocks(bg_cold_mi) <= 0) {
                     bg_cold_mi = pick_cold_target_mi(start_blk);
                     bg_cold_e = 0;
                     if (bg_cold_mi < 0) return;
@@ -540,6 +544,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 for (; bg_cold_e < E && int(fill_ids.size()) < need; ++bg_cold_e) {
                     if (b_ready && bank->resident(bg_cold_mi, bg_cold_e)) continue;
                     if (host_tier->peek(bg_cold_mi, bg_cold_e) >= 0) continue;
+                    if (!host_tier->can_admit_free(bg_cold_mi, bg_cold_e)) continue;
                     fill_ids.push_back(bg_cold_e);
                 }
                 if (fill_ids.empty()) {
@@ -547,8 +552,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     bg_cold_mi = -1;
                     continue;
                 }
-                if (prof_sw) sw_pass_a_nvme_exps += uint64_t(fill_ids.size());
                 bank->begin_host_tier_read_into(bg_cold_mi, fill_ids, nullptr, 0, /*admit_free=*/true, pass_a_guard.job);
+                if (pass_a_guard.job.miss_pos.empty()) {
+                    bank->finish_host_tier_read_into(pass_a_guard.job);
+                    if (!pass_a_guard.job.ext_blocks.empty())
+                        bank->unpin_host_tier_ext(bg_cold_mi, pass_a_guard.job.ext_blocks);
+                    continue;
+                }
+                if (prof_sw) sw_pass_a_nvme_exps += uint64_t(pass_a_guard.job.miss_pos.size());
                 pass_a_target_mi = bg_cold_mi;
                 pass_a_is_cold_fill = true;
                 pa_active_slot = -1;
@@ -619,7 +630,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
 
                 // Select highest-frequency confirmed-active cold experts first so cold seed_lot hits 100% RAM
                 // and hot experts land in HostTier RAM for decode.
-                auto pick_pa_top = [&](int need) {
+                auto pick_pa_top = [&](int need, bool only_admit_free) {
                     std::vector<std::pair<uint32_t, int>> cands;
                     cands.reserve(size_t(E));
                     for (int e = 0; e < E; ++e) {
@@ -627,6 +638,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         if (cnt == 0u || pa_queued[size_t(e)]) continue;
                         if (b_ready && bank->resident(mi, e)) continue;
                         if (host_tier->peek(mi, e) >= 0) continue;
+                        if (only_admit_free && !host_tier->can_admit_free(mi, e)) continue;
                         cands.push_back({cnt, e});
                     }
                     return take_top_scored(cands, size_t(std::max(0, need)));
@@ -637,16 +649,22 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 if (pa_gpu_wi + 1 < M && cur_res < share && safe_free > 0) {
                     const int wave_cap = (pa_gpu_wi + 4 < M) ? std::max(sp.nvme_wave_cap, 48) : sp.nvme_wave_cap;
                     const int need = std::min({wave_cap, share - cur_res, safe_free});
-                    auto fill_ids = pick_pa_top(need);
+                    auto fill_ids = pick_pa_top(need, /*only_admit_free=*/true);
                     if (!fill_ids.empty()) {
-                        for (int e : fill_ids) pa_queued[size_t(e)] = 1u;
-                        if (prof_sw) sw_pass_a_nvme_exps += uint64_t(fill_ids.size());
                         bank->begin_host_tier_read_into(mi, fill_ids, nullptr, 0, /*admit_free=*/true,
                                                         pass_a_guard.job);
-                        pass_a_target_mi = mi;
-                        pass_a_is_cold_fill = true;
-                        pa_active_slot = -1;
-                        return;
+                        if (!pass_a_guard.job.miss_pos.empty()) {
+                            for (size_t pos : pass_a_guard.job.miss_pos)
+                                pa_queued[size_t(pass_a_guard.job.ids[pos])] = 1u;
+                            if (prof_sw) sw_pass_a_nvme_exps += uint64_t(pass_a_guard.job.miss_pos.size());
+                            pass_a_target_mi = mi;
+                            pass_a_is_cold_fill = true;
+                            pa_active_slot = -1;
+                            return;
+                        }
+                        bank->finish_host_tier_read_into(pass_a_guard.job);
+                        if (!pass_a_guard.job.ext_blocks.empty())
+                            bank->unpin_host_tier_ext(mi, pass_a_guard.job.ext_blocks);
                     }
                 }
 
@@ -666,7 +684,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     break;
                 }
                 if (target_slot < 0) return;
-                auto pre_ids = pick_pa_top(sp.nvme_wave_cap);
+                auto pre_ids = pick_pa_top(sp.nvme_wave_cap, /*only_admit_free=*/false);
                 if (!pre_ids.empty()) {
                     for (int e : pre_ids) pa_queued[size_t(e)] = 1u;
                     if (prof_sw) sw_pass_a_nvme_exps += uint64_t(pre_ids.size());

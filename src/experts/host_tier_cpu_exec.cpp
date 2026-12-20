@@ -119,6 +119,12 @@ bool resolve_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff,
             return false;
         }
     }
+    if (desc.mxfp4_ragged && desc.mxfp4_ragged->has_compacted) {
+        if (!desc.down_col_major || ru.kind != ProjKind::KQuant || ru.type != cpu::kMxfp4Split ||
+            desc.mxfp4_ragged->hidden != hidden || desc.mxfp4_ragged->ff != ff) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -820,6 +826,8 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
     std::vector<uint16_t> y(size_t(kCalNe * m_hi) * size_t(H_), 0);
     const ScopedCorePin pin(caller_pin_cpu());
     int cursor = 0;
+    HostTierCpuLayerDesc cal_desc = desc;
+    cal_desc.mxfp4_ragged = nullptr;
     auto measure_m = [&](int m) -> double {
         auto run_one = [&] {
             HostTierCpuAssignment asgs[kCalNe * 4];
@@ -829,7 +837,7 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
                 const char * blk = ring.data() + size_t(eid) * total_b;
                 for (int t = 0; t < m; ++t) asgs[row] = {t, row, eid, blk}, ++row;
             }
-            run_impl(desc, x.data(), m, asgs, row, y.data());
+            run_impl(cal_desc, x.data(), m, asgs, row, y.data());
         };
         for (int w = 0; w < 8; ++w) run_one();  // warm up CPU frequency, thread placement, and caches
         double samples[9];
@@ -1112,6 +1120,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         int tok[kMaxTokens] = {};
         int out_row[kMaxTokens] = {};
         cpu::X3BodyView x3_g, x3_u, x3_d;
+        const Mxfp4RaggedExpertMeta * ragged = nullptr;
     };
     std::vector<Group> groups;
     groups.reserve(size_t(n_asg));
@@ -1162,6 +1171,10 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             throw std::runtime_error("HostTierCpuExec: invalid X3 up block");
         if (rd.kind == ProjKind::X3 && !cpu::x3_body_parse(grp.block + off_d_w, desc.piece[4], H_, F_, grp.x3_d))
             throw std::runtime_error("HostTierCpuExec: invalid X3 down block");
+        if (desc.down_col_major && desc.mxfp4_ragged && desc.mxfp4_ragged->has_compacted) {
+            const auto * rm = desc.mxfp4_ragged->expert(grp.expert_id);
+            if (rm && rm->compacted()) grp.ragged = rm;
+        }
     }
 
     using SClock = std::chrono::steady_clock;
@@ -1599,11 +1612,16 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 yp[k] = gu_.data() + size_t(grp.off + k) * 2u * size_t(F_) + size_t(half_off + blk * 128);
             cpu::x3_matmul_block(is_up ? grp.x3_u : grp.x3_g, is_up ? x3_pu_[size_t(g)] : x3_pg_[size_t(g)], blk, yp);
         } else {
+            const int eff_f = (is_up && grp.ragged) ? int(grp.ragged->f_live) : F_;
             const int r0 = blk * s1_rows;
-            const int r1 = std::min(F_, r0 + s1_rows);
-            const auto * W = reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_w : off_g_w));
+            if (r0 >= eff_f) return;
+            const int r1 = std::min(eff_f, r0 + s1_rows);
+            const auto * W = reinterpret_cast<const uint8_t *>(
+                grp.block + ((is_up && grp.ragged) ? size_t(grp.ragged->up_w_off) : (is_up ? off_u_w : off_g_w)));
             const size_t aux_b = is_up ? desc.piece[3] : desc.piece[1];
-            const auto * A = aux_b ? reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_a : off_g_a)) : nullptr;
+            const auto * A = (is_up && grp.ragged)
+                                 ? reinterpret_cast<const uint8_t *>(grp.block + size_t(grp.ragged->up_a_off))
+                                 : (aux_b ? reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_a : off_g_a)) : nullptr);
             const int x_base = is_up ? up_x_base : 0;
             auto get_xq = [&](int k) { return &kq_x_[size_t(x_base + grp.tok[k])]; };
             auto get_xf = [&](int k) { return x_f32 + size_t(grp.tok[k]) * size_t(H_); };
@@ -1680,7 +1698,11 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             const auto & grp = groups[size_t(jb.g)];
             const float * ap[cpu::SparseMxfp4Act::kMaxN];
             for (int j = 0; j < jb.m; ++j) ap[j] = act_.data() + size_t(grp.off + jb.k0 + j) * size_t(F_);
-            cpu::build_sparse_mxfp4_act(jb.m, F_, ap, sparse_dn_[size_t(si)]);
+            if (grp.ragged) {
+                cpu::build_sparse_mxfp4_act_ragged(jb.m, F_, grp.ragged->grp_beg.data(), ap, sparse_dn_[size_t(si)]);
+            } else {
+                cpu::build_sparse_mxfp4_act(jb.m, F_, ap, sparse_dn_[size_t(si)]);
+            }
         });
 
         if (do_prof) {
@@ -1706,15 +1728,17 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             const auto & grp = groups[size_t(g)];
             const int r0 = blk * sp_row_blk;
             const int rc = std::min(sp_row_blk, H_ - r0);
-            const auto * W = reinterpret_cast<const uint8_t *>(grp.block + off_d_w);
-            const auto * A = reinterpret_cast<const uint8_t *>(grp.block + off_d_a);
+            const auto * W = reinterpret_cast<const uint8_t *>(
+                grp.block + (grp.ragged ? size_t(grp.ragged->dn_w_off) : off_d_w));
+            const auto * A = reinterpret_cast<const uint8_t *>(
+                grp.block + (grp.ragged ? size_t(grp.ragged->dn_a_off) : off_d_a));
             alignas(32) float ytmp[cpu::SparseMxfp4Act::kMaxN][256];
             for (int k0 = 0, ci = 0; k0 < grp.nt; k0 += cpu::SparseMxfp4Act::kMaxN, ++ci) {
                 const int m = std::min(cpu::SparseMxfp4Act::kMaxN, grp.nt - k0);
                 float * yp[cpu::SparseMxfp4Act::kMaxN];
                 for (int j = 0; j < m; ++j) yp[j] = ytmp[j];
-                cpu::mxfp4_col_sparse_matmul(W, A, H_, F_, sparse_dn_[size_t(sparse_off[size_t(g)] + ci)],
-                                             r0, r0 + rc, yp);
+                const auto & sa = sparse_dn_[size_t(sparse_off[size_t(g)] + ci)];
+                cpu::mxfp4_col_sparse_matmul(W, A, H_, sa.cols, sa, r0, r0 + rc, yp);
                 for (int j = 0; j < m; ++j) {
                     uint16_t * dst = out_bf16 + size_t(grp.out_row[k0 + j]) * size_t(H_) + size_t(r0);
                     f2bf_row(ytmp[j], dst, rc);

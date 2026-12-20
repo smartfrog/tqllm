@@ -22,6 +22,9 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
 // Calibrate CPU-lane / DDR / PCIe speeds once before any local rank pins HostTier RAM chunks.
 void nemochonk_calibrate_cpu_lane(Engine & engine);
 
+// Synchronize initial HostExpertTier chunk targets across local ranks when asymmetric ragged compaction saved RAM.
+void nemochonk_sync_host_tier_targets(Engine & engine);
+
 // Attach/fit elastic pinned host expert tier chunks after --fit settles (avoids pinning RAM during OOM retries).
 void nemochonk_fit_host_tier(Engine & engine);
 

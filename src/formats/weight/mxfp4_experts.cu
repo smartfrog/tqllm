@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -549,8 +550,10 @@ void mxfp4_expert_gemm_with_host_counts(const void * w, const void * aux, const 
 
 namespace {
 
+template <bool Ragged>
 __global__ void __launch_bounds__(128) mxfp4_col_to_row_k(
         const uint8_t * __restrict__ src_w, const uint8_t * __restrict__ src_aux,
+        const uint32_t * __restrict__ mask, const uint16_t * __restrict__ grp_beg,
         uint8_t * __restrict__ dst_w, uint8_t * __restrict__ dst_aux,
         int rows, int cols) {
     alignas(16) __shared__ uint8_t smem[32][68];
@@ -558,23 +561,44 @@ __global__ void __launch_bounds__(128) mxfp4_col_to_row_k(
     const int r0 = int(blockIdx.y) * 128;
     const int n_r = min(128, rows - r0);
     const int tid = int(threadIdx.x);
-    const int col_local = tid >> 2;
-    const int chunk = tid & 3;
     const size_t col_stride = size_t(rows >> 1);
     const size_t row_stride = size_t(cols >> 1);
     const size_t nb = size_t(cols >> 5);
+    const uint32_t m = Ragged ? __ldg(mask + fb) : 0xFFFFFFFFu;
 
-    if (chunk * 32 < n_r) {
-        const uint4 v = __ldg(reinterpret_cast<const uint4 *>(
-            src_w + size_t(fb * 32 + col_local) * col_stride + size_t((r0 >> 1) + chunk * 16)));
-        uint32_t * sd = reinterpret_cast<uint32_t *>(&smem[col_local][chunk * 16]);
-        sd[0] = v.x;
-        sd[1] = v.y;
-        sd[2] = v.z;
-        sd[3] = v.w;
-    }
     if (tid < n_r) {
         dst_aux[size_t(r0 + tid) * nb + size_t(fb)] = __ldg(src_aux + size_t(fb) * size_t(rows) + size_t(r0 + tid));
+    }
+    if constexpr (Ragged) {
+        if (m == 0u) {
+            if (tid < n_r) {
+                *reinterpret_cast<uint4 *>(dst_w + size_t(r0 + tid) * row_stride + size_t(fb) * 16u) =
+                    make_uint4(0u, 0u, 0u, 0u);
+            }
+            return;
+        }
+    }
+
+    const int col_local = tid >> 2;
+    const int chunk = tid & 3;
+    if (chunk * 32 < n_r) {
+        uint32_t * sd = reinterpret_cast<uint32_t *>(&smem[col_local][chunk * 16]);
+        if (!Ragged || ((m >> col_local) & 1u) != 0u) {
+            const int scol = Ragged
+                ? (int(__ldg(grp_beg + fb)) + __popc(m & ((1u << col_local) - 1u)))
+                : (fb * 32 + col_local);
+            const uint4 v = __ldg(reinterpret_cast<const uint4 *>(
+                src_w + size_t(scol) * col_stride + size_t((r0 >> 1) + chunk * 16)));
+            sd[0] = v.x;
+            sd[1] = v.y;
+            sd[2] = v.z;
+            sd[3] = v.w;
+        } else {
+            sd[0] = 0u;
+            sd[1] = 0u;
+            sd[2] = 0u;
+            sd[3] = 0u;
+        }
     }
     __syncthreads();
 
@@ -598,8 +622,10 @@ __global__ void __launch_bounds__(128) mxfp4_col_to_row_k(
     }
 }
 
+template <bool Ragged>
 __global__ void __launch_bounds__(128) mxfp4_row_to_col_k(
         const uint8_t * __restrict__ src_w, const uint8_t * __restrict__ src_aux,
+        const uint32_t * __restrict__ mask, const uint16_t * __restrict__ grp_beg,
         uint8_t * __restrict__ dst_w, uint8_t * __restrict__ dst_aux,
         int rows, int cols) {
     alignas(16) __shared__ uint8_t smem[128][20];
@@ -610,6 +636,14 @@ __global__ void __launch_bounds__(128) mxfp4_row_to_col_k(
     const size_t col_stride = size_t(rows >> 1);
     const size_t row_stride = size_t(cols >> 1);
     const size_t nb = size_t(cols >> 5);
+    const uint32_t m = Ragged ? __ldg(mask + fb) : 0xFFFFFFFFu;
+
+    if (tid < n_r) {
+        dst_aux[size_t(fb) * size_t(rows) + size_t(r0 + tid)] = __ldg(src_aux + size_t(r0 + tid) * nb + size_t(fb));
+    }
+    if constexpr (Ragged) {
+        if (m == 0u) return;
+    }
 
     if (tid < n_r) {
         const uint4 v = __ldg(reinterpret_cast<const uint4 *>(
@@ -619,13 +653,15 @@ __global__ void __launch_bounds__(128) mxfp4_row_to_col_k(
         sd[1] = v.y;
         sd[2] = v.z;
         sd[3] = v.w;
-        dst_aux[size_t(fb) * size_t(rows) + size_t(r0 + tid)] = __ldg(src_aux + size_t(r0 + tid) * nb + size_t(fb));
     }
     __syncthreads();
 
     const int col_local = tid >> 2;
     const int chunk = tid & 3;
-    if (chunk * 32 < n_r) {
+    if (chunk * 32 < n_r && (!Ragged || ((m >> col_local) & 1u) != 0u)) {
+        const int dcol = Ragged
+            ? (int(__ldg(grp_beg + fb)) + __popc(m & ((1u << col_local) - 1u)))
+            : (fb * 32 + col_local);
         const int c_byte = col_local & 15;
         const bool c_hi = (col_local >= 16);
         uint8_t out_b[16];
@@ -640,8 +676,73 @@ __global__ void __launch_bounds__(128) mxfp4_row_to_col_k(
         uint4 out_v;
         memcpy(&out_v, out_b, 16);
         *reinterpret_cast<uint4 *>(
-            dst_w + size_t(fb * 32 + col_local) * col_stride + size_t((r0 >> 1) + chunk * 16)) = out_v;
+            dst_w + size_t(dcol) * col_stride + size_t((r0 >> 1) + chunk * 16)) = out_v;
     }
+}
+
+__global__ void __launch_bounds__(64) mxfp4_up_expand_k(
+        const uint8_t * __restrict__ src_w, const uint8_t * __restrict__ src_aux,
+        const uint32_t * __restrict__ mask, const uint16_t * __restrict__ grp_beg,
+        uint8_t * __restrict__ dst_w, uint8_t * __restrict__ dst_aux,
+        int hidden) {
+    const int r = int(blockIdx.x);
+    const int fb = r >> 5;
+    const int c = r & 31;
+    const int tid = int(threadIdx.x);
+    const int nb = hidden >> 5;
+    const uint32_t m = __ldg(mask + fb);
+    const bool live = ((m >> c) & 1u) != 0u;
+    uint4 * dw = reinterpret_cast<uint4 *>(dst_w + size_t(r) * size_t(nb) * 16u);
+    uint8_t * da = dst_aux + size_t(r) * size_t(nb);
+    if (live) {
+        const int srow = int(__ldg(grp_beg + fb)) + __popc(m & ((1u << c) - 1u));
+        const uint4 * sw = reinterpret_cast<const uint4 *>(src_w + size_t(srow) * size_t(nb) * 16u);
+        const uint8_t * sa = src_aux + size_t(srow) * size_t(nb);
+        for (int b = tid; b < nb; b += blockDim.x) {
+            dw[b] = __ldg(sw + b);
+            da[b] = __ldg(sa + b);
+        }
+    } else {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int b = tid; b < nb; b += blockDim.x) {
+            dw[b] = z;
+            da[b] = 0u;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(64) mxfp4_up_compact_k(
+        const uint8_t * __restrict__ src_w, const uint8_t * __restrict__ src_aux,
+        const uint32_t * __restrict__ mask, const uint16_t * __restrict__ grp_beg,
+        uint8_t * __restrict__ dst_w, uint8_t * __restrict__ dst_aux,
+        int hidden) {
+    const int r = int(blockIdx.x);
+    const int fb = r >> 5;
+    const int c = r & 31;
+    const uint32_t m = __ldg(mask + fb);
+    if (((m >> c) & 1u) == 0u) return;
+    const int tid = int(threadIdx.x);
+    const int nb = hidden >> 5;
+    const int drow = int(__ldg(grp_beg + fb)) + __popc(m & ((1u << c) - 1u));
+    const uint4 * sw = reinterpret_cast<const uint4 *>(src_w + size_t(r) * size_t(nb) * 16u);
+    const uint8_t * sa = src_aux + size_t(r) * size_t(nb);
+    uint4 * dw = reinterpret_cast<uint4 *>(dst_w + size_t(drow) * size_t(nb) * 16u);
+    uint8_t * da = dst_aux + size_t(drow) * size_t(nb);
+    for (int b = tid; b < nb; b += blockDim.x) {
+        dw[b] = __ldg(sw + b);
+        da[b] = __ldg(sa + b);
+    }
+}
+
+void validate_mxfp4_trans_args(const char * who, const void * src_w, const void * src_aux,
+                               const void * dst_w, const void * dst_aux, int d0, int d1,
+                               const uint32_t * mask = nullptr, const uint16_t * grp_beg = nullptr,
+                               bool need_mask = false) {
+    if (!src_w || !src_aux || !dst_w || !dst_aux || src_w == dst_w || src_aux == dst_aux ||
+        (need_mask && (!mask || !grp_beg)) || d0 <= 0 || d1 <= 0 || (d0 & 31) || (d1 & 31))
+        throw std::invalid_argument(std::string(who) + ": invalid shape");
+    if ((reinterpret_cast<uintptr_t>(src_w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(dst_w) & 15u) != 0)
+        throw std::invalid_argument(std::string(who) + ": w pointers must be 16-byte aligned");
 }
 
 }  // namespace
@@ -650,28 +751,54 @@ namespace tqllm_cuda {
 
 void mxfp4_col_to_row(const void * src_w, const void * src_aux, void * dst_w, void * dst_aux,
                       int rows, int cols, cudaStream_t s) {
-    if (!src_w || !src_aux || !dst_w || !dst_aux || src_w == dst_w || src_aux == dst_aux ||
-        rows <= 0 || cols <= 0 || (rows & 31) || (cols & 31))
-        throw std::invalid_argument("mxfp4_col_to_row: invalid shape");
-    if ((reinterpret_cast<uintptr_t>(src_w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(dst_w) & 15u) != 0)
-        throw std::invalid_argument("mxfp4_col_to_row: w pointers must be 16-byte aligned");
+    validate_mxfp4_trans_args("mxfp4_col_to_row", src_w, src_aux, dst_w, dst_aux, rows, cols);
     const dim3 grid(unsigned(cols >> 5), unsigned((rows + 127) / 128), 1u);
-    mxfp4_col_to_row_k<<<grid, 128, 0, s>>>(
+    mxfp4_col_to_row_k<false><<<grid, 128, 0, s>>>(
         static_cast<const uint8_t *>(src_w), static_cast<const uint8_t *>(src_aux),
-        static_cast<uint8_t *>(dst_w), static_cast<uint8_t *>(dst_aux), rows, cols);
+        nullptr, nullptr, static_cast<uint8_t *>(dst_w), static_cast<uint8_t *>(dst_aux), rows, cols);
 }
 
 void mxfp4_row_to_col(const void * src_w, const void * src_aux, void * dst_w, void * dst_aux,
                       int rows, int cols, cudaStream_t s) {
-    if (!src_w || !src_aux || !dst_w || !dst_aux || src_w == dst_w || src_aux == dst_aux ||
-        rows <= 0 || cols <= 0 || (rows & 31) || (cols & 31))
-        throw std::invalid_argument("mxfp4_row_to_col: invalid shape");
-    if ((reinterpret_cast<uintptr_t>(src_w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(dst_w) & 15u) != 0)
-        throw std::invalid_argument("mxfp4_row_to_col: w pointers must be 16-byte aligned");
+    validate_mxfp4_trans_args("mxfp4_row_to_col", src_w, src_aux, dst_w, dst_aux, rows, cols);
     const dim3 grid(unsigned(cols >> 5), unsigned((rows + 127) / 128), 1u);
-    mxfp4_row_to_col_k<<<grid, 128, 0, s>>>(
+    mxfp4_row_to_col_k<false><<<grid, 128, 0, s>>>(
         static_cast<const uint8_t *>(src_w), static_cast<const uint8_t *>(src_aux),
-        static_cast<uint8_t *>(dst_w), static_cast<uint8_t *>(dst_aux), rows, cols);
+        nullptr, nullptr, static_cast<uint8_t *>(dst_w), static_cast<uint8_t *>(dst_aux), rows, cols);
+}
+
+void mxfp4_up_expand(const void * src_w, const void * src_aux, const uint32_t * mask, const uint16_t * grp_beg,
+                     void * dst_w, void * dst_aux, int ff, int hidden, cudaStream_t s) {
+    validate_mxfp4_trans_args("mxfp4_up_expand", src_w, src_aux, dst_w, dst_aux, ff, hidden, mask, grp_beg, true);
+    mxfp4_up_expand_k<<<unsigned(ff), 64, 0, s>>>(
+        static_cast<const uint8_t *>(src_w), static_cast<const uint8_t *>(src_aux),
+        mask, grp_beg, static_cast<uint8_t *>(dst_w), static_cast<uint8_t *>(dst_aux), hidden);
+}
+
+void mxfp4_up_compact(const void * src_w, const void * src_aux, const uint32_t * mask, const uint16_t * grp_beg,
+                      void * dst_w, void * dst_aux, int ff, int hidden, cudaStream_t s) {
+    validate_mxfp4_trans_args("mxfp4_up_compact", src_w, src_aux, dst_w, dst_aux, ff, hidden, mask, grp_beg, true);
+    mxfp4_up_compact_k<<<unsigned(ff), 64, 0, s>>>(
+        static_cast<const uint8_t *>(src_w), static_cast<const uint8_t *>(src_aux),
+        mask, grp_beg, static_cast<uint8_t *>(dst_w), static_cast<uint8_t *>(dst_aux), hidden);
+}
+
+void mxfp4_col_to_row_expand(const void * src_w, const void * src_aux, const uint32_t * mask, const uint16_t * grp_beg,
+                             void * dst_w, void * dst_aux, int rows, int cols, cudaStream_t s) {
+    validate_mxfp4_trans_args("mxfp4_col_to_row_expand", src_w, src_aux, dst_w, dst_aux, rows, cols, mask, grp_beg, true);
+    const dim3 grid(unsigned(cols >> 5), unsigned((rows + 127) / 128), 1u);
+    mxfp4_col_to_row_k<true><<<grid, 128, 0, s>>>(
+        static_cast<const uint8_t *>(src_w), static_cast<const uint8_t *>(src_aux),
+        mask, grp_beg, static_cast<uint8_t *>(dst_w), static_cast<uint8_t *>(dst_aux), rows, cols);
+}
+
+void mxfp4_row_to_col_compact(const void * src_w, const void * src_aux, const uint32_t * mask, const uint16_t * grp_beg,
+                              void * dst_w, void * dst_aux, int rows, int cols, cudaStream_t s) {
+    validate_mxfp4_trans_args("mxfp4_row_to_col_compact", src_w, src_aux, dst_w, dst_aux, rows, cols, mask, grp_beg, true);
+    const dim3 grid(unsigned(cols >> 5), unsigned((rows + 127) / 128), 1u);
+    mxfp4_row_to_col_k<true><<<grid, 128, 0, s>>>(
+        static_cast<const uint8_t *>(src_w), static_cast<const uint8_t *>(src_aux),
+        mask, grp_beg, static_cast<uint8_t *>(dst_w), static_cast<uint8_t *>(dst_aux), rows, cols);
 }
 
 }  // namespace tqllm_cuda

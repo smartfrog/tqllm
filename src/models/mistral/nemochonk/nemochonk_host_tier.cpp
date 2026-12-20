@@ -221,6 +221,13 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
             it = cal_cache.emplace(key, cpu_exec->calibrate(d)).first;
         }
         moe_cpu_cost[size_t(mi)] = it->second;
+        if (d.mxfp4_ragged && d.mxfp4_ragged->has_compacted && d.mxfp4_ragged->avg_live_ratio < 0.99) {
+            // Stage 1 (up) scales linearly with live ratio (~65% of sparse MXFP4 CPU time); Stage 3 sparse down
+            // stays proportional to active live neurons (~35% baseline). Reflect speedup in CPU/GPU makespan.
+            const double scale = std::clamp(0.35 + 0.65 * d.mxfp4_ragged->avg_live_ratio, 0.25, 1.0);
+            moe_cpu_cost[size_t(mi)].pass_ms *= scale;
+            moe_cpu_cost[size_t(mi)].tok_ms *= scale;
+        }
         if (it->second.valid() && size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
             cpu_bw_sum += double(moe_slot_bytes[size_t(mi)]) / (it->second.estimate_ms(1) * 1.0e6);
             ++cpu_bw_n;
@@ -261,13 +268,13 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     bool class_ok = attached >= host_tier_min_viable_chunks;
     for (const auto & lw : local) {
         if (!lw.has_moe || lw.float_experts[0].p) continue;
-        if (!host_tier->has_layer(lw.moe_idx) || host_tier->class_active_blocks(lw.moe_idx) < min_blocks) {
+        if (!host_tier->layer_classes_viable(lw.moe_idx, min_blocks)) {
             class_ok = false;
             break;
         }
     }
     if (class_ok && mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p) {
-        if (!host_tier->has_layer(mtp.layer.moe_idx) || host_tier->class_active_blocks(mtp.layer.moe_idx) < min_blocks) {
+        if (!host_tier->layer_classes_viable(mtp.layer.moe_idx, min_blocks)) {
             class_ok = false;
         }
     }
@@ -287,10 +294,11 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     }
 
     const size_t attached_bytes = size_t(attached) * chunk_b;
-    const bool disjoint_cb = host_tier_disjoint_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
-    const bool cb = disjoint_cb || host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
+    const size_t vram_eq_b = size_t(host_tier_vram_eq_bytes(uint64_t(host_tier_vram_bank_b)));
+    const bool disjoint_cb = host_tier_disjoint_copy_back(attached_bytes, host_tier_total_experts_b, vram_eq_b);
+    const bool cb = disjoint_cb || host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b, vram_eq_b);
     const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, host_tier_total_experts_b,
-                                                               cb ? host_tier_vram_bank_b : 0u);
+                                                               cb ? vram_eq_b : 0u);
     const bool partial_ram = disjoint_cb || true_partial_ram;
     const bool high_ht_cap = host_tier_high_cap(host_tier_model_experts_b, host_tier_model_total_b);
     const bool discard_pages = host_tier_should_discard_pages(
@@ -307,6 +315,50 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     host_tier_discard_pages->store(discard_pages, std::memory_order_relaxed);
     host_tier_enabled_in_bank = true;
     return true;
+}
+
+void NemoChonkCuda::sync_host_tier_targets() {
+    if (!tp || tp->world() <= 1 || tp->local_ranks() != tp->world()) return;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
+    const bool has_tier = (host_tier && bank && host_tier->chunks() > 0 && host_tier_target_chunks > 0);
+    NemoChonkInitTierRank mine{};
+    mine.experts_b = uint64_t(host_tier_total_experts_b);
+    mine.saved_b = has_tier ? uint64_t(host_tier_saved_bytes()) : 0u;
+    mine.vram_b = uint64_t(host_tier_vram_bank_b);
+    mine.usable_b = uint64_t(host_tier_usable_b);
+    mine.chunk_b = has_tier ? uint64_t(host_tier->chunk_bytes()) : 0u;
+    mine.ent_mult = host_tier_ent_mult;
+    mine.target_chunks = has_tier ? int32_t(host_tier_target_chunks) : 0;
+    mine.min_viable = has_tier ? int32_t(host_tier_min_viable_chunks) : 0;
+    mine.max_chunks = has_tier ? int32_t(host_tier->chunks()) : 0;
+    mine.has_tier = has_tier ? 1 : 0;
+
+    std::vector<NemoChonkInitTierRank> all(size_t(tp->world()));
+    tp->ctl_all_gather(&mine, all.data(), sizeof(mine));
+    if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+
+    uint64_t total_saved = 0, total_experts = 0;
+    for (const auto & r : all) {
+        total_saved += r.saved_b;
+        total_experts += r.experts_b;
+    }
+    if (total_saved == 0) return;
+    if (total_experts > 0) host_tier_model_experts_b = size_t(total_experts);
+    if (!has_tier) return;
+
+    const auto targets = nemochonk_plan_synced_host_tier_targets(all);
+    int new_target = targets[size_t(tp->rank())];
+    if (new_target > host_tier_target_chunks) {
+        const size_t free_v = device_free_bytes();
+        const size_t need_v = kNemoChonkMinDecodeReserve + remaining_lazy_vram_pad() + unbuilt_floor_bytes();
+        const size_t extra_b = size_t(new_target - host_tier_target_chunks) * host_tier->chunk_bytes();
+        const size_t pt_per_gib = nemochonk_host_tier_pt_bytes_per_gib();
+        const size_t extra_pt = ((extra_b + (size_t(1) << 30) - 1u) >> 30) * pt_per_gib;
+        if (free_v <= need_v + extra_pt) new_target = host_tier_target_chunks;
+    }
+    if (new_target >= host_tier_min_viable_chunks && new_target <= host_tier->chunks()) {
+        host_tier_target_chunks = new_target;
+    }
 }
 
 void NemoChonkCuda::fit_host_tier() {

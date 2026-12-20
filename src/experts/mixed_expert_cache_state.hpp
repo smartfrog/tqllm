@@ -12,6 +12,7 @@
 #include "tqueue.hpp"
 #include "expert_prediction.hpp"
 #include "host_expert_tier.hpp"
+#include "mxfp4_live_map.hpp"
 #include <deque>
 #include <cstdio>
 #include <algorithm>
@@ -260,6 +261,7 @@ struct MixedExpertCache::State {
     std::vector<cudaEvent_t> tier_spare_evs;
     bool tier_prefetch = true, tier_copy_back = true, tier_scan_bypass = false, tier_decode_exclusive = false;
     bool tier_down_col_major = false;
+    const Mxfp4LiveMap * tier_mxfp4_ragged = nullptr;
     char * down_trans_dev = nullptr;
     size_t down_trans_bytes = 0;
     cudaEvent_t down_trans_ev = nullptr;
@@ -271,9 +273,31 @@ struct MixedExpertCache::State {
         char * dst_aux = nullptr;
         size_t w_bytes = 0, aux_bytes = 0;
     };
+    struct RaggedTransJob {
+        const Mxfp4RaggedExpertMeta * meta = nullptr;
+        const char * host_src = nullptr;
+        char * host_dst = nullptr;
+        void * dev_up_w = nullptr;
+        void * dev_up_a = nullptr;
+        void * dev_dn_w = nullptr;
+        void * dev_dn_a = nullptr;
+    };
     bool layer_down_col_major(const Bank & b) const noexcept {
         return tier_down_col_major && b.stride[2] > 0 && b.aux_stride[2] > 0 && b.types[2] == GGML_MXFP4 &&
                (hidden & 31) == 0 && (ff & 31) == 0;
+    }
+    bool bank_supports_ragged(const Bank & b) const noexcept {
+        return tier_mxfp4_ragged && layer_down_col_major(b) && b.stride[0] == 0 && b.types[1] == GGML_MXFP4;
+    }
+    bool layer_has_ragged(int layer, const Bank & b) const noexcept {
+        if (!bank_supports_ragged(b)) return false;
+        const auto * l = tier_mxfp4_ragged->layer(layer);
+        return l && l->has_compacted;
+    }
+    const Mxfp4RaggedExpertMeta * ragged_meta(int layer, int expert, const Bank & b) const noexcept {
+        if (!bank_supports_ragged(b)) return nullptr;
+        const auto * m = tier_mxfp4_ragged->expert(layer, expert);
+        return (m && m->compacted()) ? m : nullptr;
     }
     bool ensure_down_trans_buf(size_t need, bool allow_fail = false) {
         if (need <= down_trans_bytes && down_trans_dev && down_trans_ev) return true;
@@ -303,10 +327,8 @@ struct MixedExpertCache::State {
         }
         return true;
     }
-    void run_col_down_batch(const std::vector<DownTransJob> & jobs, cudaStream_t st, bool h2d) {
-        if (jobs.empty()) return;
-        size_t max_need = 0;
-        for (const auto & j : jobs) max_need = std::max(max_need, j.w_bytes + j.aux_bytes);
+    template <class Fn>
+    void with_down_trans_buf(size_t max_need, cudaStream_t st, Fn && body) {
         ensure_down_trans_buf(max_need);
         if (down_trans_used) checked(cudaStreamWaitEvent(st, down_trans_ev, 0));
         struct RecordGuard {
@@ -318,30 +340,85 @@ struct MixedExpertCache::State {
                     self.down_trans_used = true;
             }
         } rec{*this, st, false};
-        for (const auto & j : jobs) {
-            if (h2d) {
-                checked(cudaMemcpyAsync(down_trans_dev, j.src_w, j.w_bytes, cudaMemcpyHostToDevice, st));
-                rec.enqueued = true;
-                checked(cudaMemcpyAsync(down_trans_dev + j.w_bytes, j.src_aux, j.aux_bytes, cudaMemcpyHostToDevice, st));
-                tqllm_cuda::mxfp4_col_to_row(down_trans_dev, down_trans_dev + j.w_bytes, j.dst_w, j.dst_aux,
-                                             hidden, ff, st);
-            } else {
-                tqllm_cuda::mxfp4_row_to_col(j.src_w, j.src_aux, down_trans_dev, down_trans_dev + j.w_bytes,
-                                             hidden, ff, st);
-                rec.enqueued = true;
-                checked(cudaMemcpyAsync(j.dst_w, down_trans_dev, j.w_bytes, cudaMemcpyDeviceToHost, st));
-                checked(cudaMemcpyAsync(j.dst_aux, down_trans_dev + j.w_bytes, j.aux_bytes, cudaMemcpyDeviceToHost, st));
-            }
-        }
+        body(rec.enqueued);
         checked(cudaEventRecord(down_trans_ev, st));
         down_trans_used = true;
         rec.enqueued = false;
+    }
+    void run_col_down_batch(const std::vector<DownTransJob> & jobs, cudaStream_t st, bool h2d) {
+        if (jobs.empty()) return;
+        size_t max_need = 0;
+        for (const auto & j : jobs) max_need = std::max(max_need, j.w_bytes + j.aux_bytes);
+        with_down_trans_buf(max_need, st, [&](bool & enqueued) {
+            for (const auto & j : jobs) {
+                if (h2d) {
+                    checked(cudaMemcpyAsync(down_trans_dev, j.src_w, j.w_bytes, cudaMemcpyHostToDevice, st));
+                    enqueued = true;
+                    checked(cudaMemcpyAsync(down_trans_dev + j.w_bytes, j.src_aux, j.aux_bytes, cudaMemcpyHostToDevice, st));
+                    tqllm_cuda::mxfp4_col_to_row(down_trans_dev, down_trans_dev + j.w_bytes, j.dst_w, j.dst_aux,
+                                                 hidden, ff, st);
+                } else {
+                    tqllm_cuda::mxfp4_row_to_col(j.src_w, j.src_aux, down_trans_dev, down_trans_dev + j.w_bytes,
+                                                 hidden, ff, st);
+                    enqueued = true;
+                    checked(cudaMemcpyAsync(j.dst_w, down_trans_dev, j.w_bytes, cudaMemcpyDeviceToHost, st));
+                    checked(cudaMemcpyAsync(j.dst_aux, down_trans_dev + j.w_bytes, j.aux_bytes, cudaMemcpyDeviceToHost, st));
+                }
+            }
+        });
     }
     void h2d_col_down_batch(const std::vector<DownTransJob> & jobs, cudaStream_t st) {
         run_col_down_batch(jobs, st, /*h2d=*/true);
     }
     void d2h_col_down_batch(const std::vector<DownTransJob> & jobs, cudaStream_t st) {
         run_col_down_batch(jobs, st, /*h2d=*/false);
+    }
+    void run_ragged_batch(const std::vector<RaggedTransJob> & jobs, cudaStream_t st, bool h2d) {
+        if (jobs.empty()) return;
+        size_t max_need = 0;
+        for (const auto & j : jobs) max_need = std::max(max_need, j.meta->compact_bytes);
+        const size_t mask_bytes = size_t(ff >> 5) * sizeof(uint32_t);
+        with_down_trans_buf(max_need, st, [&](bool & enqueued) {
+            for (const auto & j : jobs) {
+                const auto & m = *j.meta;
+                const auto * d_mask = reinterpret_cast<const uint32_t *>(down_trans_dev);
+                const auto * d_grp = reinterpret_cast<const uint16_t *>(down_trans_dev + mask_bytes);
+                if (h2d) {
+                    checked(cudaMemcpyAsync(down_trans_dev, j.host_src, m.compact_bytes, cudaMemcpyHostToDevice, st));
+                    enqueued = true;
+                    tqllm_cuda::mxfp4_up_expand(down_trans_dev + m.up_w_off, down_trans_dev + m.up_a_off,
+                                                d_mask, d_grp, j.dev_up_w, j.dev_up_a, ff, hidden, st);
+                    tqllm_cuda::mxfp4_col_to_row_expand(down_trans_dev + m.dn_w_off, down_trans_dev + m.dn_a_off,
+                                                        d_mask, d_grp, j.dev_dn_w, j.dev_dn_a, hidden, ff, st);
+                } else {
+                    mxfp4_write_ragged_header(m, j.host_dst);
+                    checked(cudaMemcpyAsync(down_trans_dev, j.host_dst, m.hdr_bytes, cudaMemcpyHostToDevice, st));
+                    enqueued = true;
+                    tqllm_cuda::mxfp4_up_compact(j.dev_up_w, j.dev_up_a, d_mask, d_grp,
+                                                 down_trans_dev + m.up_w_off, down_trans_dev + m.up_a_off, ff, hidden, st);
+                    tqllm_cuda::mxfp4_row_to_col_compact(j.dev_dn_w, j.dev_dn_a, d_mask, d_grp,
+                                                         down_trans_dev + m.dn_w_off, down_trans_dev + m.dn_a_off, hidden, ff, st);
+                    if (m.compact_bytes > m.hdr_bytes) {
+                        checked(cudaMemcpyAsync(j.host_dst + m.hdr_bytes, down_trans_dev + m.hdr_bytes,
+                                                m.compact_bytes - m.hdr_bytes, cudaMemcpyDeviceToHost, st));
+                    }
+                }
+            }
+        });
+    }
+    void h2d_ragged_batch(const std::vector<RaggedTransJob> & jobs, cudaStream_t st) {
+        run_ragged_batch(jobs, st, /*h2d=*/true);
+    }
+    void d2h_ragged_batch(const std::vector<RaggedTransJob> & jobs, cudaStream_t st) {
+        run_ragged_batch(jobs, st, /*h2d=*/false);
+    }
+    static RaggedTransJob make_bank_ragged_job(const Bank & b, int slot, const Mxfp4RaggedExpertMeta * meta,
+                                               const char * host_src, char * host_dst) noexcept {
+        return {meta, host_src, host_dst,
+                static_cast<char *>(const_cast<void *>(b.matrices[1].p)) + size_t(slot) * b.stride[1],
+                static_cast<char *>(const_cast<void *>(b.matrices[1].aux)) + size_t(slot) * b.aux_stride[1],
+                static_cast<char *>(const_cast<void *>(b.matrices[2].p)) + size_t(slot) * b.stride[2],
+                static_cast<char *>(const_cast<void *>(b.matrices[2].aux)) + size_t(slot) * b.aux_stride[2]};
     }
     static DownTransJob make_bank_down_d2h_job(const Bank & b, int slot, char * home, size_t down_po) noexcept {
         const char * dw = static_cast<const char *>(b.matrices[2].p) + size_t(slot) * b.stride[2];
@@ -616,7 +693,10 @@ struct MixedExpertCache::State {
         checked(cudaDeviceSynchronize());
         tier->complete(tier->mark() + 1);
         const bool col_down = layer_down_col_major(bank);
-        if (col_down && !ensure_down_trans_buf(bank.stride[2] + bank.aux_stride[2], /*allow_fail=*/oom_drop)) {
+        const bool has_rag = layer_has_ragged(layer, bank);
+        const size_t need_trans = std::max(col_down ? (bank.stride[2] + bank.aux_stride[2]) : size_t(0),
+                                           has_rag ? tier_mxfp4_ragged->max_compact_bytes() : size_t(0));
+        if (need_trans > 0 && !ensure_down_trans_buf(need_trans, /*allow_fail=*/oom_drop)) {
             restore_bank_host_tier(layer, bank);
             return;
         }
@@ -629,6 +709,10 @@ struct MixedExpertCache::State {
                 char * home = tier->demote(layer, id, tier_fence);
                 if (!home) continue;
                 demoted.push_back(id);
+                if (const auto * rm = ragged_meta(layer, id, bank)) {
+                    d2h_ragged_batch({make_bank_ragged_job(bank, j, rm, nullptr, home)}, stream);
+                    continue;
+                }
                 for (int p = 0; p < 3; ++p) {
                     const auto & mat = bank.matrices[p];
                     const size_t data = bank.stride[p], aux = bank.aux_stride[p];
