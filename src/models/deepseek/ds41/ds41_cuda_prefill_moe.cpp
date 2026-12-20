@@ -496,15 +496,22 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
     const size_t layer_slot_b = size_t(local_layer) < e.layer_slot_bytes.size()
                                     ? e.layer_slot_bytes[size_t(local_layer)]
                                     : 0u;
+    const bool need_nvme_ring =
+        !e.pf_nvme_ring.ready || e.pf_nvme_ring.wave_cap < scr_half ||
+        layer_slot_b > e.pf_nvme_ring.slot_stride;
     if (scr_half > 0 && layer_slot_b > 0 && (layer_borrowed || planned_slots < E) &&
-        !pf.nvme_ring.ready && e.max_layer_slot_bytes > 0) {
+        need_nvme_ring && e.max_layer_slot_bytes > 0) {
         const int target_wave = std::max(scr_half, 20);
-        if (!pf.nvme_ring.ensure_owned(target_wave, e.max_layer_slot_bytes, e.host_tier_plan.reserve_bytes))
-            (void) pf.nvme_ring.ensure_owned(scr_half, e.max_layer_slot_bytes, e.host_tier_plan.reserve_bytes);
+        const int mid_wave = std::max(scr_half, target_wave / 2);
+        if (!e.pf_nvme_ring.ensure_owned(target_wave, e.max_layer_slot_bytes, e.host_tier_plan.reserve_bytes) &&
+            (mid_wave == target_wave ||
+             !e.pf_nvme_ring.ensure_owned(mid_wave, e.max_layer_slot_bytes, e.host_tier_plan.reserve_bytes))) {
+            (void) e.pf_nvme_ring.ensure_owned(scr_half, e.max_layer_slot_bytes, e.host_tier_plan.reserve_bytes);
+        }
     }
     const bool use_nvme_pipe = scr_half > 0 && layer_slot_b > 0 && (layer_borrowed || planned_slots < E) &&
-                               pf.nvme_ring.ready && pf.nvme_ring.wave_cap >= scr_half &&
-                               layer_slot_b <= pf.nvme_ring.slot_stride;
+                               e.pf_nvme_ring.ready && e.pf_nvme_ring.wave_cap >= scr_half &&
+                               layer_slot_b <= e.pf_nvme_ring.slot_stride;
 
     struct AsyncCpuPrefillGuard {
         HostTierCpuExec *exec = nullptr;
@@ -849,7 +856,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
         ReadIntoGuard read_guard{e.bank.get(), {}};
         cudaStream_t h2d_stream = e.bank_miss_stream ? e.bank_miss_stream : e.s();
         run_prefill_wave_pipeline(
-            *e.bank, local_layer, scr_slots, h2d_stream, pf.nvme_ring, read_guard,
+            *e.bank, local_layer, scr_slots, h2d_stream, e.pf_nvme_ring, read_guard,
             scr_cold_ids, scr_cold_ptrs, nvme_cold_ids,
             &cold_evict_budget, &admit_mask, /*pre_waves=*/nullptr,
             [&]() {

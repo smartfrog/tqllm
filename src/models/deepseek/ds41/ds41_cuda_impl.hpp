@@ -119,7 +119,6 @@ struct Ds41PrefillWork {
     cudaEvent_t xh_done_ev = nullptr;
     cudaEvent_t cpu_out_ev = nullptr;
     bool cpu_out_pending = false;
-    NvmeStageRing nvme_ring;
 
     float *h = nullptr, *pre = nullptr, *post = nullptr, *comb = nullptr, *y = nullptr, *weights = nullptr;
     float *qr = nullptr, *kv = nullptr, *mix = nullptr, *route_scores = nullptr, *iw = nullptr;
@@ -226,7 +225,6 @@ struct Ds41PrefillWork {
         }
     }
     ~Ds41PrefillWork() {
-        nvme_ring.release_owned();
         if (stream) cudaStreamSynchronize(stream);
         if (miss_stream) cudaStreamSynchronize(miss_stream);
         if (pinned_all_ids) cudaFreeHost(pinned_all_ids);
@@ -622,6 +620,7 @@ struct Ds41Cuda final : Engine {
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<Ds41PrefillWork> pf_work;
     std::unique_ptr<Ds41SuperPrefillWork> super_pf_work;
+    NvmeStageRing pf_nvme_ring;  // persistent across pf_work resizes/borrows (depends only on max_layer_slot_bytes)
     Ds41RowReader embedding, engram;
     size_t engram_cache_bytes = 0;
     // Persistent single-thread async prefetcher for Engram rows on decode and verify passes:

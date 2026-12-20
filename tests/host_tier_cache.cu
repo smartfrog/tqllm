@@ -6,6 +6,7 @@
 #include "tq3_expert_cache.hpp"
 #include "host_expert_tier.hpp"
 #include "packed_experts.hpp"
+#include "prefill_wave_pipeline.hpp"
 #include "cpu_kquant.hpp"
 #include "quant_kernels.cuh"
 #include <atomic>
@@ -1827,8 +1828,43 @@ static void run_det_tier_lag_pair() {
             "det: tier decisions depend only on the request sequence, not on DMA timing");
 }
 
+static void run_nvme_stage_ring() {
+    // 1) Bounded RAM cushion preserves reserve_bytes without rejecting minimal fallback rings on tight hosts.
+    const size_t gib = size_t(1) << 30;
+    const size_t mib = size_t(1) << 20;
+    const size_t r4 = 4u * gib;
+    const size_t r16 = 16u * gib;
+    const size_t b_small = 4u * 13316096u;   // ~50.8 MiB (scr_half=4 EXL3)
+    const size_t b_mid = 10u * 13316096u;    // ~127.0 MiB (mid_wave=10 EXL3)
+    const size_t b_full = 20u * 13316096u;   // ~254.0 MiB (target_wave=20 EXL3)
+    require(nvme_stage_ring_min_avail_ram(b_small, r4) < 4u * gib + 400u * mib,
+            "nvme_ring: scr_half=4 fits cleanly above 4 GiB reserve");
+    require(nvme_stage_ring_min_avail_ram(b_small, r4) > r4 + 2u * b_small,
+            "nvme_ring: scr_half=4 preserves full reserve_bytes after pinning");
+    require(nvme_stage_ring_min_avail_ram(b_mid, r4) < 4u * gib + 450u * mib,
+            "nvme_ring: mid_wave=10 fits comfortably under 4.5 GiB available");
+    require(nvme_stage_ring_min_avail_ram(b_full, r16) <= r16 + 3u * b_full,
+            "nvme_ring: cushion stays bounded by one buffer on large-reserve hosts");
+
+    // 2) Unaligned stride reuse: repeated ensure_owned() with same unaligned stride must not reallocate.
+    NvmeStageRing ring;
+    const size_t unaligned_stride = 4u * 4096u + 1548u;
+    const size_t expected_aligned = (unaligned_stride + 4095u) & ~size_t(4095u);
+    require(ring.ensure_owned(2, unaligned_stride, 0u), "nvme_ring: initial ensure_owned succeeded");
+    require(ring.ready && ring.wave_cap == 2 && ring.slot_stride == expected_aligned,
+            "nvme_ring: aligned stride and wave_cap recorded");
+    char *const s0 = ring.stage[0];
+    char *const s1 = ring.stage[1];
+    require(s0 != nullptr && s1 != nullptr && s0 != s1, "nvme_ring: distinct staging buffers");
+    require(ring.ensure_owned(2, unaligned_stride, 0u), "nvme_ring: second ensure_owned succeeded");
+    require(ring.stage[0] == s0 && ring.stage[1] == s1,
+            "nvme_ring: repeated ensure_owned with unaligned stride reuses buffers without churn");
+    ring.release_owned();
+    require(!ring.ready && !ring.stage[0] && !ring.stage[1], "nvme_ring: release_owned clears state");
+}
+
 int main() {
-    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); run_promote_async_batch(); run_mxfp4_down_col_major(); run_det_tier_lag_pair(); }
+    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); run_promote_async_batch(); run_mxfp4_down_col_major(); run_det_tier_lag_pair(); run_nvme_stage_ring(); }
     catch (const std::exception & e) { std::fprintf(stderr, "host_tier_cache: FAIL %s\n", e.what()); return 1; }
     std::printf("host_tier_cache: ok\n");
     return 0;

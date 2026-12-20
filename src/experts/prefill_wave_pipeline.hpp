@@ -45,6 +45,15 @@ struct ReadIntoGuard {
     }
 };
 
+// Minimum host RAM required to pin double-buffered NVMe staging of `buf_bytes` per buffer
+// without encroaching on `reserve_bytes`. Scales the safety cushion with the smaller of one
+// staging buffer (`buf_bytes`) and `reserve_bytes / 16` so tight-RAM hosts with a multi-GiB
+// reserve do not needlessly reject smaller fallback rings (e.g. `scr_half`).
+inline size_t nvme_stage_ring_min_avail_ram(size_t buf_bytes, size_t reserve_bytes) noexcept {
+    const size_t slack = reserve_bytes > 0 ? std::min(buf_bytes, reserve_bytes / 16u) : (buf_bytes / 2u);
+    return reserve_bytes + 2u * buf_bytes + slack;
+}
+
 // Double-buffered pinned host NVMe staging ring. May either borrow caller-owned buffers/events
 // (e.g. NemoChonk's sw_cache) or allocate/own its own mmap+cudaHostRegister buffers (e.g. DS41).
 struct NvmeStageRing {
@@ -75,13 +84,12 @@ struct NvmeStageRing {
             release_owned();
             return false;
         }
-        if (owns_buffers_ && ready && wave_cap == cap && slot_stride == stride) return true;
-        release_owned();
         const size_t aligned_stride = (stride + 4095u) & ~size_t(4095u);
+        if (owns_buffers_ && ready && wave_cap == cap && slot_stride == aligned_stride) return true;
+        release_owned();
         const size_t buf_bytes = size_t(cap) * aligned_stride;
         try {
-            const size_t slack = std::max(buf_bytes, reserve_bytes / 6u);
-            if (host_available_ram_bytes() < reserve_bytes + 2u * buf_bytes + slack) return false;
+            if (host_available_ram_bytes() < nvme_stage_ring_min_avail_ram(buf_bytes, reserve_bytes)) return false;
         } catch (...) {
             return false;
         }

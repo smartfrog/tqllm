@@ -291,6 +291,7 @@ bool Ds41Cuda::drain_streams() noexcept {
 
 Ds41Cuda::~Ds41Cuda() {
     drain_streams();
+    pf_nvme_ring.release_owned();
     pf_work.reset();
     super_pf_work.reset();
     dense_i8.reset();
@@ -1217,7 +1218,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     // compaction / reclaim never skews the measurement or gets pushed into swap by temporary probe buffers.
     if (want_attach && !cpu_lane_calibrated) calibrate_cpu_lane_once();
     detach_host_tier_from_bank("before fitting host expert tier");
-    if (want_detach && pf_work) pf_work->nvme_ring.release_owned();
+    if (want_detach) pf_nvme_ring.release_owned();
     int now = before;
     if (want_detach) {
         // Detach only: never re-attach in the same call so concurrent ranks freeing chunks cannot bounce and wipe cache.
