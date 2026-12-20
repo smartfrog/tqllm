@@ -254,16 +254,36 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
         plan = {win_cap, false, 0, 0, false, false};
     }
 
+    auto rebind_plan = [&](int cap) {
+        if (cap <= win_cap) {
+            plan = {win_cap, false, 0, 0, false, false};
+        } else {
+            plan = ds41_plan_super_prefill_for_cap(shape, cap, win_cap, avail_extra_vram, avail_h_vram,
+                                                   avail_extra_host, /*exact=*/false, /*h_bf16=*/true);
+        }
+    };
+
     if (tp && tp->world() > 1) {
         const int32_t mine_cap = int32_t(plan.super_cap);
         std::vector<int32_t> all_caps(size_t(tp->world()));
         tp->ctl_all_gather(&mine_cap, all_caps.data(), sizeof mine_cap);
         const int agreed = int(*std::min_element(all_caps.begin(), all_caps.end()));
-        if (agreed <= win_cap) {
-            plan = {win_cap, false, 0, 0, false, false};
-        } else if (agreed != plan.super_cap) {
-            plan = ds41_plan_super_prefill_for_cap(shape, agreed, win_cap, avail_extra_vram, avail_h_vram,
-                                                   avail_extra_host, /*exact=*/false, /*h_bf16=*/true);
+        if (agreed != plan.super_cap) rebind_plan(agreed);
+    }
+
+    if (plan.super_cap > win_cap && plan.super_cap < total) {
+        const int balanced = ds41_balanced_super_cap(total, win_cap, plan.super_cap);
+        if (balanced < plan.super_cap && balanced > win_cap) {
+            const int n_passes = (total + balanced - 1) / balanced;
+            const int last_off = (n_passes - 1) * balanced;
+            const int last_rem = total - last_off;
+            const bool dspark_ok =
+                !keep_dspark_last_win ||
+                (ds41_super_prefill_dspark_fits_last(0, balanced, win_cap, chunk, total, cluster_dspark_ring_cap) &&
+                 (last_rem <= win_cap ||
+                  ds41_super_prefill_dspark_fits_last(last_off, last_rem, win_cap, chunk, total,
+                                                      cluster_dspark_ring_cap)));
+            if (dspark_ok) rebind_plan(balanced);
         }
     }
 
@@ -317,12 +337,12 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     const bool fit_ckv_f16 =
         ckv_f16_bytes > 0 && head_avail >= extra_vram_ask + ckv_f16_bytes + kDs41AllocSlack;
     if (fit_ckv_f16) extra_vram_ask += ckv_f16_bytes;
-    const bool fit_cand_vram =
-        cand_vram_bytes > 0 && head_avail >= extra_vram_ask + cand_vram_bytes + kDs41AllocSlack;
-    if (fit_cand_vram) extra_vram_ask += cand_vram_bytes;
     const bool fit_layer_dq =
         layer_dq_bytes > 0 && head_avail >= extra_vram_ask + layer_dq_bytes + kDs41AllocSlack;
     if (fit_layer_dq) extra_vram_ask += layer_dq_bytes;
+    const bool fit_cand_vram =
+        cand_vram_bytes > 0 && head_avail >= extra_vram_ask + cand_vram_bytes + kDs41AllocSlack;
+    if (fit_cand_vram) extra_vram_ask += cand_vram_bytes;
 
     if (plan.super_cap > win_cap) {
         const Ds41SuperStateLayout planned_lay{plan.h_in_vram, plan.h_in_vram || fit_pipe_dev,

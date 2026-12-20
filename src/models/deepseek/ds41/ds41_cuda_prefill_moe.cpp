@@ -340,6 +340,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                                  ? static_cast<const uint8_t *>(m.aux) + size_t(z) * lay.piece[2 * piece_idx + 1]
                                  : nullptr;
                 e.dequant_owner = nullptr;
+                e.dense_i8.invalidate_weight_cache();
                 m.fmt->dequant_h(slot_m, e.dequant_half, e.s());
                 const float one = 1.f, zero = 0.f;
                 const cublasStatus_t st = cublasGemmEx(
@@ -464,12 +465,100 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
             e.lap(Ds41Prof::expert);
         };
 
+        const size_t fh_aligned = (size_t(F) * size_t(H) + 127u) & ~size_t(127u);
+        auto run_heavy_single_pre_dq = [&](size_t idx) {
+            const int exp_id = lot[idx], z = phys[idx];
+            const auto &asgs = buckets[size_t(exp_id)];
+            const size_t sz = asgs.size();
+            if (first_slice) {
+                wait_before_first();
+                first_slice = false;
+            }
+            auto dequant_slot = [&](const Mat &m, int piece_idx, int rows, int cols, __half *dst) {
+                Mat slot_m = m;
+                slot_m.rows = rows;
+                slot_m.cols = cols;
+                slot_m.p = static_cast<const uint8_t *>(m.p) + size_t(z) * lay.piece[2 * piece_idx];
+                slot_m.aux = lay.piece[2 * piece_idx + 1]
+                                 ? static_cast<const uint8_t *>(m.aux) + size_t(z) * lay.piece[2 * piece_idx + 1]
+                                 : nullptr;
+                m.fmt->dequant_h(slot_m, dst, e.s());
+            };
+            e.dequant_owner = nullptr;
+            e.dense_i8.invalidate_weight_cache();
+            __half *g_dq = e.dequant_half;
+            __half *u_dq = g_dq + fh_aligned;
+            __half *d_dq = u_dq + fh_aligned;
+            dequant_slot(g, 0, F, H, g_dq);
+            dequant_slot(u, 1, F, H, u_dq);
+            dequant_slot(dm, 2, H, F, d_dq);
+
+            __half *batch_gate_h = reinterpret_cast<__half *>(pf.batch_gate_b);
+            __half *batch_up_h = reinterpret_cast<__half *>(pf.batch_up_b);
+            __half *batch_down_h = reinterpret_cast<__half *>(pf.batch_down_b);
+            const float one = 1.f, zero = 0.f;
+            cudaStream_t m_s = (!meta_on_compute && e.bank_miss_stream) ? e.bank_miss_stream : e.s();
+            for (size_t off = 0; off < sz; off += size_t(pf.batch_cap)) {
+                const int cnt = int(std::min<size_t>(size_t(pf.batch_cap), sz - off));
+                const int buf = int(slice_seq++ & 1u);
+                int *meta = pf.ensure_meta(buf, size_t(cnt) * 2u);
+                int *h_tok_of = meta;
+                int *h_asg_of = h_tok_of + cnt;
+                for (int j = 0; j < cnt; ++j) {
+                    const int a_glob = asgs[off + size_t(j)];
+                    h_tok_of[j] = a_glob / K;
+                    h_asg_of[j] = a_glob;
+                }
+                ds41_check(cudaMemcpyAsync(pf.d_tok_of[buf], h_tok_of, size_t(cnt) * sizeof(int),
+                                           cudaMemcpyHostToDevice, m_s), "uploading expert token map");
+                ds41_check(cudaMemcpyAsync(pf.d_asg_of[buf], h_asg_of, size_t(cnt) * sizeof(int),
+                                           cudaMemcpyHostToDevice, m_s), "uploading expert assignment map");
+                if (m_s != e.s()) {
+                    ds41_check(cudaEventRecord(pf.meta_done[buf], m_s), "recording prefill metadata done event");
+                    ds41_check(cudaStreamWaitEvent(e.s(), pf.meta_done[buf], 0), "waiting for prefill metadata upload");
+                }
+                ds41_gather_rows_h(src_xh, pf.d_tok_of[buf], pf.batch_xh, cnt, H, e.s());
+                e.lap(Ds41Prof::load);
+                cublasStatus_t st = cublasGemmEx(
+                    e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, F, cnt, H, &one,
+                    g_dq, CUDA_R_16F, H, pf.batch_xh, CUDA_R_16F, H, &zero,
+                    batch_gate_h, CUDA_R_16F, F, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                if (st != CUBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("deepseek41: expert cuBLAS gate GEMM failed with status " + std::to_string(st));
+                st = cublasGemmEx(
+                    e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, F, cnt, H, &one,
+                    u_dq, CUDA_R_16F, H, pf.batch_xh, CUDA_R_16F, H, &zero,
+                    batch_up_h, CUDA_R_16F, F, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                if (st != CUBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("deepseek41: expert cuBLAS up GEMM failed with status " + std::to_string(st));
+                moe_common::swiglu_clamp_f16(batch_gate_h, batch_up_h, pf.batch_act, cnt * F, limit, e.s());
+                st = cublasGemmEx(
+                    e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, H, cnt, F, &one,
+                    d_dq, CUDA_R_16F, F, pf.batch_act, CUDA_R_16F, F, &zero,
+                    batch_down_h, CUDA_R_16F, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                if (st != CUBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("deepseek41: expert cuBLAS down GEMM failed with status " + std::to_string(st));
+                if (down_b_dst)
+                    ds41_scatter_rows_f16_to_bf16(batch_down_h, pf.d_asg_of[buf], down_b_dst, cnt, H, e.s());
+                else
+                    ds41_weighted_scatter_add_f16_f32_unique(batch_down_h, pf.d_asg_of[buf], weights_dst,
+                                                             y_dst, cnt, H, K, e.s());
+                ds41_check(cudaEventRecord(pf.meta_ev[buf], e.s()), "recording prefill metadata event");
+                e.lap(Ds41Prof::expert);
+            }
+        };
+
         size_t i = 0;
         while (i < lot.size()) {
             const size_t sz0 = buckets[size_t(lot[i])].size();
             if (int(sz0) > pf.batch_cap) {
-                for (size_t off = 0; off < sz0; off += size_t(pf.batch_cap))
-                    run_sub_slice(i, i + 1, off, size_t(pf.batch_cap));
+                if (int(sz0) >= gu_min && int(sz0) >= dn_min &&
+                    e.dequant_half != nullptr && (3u * fh_aligned <= e.dequant_half_elems)) {
+                    run_heavy_single_pre_dq(i);
+                } else {
+                    for (size_t off = 0; off < sz0; off += size_t(pf.batch_cap))
+                        run_sub_slice(i, i + 1, off, size_t(pf.batch_cap));
+                }
                 ++i;
                 continue;
             }

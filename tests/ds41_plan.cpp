@@ -1784,6 +1784,29 @@ void test_super_prefill_dspark_and_subwin() {
         const int clamped = tqllm::ds41_super_prefill_sub_window(9000, /*cached=*/4096, /*negotiated=*/8192, chunk);
         check(clamped == 3000, "super_prefill_sub_window clamps to cached buffer cap when smaller than negotiated");
     }
+
+    // 3. Balanced multi-pass super-window sizing (eliminates 80%/20% bubbles and frees aux VRAM headroom):
+    {
+        // 1-pass fit stays untouched.
+        check(tqllm::ds41_balanced_super_cap(100000, 14286, 100000) == 100000,
+              "balanced_super_cap keeps 1-pass super-window unchanged");
+        // 2-pass 158830 (10 sub-wins of 15883) with greedy 8-sub agreed=127064 balances to 5-sub 79415 (50%/50%).
+        check(tqllm::ds41_balanced_super_cap(158830, 15883, 127064) == 79415,
+              "balanced_super_cap balances 158830 80%/20% (127064) to exact 50%/50% (79415)");
+        // 2-pass odd sub-window count (11 sub-wins of 15910 = 175000) balances 8-sub -> 6-sub (95460 + 79540).
+        check(tqllm::ds41_balanced_super_cap(175000, 15910, 127280) == 95460,
+              "balanced_super_cap balances odd sub-window count 11 into 6+5 without extra sub-windows");
+        // 3-pass 300000 (19 sub-wins of 15790) with greedy 9-sub agreed=142110 balances to 7-sub 110530 (7+6+6).
+        check(tqllm::ds41_balanced_super_cap(300000, 15790, 142110) == 110530,
+              "balanced_super_cap balances 3-pass 19 sub-windows into 7+6+6");
+        // Already balanced or non-super caps stay unchanged.
+        check(tqllm::ds41_balanced_super_cap(40000, 13334, 26668) == 26668,
+              "balanced_super_cap leaves already-balanced 2+1 split unchanged");
+        check(tqllm::ds41_balanced_super_cap(50000, 16384, 25000) == 25000,
+              "balanced_super_cap never exceeds agreed cap");
+        check(tqllm::ds41_balanced_super_cap(16384, 16384, 16384) == 16384,
+              "balanced_super_cap leaves win_cap unchanged");
+    }
 }
 
 void test_gb10_unified_memory_and_prefix_rules() {
@@ -1864,9 +1887,11 @@ void test_round5_compact_prefill_and_rebalance() {
           tqllm::ds41_prefill_batch_cap(2311, 6, true, false) == 1024 &&
           tqllm::ds41_prefill_batch_cap(100, 6, true, false) == 600 &&
           tqllm::ds41_prefill_batch_cap(4096, 6, true, false) == 2944 &&
+          tqllm::ds41_prefill_batch_cap(8192, 6, true, false) == 4096 &&
+          tqllm::ds41_prefill_batch_cap(16384, 6, true, false) == 4096 &&
           tqllm::ds41_prefill_batch_cap(900, 6, true, true) == 4096 &&
           tqllm::ds41_prefill_batch_cap(900, 6, false, false) == 4096,
-          "ds41_prefill_batch_cap compacts non-MMQ partial windows and preserves MMQ/full-VRAM");
+          "ds41_prefill_batch_cap compacts non-MMQ partial windows and preserves wide/MMQ/full-VRAM");
     {
         tqllm::DsparkSpecPolicy p_cpu(true, -1.0f, false, true);
         const float c_mid[4] = {0.60f, 0.72f, 0.85f, 0.90f};

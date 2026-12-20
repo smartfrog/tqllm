@@ -143,14 +143,9 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         }
         return nullptr;
     };
-    const __half *ob_dq = (layer_cache && layer_cache->ob_dq) ? layer_cache->ob_dq : nullptr;
-    if (!ob_dq && multi_attn && w.ob.mat.fmt && !e.dense_i8_eligible(w.ob.mat, attn_chunk)) {
-        __half *ob_dq_mut = alloc_dq(size_t(w.ob.mat.rows) * size_t(w.ob.mat.cols));
-        if (ob_dq_mut) {
-            w.ob.mat.fmt->dequant_h(w.ob.mat, ob_dq_mut, e.s());
-            ob_dq = ob_dq_mut;
-        }
-    }
+    // Allocate contiguous oa_dq first (enables fused FP16/FP8 MQA + strided batched OA even on 2.5K-4K windows),
+    // then ob_dq (enables fused mid_f16 OA->OB and keeps dense_i8's single-matrix weight cache resident on qb
+    // across all attn_chunk iterations instead of thrashing qb/ob dequant_i8 every chunk).
     const __half *const *oa_dq_ptr = nullptr;
     std::vector<const __half *> oa_dq;
     bool oa_dq_contiguous = false;
@@ -194,6 +189,14 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
             }
         }
         if (!oa_dq.empty()) oa_dq_ptr = oa_dq.data();
+    }
+    const __half *ob_dq = (layer_cache && layer_cache->ob_dq) ? layer_cache->ob_dq : nullptr;
+    if (!ob_dq && multi_attn && w.ob.mat.fmt) {
+        __half *ob_dq_mut = alloc_dq(size_t(w.ob.mat.rows) * size_t(w.ob.mat.cols));
+        if (ob_dq_mut) {
+            w.ob.mat.fmt->dequant_h(w.ob.mat, ob_dq_mut, e.s());
+            ob_dq = ob_dq_mut;
+        }
     }
     const __half *qb_dq = (layer_cache && layer_cache->qb_dq) ? layer_cache->qb_dq : nullptr;
     const bool pre_qb = !qb_dq && multi_attn && w.qb.mat.fmt && !e.dense_i8_eligible(w.qb.mat, attn_chunk) &&

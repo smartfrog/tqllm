@@ -93,12 +93,16 @@ inline size_t ds41_borrow_spare_bytes(size_t max_temp_bank) noexcept {
 // Cap grouped-expert prefill sub-batch size:
 // - Standard / MMQ / full-VRAM path keeps kDs41PlanBatchAssign (4096).
 // - Compact non-MMQ (e.g. EXL3) partial-VRAM path uses <= 1024 for incremental/medium windows (w <= 2560,
-//   saving ~66..100 MiB to avoid single-layer VRAM borrows) and <= 2944 for wide windows (w > 2560,
-//   keeping contiguous 64 MiB oa_dq caching inside batch_slab while saving ~38 MiB).
+//   saving ~66..100 MiB to avoid single-layer VRAM borrows), <= 2944 for mid windows (2560 < w < 8192,
+//   keeping contiguous 64 MiB oa_dq caching inside batch_slab while saving ~38 MiB), and full 4096 on wide
+//   windows (w >= 8192) to minimize heavy-expert slicing and shared-expert iterations.
 inline int ds41_prefill_batch_cap(int w, int top_k, bool compact, bool needs_mmq) {
     if (w <= 0 || top_k <= 0) return 0;
     int cap = kDs41PlanBatchAssign;
-    if (compact && !needs_mmq) cap = (w <= 2560) ? 1024 : 2944;
+    if (compact && !needs_mmq) {
+        if (w <= 2560) cap = 1024;
+        else if (w < 8192) cap = 2944;
+    }
     return int(std::min<size_t>(size_t(cap), size_t(w) * size_t(top_k)));
 }
 
@@ -1499,6 +1503,20 @@ inline Ds41SuperPrefillPlan ds41_plan_super_prefill(const Ds41SuperPrefillShape 
         if (p.super_cap > win_cap) return p;
     }
     return {win_cap, false, 0, 0, false, false};
+}
+
+// Balance multi-pass super-window size when `total` exceeds the largest feasible `agreed`
+// super-window (so `n_passes >= 2` full expert sweeps are unavoidable). Shrinks `agreed` to
+// `ceil(n_sub / n_passes) * win_cap`, keeping the exact same number of expert sweeps and
+// sub-windows while eliminating multi-GPU pipeline bubbles, reducing VRAM bank borrowing,
+// and preserving VRAM headroom for ckv_f16 / layer_dq / cand_vram.
+inline int ds41_balanced_super_cap(int total, int win_cap, int agreed) noexcept {
+    if (win_cap <= 0 || agreed <= win_cap || total <= agreed) return agreed;
+    const int n_passes = (total + agreed - 1) / agreed;
+    const int n_sub = (total + win_cap - 1) / win_cap;
+    const int pass_subs = (n_sub + n_passes - 1) / n_passes;
+    const int balanced = int(std::min<int64_t>(agreed, int64_t(pass_subs) * int64_t(win_cap)));
+    return balanced > win_cap ? balanced : agreed;
 }
 
 // Compute DSpark context ring capacity from sliding_window (single source of truth across split ranks).
