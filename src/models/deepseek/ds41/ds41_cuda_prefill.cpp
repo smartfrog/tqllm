@@ -1680,4 +1680,109 @@ void Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total) {
     }
 }
 
+void Ds41Cuda::save_swa_snapshot() {
+    if (!prompt_reuse || !valid || ring_rows >= int(capacity) || local.empty() || !swa_row_bytes) return;
+    const uint32_t full_rows = std::min<uint32_t>(uint32_t(cfg.sliding_window) + kDs41SwaSnapSlack,
+                                                  uint32_t(ring_rows));
+    const size_t full_bytes = size_t(cfg.n_layer) * size_t(full_rows) * swa_row_bytes;
+    const size_t max_snaps = ds41_max_swa_snapshots(full_bytes);
+    if (!max_snaps || !position || position < swa_retained_from) return;
+    const uint32_t min_rows = std::min(position, uint32_t(cfg.sliding_window));
+    const uint32_t avail = position - swa_retained_from;
+    if (avail < min_rows) return;
+    const uint32_t rows = std::min<uint32_t>({position, full_rows, avail});
+    const uint32_t start = position - rows;
+    const bool replace_back = !swa_snaps.empty() && swa_snaps.back().pos == position;
+    if (replace_back && swa_snaps.back().rows >= rows) return;
+    const size_t layer_bytes = size_t(rows) * swa_row_bytes;
+    const size_t total_bytes = local.size() * layer_bytes;
+    if (!replace_back) {
+        if (swa_snaps.size() >= max_snaps) {
+            std::rotate(swa_snaps.begin(), swa_snaps.begin() + 1, swa_snaps.end());
+        } else {
+            swa_snaps.emplace_back();
+        }
+    }
+    SwaSnap &snap = swa_snaps.back();
+    snap.pos = 0;
+    snap.rows = 0;
+    try {
+        snap.data.resize(total_bytes);
+    } catch (const std::bad_alloc &) {
+        swa_snaps.pop_back();
+        if (tp) {
+            unusable = true;
+            tp->shutdown();
+            throw;
+        }
+        return;  // Optional host-RAM optimization on single-GPU: skip snapshot under host RAM pressure.
+    }
+    try {
+        const uint32_t slot0 = start % uint32_t(ring_rows);
+        const uint32_t n1 = std::min(rows, uint32_t(ring_rows) - slot0);
+        const uint32_t n2 = rows - n1;
+        for (size_t l = 0; l < local.size(); ++l) {
+            const auto *ring = static_cast<const uint8_t *>(swa.row_raw(int(l), true, 0));
+            uint8_t *dst = snap.data.data() + l * layer_bytes;
+            ds41_check(cudaMemcpyAsync(dst, ring + size_t(slot0) * swa_row_bytes,
+                                       size_t(n1) * swa_row_bytes, cudaMemcpyDeviceToHost, s()),
+                       "saving SWA prefix snapshot");
+            if (n2) {
+                ds41_check(cudaMemcpyAsync(dst + size_t(n1) * swa_row_bytes, ring,
+                                           size_t(n2) * swa_row_bytes, cudaMemcpyDeviceToHost, s()),
+                           "saving wrapped SWA prefix snapshot");
+            }
+        }
+        synchronize();
+        snap.pos = position;
+        snap.rows = rows;
+    } catch (...) {
+        const bool drained = drain_streams();
+        if (!drained || tp) {
+            unusable = true;
+            if (tp) tp->shutdown();
+        } else {
+            (void)cudaGetLastError();
+        }
+        if (drained) swa_snaps.pop_back();
+        throw;
+    }
+}
+
+void Ds41Cuda::restore_swa_snapshot(const SwaSnap &snap, uint32_t target_pos) {
+    if (!snap.rows || snap.data.empty()) return;
+    const uint32_t start = snap.pos - snap.rows;
+    if (target_pos <= start) {
+        swa_retained_from = target_pos;
+        return;
+    }
+    const uint32_t restore_rows = std::min(snap.rows, target_pos - start);
+    const uint32_t slot0 = start % uint32_t(ring_rows);
+    const uint32_t n1 = std::min(restore_rows, uint32_t(ring_rows) - slot0);
+    const uint32_t n2 = restore_rows - n1;
+    const size_t snap_layer_bytes = size_t(snap.rows) * swa_row_bytes;
+    try {
+        for (size_t l = 0; l < local.size(); ++l) {
+            auto *ring = static_cast<uint8_t *>(swa.row_raw(int(l), true, 0));
+            const uint8_t *src = snap.data.data() + l * snap_layer_bytes;
+            ds41_check(cudaMemcpyAsync(ring + size_t(slot0) * swa_row_bytes, src,
+                                       size_t(n1) * swa_row_bytes, cudaMemcpyHostToDevice, s()),
+                       "restoring SWA prefix snapshot");
+            if (n2) {
+                ds41_check(cudaMemcpyAsync(ring, src + size_t(n1) * swa_row_bytes,
+                                           size_t(n2) * swa_row_bytes, cudaMemcpyHostToDevice, s()),
+                           "restoring wrapped SWA prefix snapshot");
+            }
+        }
+        synchronize();
+    } catch (...) {
+        if (!drain_streams()) {
+            unusable = true;
+            if (tp) tp->shutdown();
+        }
+        throw;
+    }
+    swa_retained_from = start;
+}
+
 }  // namespace tqllm

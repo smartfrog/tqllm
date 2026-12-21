@@ -1106,6 +1106,230 @@ void test_inproc_split_parity(const std::string & iq_path) {
     std::puts("ds41 test: in-process split parity OK");
 }
 
+void test_swa_prefix_snapshots(const std::string & iq_path) {
+    const GgufFile g = gguf_open(iq_path);
+    const Ds41Config cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const uint32_t ctx = 2048, V = uint32_t(cfg.vocab);
+    const int H = cfg.hidden;
+    const uint32_t mid = uint32_t(cfg.n_layer / 2);
+
+    std::vector<uint32_t> base(1600);
+    for (size_t i = 0; i < base.size(); ++i)
+        base[i] = uint32_t((i * 11 + (i / 7) * 5 + 3) % V);
+
+    auto run_with_logits = [](Engine & eng, const std::vector<uint32_t> & ids, uint32_t limit,
+                              std::vector<float> & lg_out) {
+        eng.spec_begin(ids, limit, -1);
+        check(eng.first_logits(lg_out), "swa snapshot test: first_logits valid after spec_begin");
+        while (eng.spec_advance()) {}
+        return eng.spec_finish(nullptr);
+    };
+    auto max_diff = [](const std::vector<float> & a, const std::vector<float> & b) {
+        float d = 0.f;
+        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+            d = std::max(d, std::fabs(a[i] - b[i]));
+        return d;
+    };
+
+    const std::vector<uint32_t> p1(base.begin(), base.begin() + 208);
+    const std::vector<uint32_t> p1b(base.begin(), base.begin() + 336);
+    const std::vector<uint32_t> p2(base.begin(), base.begin() + 1400);
+
+    // Turn 3a: diverges at 335 (simulates <think> -> </think> 1-token tail change at P-1 -> aligned resume 334).
+    // fresh = 82 > chunk(64) so layer-major runs layer-major on both cached and cold paths.
+    std::vector<uint32_t> p3a(base.begin(), base.begin() + 416);
+    p3a[335] = (p3a[335] + 1u) % V;
+    for (size_t i = 336; i < p3a.size(); ++i) p3a[i] = uint32_t((i * 13 + 7) % V);
+
+    // Turn 3b: rewinds further back to earlier snapshot at 208 (below swa_retained_from restored by 3a).
+    std::vector<uint32_t> p3b(base.begin(), base.begin() + 288);
+    for (size_t i = 208; i < p3b.size(); ++i) p3b[i] = uint32_t((i * 17 + 1) % V);
+
+    // Turn 3c: rewinds before 208 - snapshot_rows -> no covering snapshot, must reset to 0 cleanly.
+    std::vector<uint32_t> p3c(base.begin(), base.begin() + 140);
+    for (size_t i = 120; i < p3c.size(); ++i) p3c[i] = uint32_t((i * 19 + 2) % V);
+
+    // 1) Single-GPU chunked (win=0) and layer-major (win=256) wrapped multi-turn rewinds.
+    for (const int pf_win : {0, 256}) {
+        const float tol = pf_win ? 1e-3f : 1e-4f;
+        const std::string tag = pf_win ? "layer-major" : "chunked";
+        auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        auto live = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        auto cold = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        for (auto * e : {eng.get(), live.get(), cold.get()}) {
+            ds41_set_prefill_window(*e, pf_win);
+            e->set_ignore_eos(true);
+        }
+        auto & ds = static_cast<Ds41Cuda &>(*eng);
+
+        std::vector<float> lg_tmp, lg_cached, lg_live, lg_cold;
+        (void)run_with_logits(*eng, p1, 2, lg_tmp);
+        (void)run_with_logits(*eng, p1b, 2, lg_tmp);
+        (void)run_with_logits(*eng, p2, 2, lg_tmp);
+        check(ds.swa_retained_from > 336u, tag + ": p2 wrapped SWA ring past 336");
+
+        (void)run_with_logits(*live, p1, 2, lg_tmp);
+        (void)run_with_logits(*live, p1b, 2, lg_tmp);
+
+        // Turn 3a: wrapped tail-rewind hits snapshot 336 via slack -> resume == 334, bitwise identical to live ring.
+        check(eng->prefix_reuse(0, p3a) == 334u, tag + ": wrapped tail rewind resumes at 334 via snapshot slack");
+        const auto t3a = run_with_logits(*eng, p3a, 4, lg_cached);
+        const auto l3a = run_with_logits(*live, p3a, 4, lg_live);
+        const auto c3a = run_with_logits(*cold, p3a, 4, lg_cold);
+        check(t3a == l3a && std::memcmp(lg_cached.data(), lg_live.data(), lg_cached.size() * sizeof(float)) == 0,
+              tag + ": wrapped snapshot restore (334) is bitwise identical to live-ring reuse");
+        const float d3a = max_diff(lg_cached, lg_cold);
+        check(t3a == c3a && d3a < tol,
+              tag + ": wrapped snapshot restore (334) matches cold logits and tokens (diff=" +
+                  std::to_string(d3a) + " tok_eq=" + std::to_string(t3a == c3a) + ")");
+
+        // Turn 3b: earlier snapshot at 208 survives Turn 3a and hits cleanly when live ring doesn't cover 208.
+        check(eng->prefix_reuse(0, p3b) == 208u, tag + ": earlier snapshot at 208 hits after Turn 3a");
+        const auto t3b = run_with_logits(*eng, p3b, 4, lg_cached);
+        const auto l3b = run_with_logits(*live, p3b, 4, lg_live);
+        cold->spec_abort(0);
+        const auto c3b = run_with_logits(*cold, p3b, 4, lg_cold);
+        check(t3b == l3b && std::memcmp(lg_cached.data(), lg_live.data(), lg_cached.size() * sizeof(float)) == 0,
+              tag + ": earlier snapshot restore (208) is bitwise identical to live-ring reuse");
+        const float d3b = max_diff(lg_cached, lg_cold);
+        check(t3b == c3b && d3b < tol,
+              tag + ": earlier snapshot restore (208) matches cold logits and tokens (diff=" +
+                  std::to_string(d3b) + " tok_eq=" + std::to_string(t3b == c3b) + ")");
+
+        // Turn 3c: rewind before restored swa_retained_from with no earlier snapshot must fall back to 0.
+        check(eng->prefix_reuse(0, p3c) == 0u, tag + ": uncovered rewind falls back to 0 without reading stale ring");
+        const auto t3c = run_with_logits(*eng, p3c, 4, lg_cached);
+        cold->spec_abort(0);
+        const auto c3c = run_with_logits(*cold, p3c, 4, lg_cold);
+        check(t3c == c3c && max_diff(lg_cached, lg_cold) < tol,
+              tag + ": cold fallback after uncovered rewind matches cold logits and tokens");
+
+        eng->spec_abort(0);
+        check(ds.swa_snaps.empty() && ds.swa_snaps.capacity() == 0,
+              tag + ": spec_abort releases host-RAM SWA snapshots");
+    }
+
+    // 2) Long decode (>1024 generated tokens) wrapping SWA ring past Turn 1's prompt boundary (Issue #294 repro).
+    {
+        auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        auto live = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        auto cold = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        for (auto * e : {eng.get(), live.get(), cold.get()}) {
+            ds41_set_prefill_window(*e, 0);
+            e->set_ignore_eos(true);
+        }
+        auto & ds = static_cast<Ds41Cuda &>(*eng);
+
+        (void)eng->generate_spec(p1, 1100, -1, nullptr);
+        check(ds.swa_retained_from > 208u, "decode wrap: 1100 generated tokens overwrote Turn 1 SWA ring");
+        (void)live->generate_spec(p1, 4, -1, nullptr);
+
+        std::vector<uint32_t> p_next(base.begin(), base.begin() + 240);
+        p_next[207] = (p_next[207] + 1u) % V;
+        for (size_t i = 208; i < p_next.size(); ++i) p_next[i] = uint32_t((i * 23 + 9) % V);
+
+        check(eng->prefix_reuse(0, p_next) == 206u,
+              "decode wrap: Turn 2 after >1024-tok decode resumes at 206 via SWA snapshot");
+        std::vector<float> lg_cached, lg_live, lg_cold;
+        const auto t_next = run_with_logits(*eng, p_next, 4, lg_cached);
+        const auto l_next = run_with_logits(*live, p_next, 4, lg_live);
+        const auto c_next = run_with_logits(*cold, p_next, 4, lg_cold);
+        check(t_next == l_next && std::memcmp(lg_cached.data(), lg_live.data(), lg_cached.size() * sizeof(float)) == 0,
+              "decode wrap: Turn 2 after >1024-tok decode is bitwise identical to live-ring reuse");
+        const float dn = max_diff(lg_cached, lg_cold);
+        check(t_next == c_next && dn < 1e-4f,
+              "decode wrap: Turn 2 logits and tokens match cold after >1024-tok decode (diff=" +
+                  std::to_string(dn) + " tok_eq=" + std::to_string(t_next == c_next) + ")");
+    }
+
+    // 3) 2-rank in-process split (LockstepEngine) wrapped SWA snapshot restore parity.
+    {
+        const std::vector<int> devs = {0, 0};
+        auto comms = TpComm::make_inproc(devs);
+        const std::array<LayerRange, 2> ranges{{{0, mid}, {mid, uint32_t(cfg.n_layer)}}};
+        std::unique_ptr<LockstepEngine> r1;
+        std::thread th1([&] {
+            auto inner = make_ds41_engine(g, cfg, ctx, ranges[1], comms[1], 0, /*reference_quant=*/true, 0, nullptr, true);
+            ds41_set_prefill_window(*inner, 0);
+            r1 = std::make_unique<LockstepEngine>(std::move(inner), std::make_shared<TestTpChannel>(comms[1]), 1);
+            r1->follow();
+            r1.reset();
+        });
+        auto inner0 = make_ds41_engine(g, cfg, ctx, ranges[0], comms[0], 0, /*reference_quant=*/true, 0, nullptr, true);
+        ds41_set_prefill_window(*inner0, 0);
+        auto r0 = std::make_unique<LockstepEngine>(std::move(inner0), std::make_shared<TestTpChannel>(comms[0]), 0);
+        r0->attach_cleanup([&th1] { if (th1.joinable()) th1.join(); });
+        r0->set_ignore_eos(true);
+
+        auto cold = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        ds41_set_prefill_window(*cold, 0);
+        cold->set_ignore_eos(true);
+
+        std::vector<float> lg_tmp, lg_split, lg_cold;
+        (void)run_with_logits(*r0, p1, 2, lg_tmp);
+        (void)run_with_logits(*r0, p1b, 2, lg_tmp);
+        (void)run_with_logits(*r0, p2, 2, lg_tmp);
+
+        check(r0->prefix_reuse(0, p3a) == 334u, "2-rank split: wrapped tail rewind resumes at 334");
+        const auto s3a = run_with_logits(*r0, p3a, 4, lg_split);
+        const auto c3a = run_with_logits(*cold, p3a, 4, lg_cold);
+        check(s3a == c3a && max_diff(lg_split, lg_cold) < 1e-4f,
+              "2-rank split: wrapped snapshot restore (334) matches single-GPU cold");
+
+        check(r0->prefix_reuse(0, p3b) == 208u, "2-rank split: earlier snapshot at 208 hits");
+        const auto s3b = run_with_logits(*r0, p3b, 4, lg_split);
+        cold->spec_abort(0);
+        const auto c3b = run_with_logits(*cold, p3b, 4, lg_cold);
+        check(s3b == c3b && max_diff(lg_split, lg_cold) < 1e-4f,
+              "2-rank split: earlier snapshot restore (208) matches single-GPU cold");
+
+        r0->stop_followers();
+        r0.reset();
+    }
+
+    // 4) Vision prompt with odd-length image span across wrapped rewind.
+    {
+        std::vector<float> h_img(15 * size_t(H));
+        for (size_t i = 0; i < h_img.size(); ++i)
+            h_img[i] = std::sin(1.3f + float(i % 193) * 0.029f) * 0.35f;
+        float * d_img = nullptr;
+        ds41_check(cudaMalloc(&d_img, h_img.size() * sizeof(float)), "allocating swa snapshot vision test buffer");
+        struct DevFree { float * p; ~DevFree() { cudaFree(p); } } guard{d_img};
+        ds41_check(cudaMemcpy(d_img, h_img.data(), h_img.size() * sizeof(float), cudaMemcpyHostToDevice),
+                   "uploading swa snapshot vision test buffer");
+        const std::vector<Engine::PromptImage> ims = {{10u, 15, 1, d_img, 777ull}};
+
+        auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        auto cold = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        ds41_set_prefill_window(*eng, 0);
+        ds41_set_prefill_window(*cold, 0);
+        eng->set_ignore_eos(true);
+        cold->set_ignore_eos(true);
+
+        std::vector<float> lg_tmp, lg_cached, lg_cold;
+        eng->set_prompt_images(ims);
+        (void)run_with_logits(*eng, p1, 2, lg_tmp);
+        eng->set_prompt_images(ims);
+        (void)run_with_logits(*eng, p2, 2, lg_tmp);
+
+        std::vector<uint32_t> p_img_next(base.begin(), base.begin() + 240);
+        p_img_next[207] = (p_img_next[207] + 1u) % V;
+        for (size_t i = 208; i < p_img_next.size(); ++i) p_img_next[i] = uint32_t((i * 29 + 4) % V);
+
+        check(eng->prefix_reuse(0, p_img_next, ims) == 206u,
+              "vision wrapped rewind resumes at 206 with matching image key");
+        eng->set_prompt_images(ims);
+        const auto tv = run_with_logits(*eng, p_img_next, 4, lg_cached);
+        cold->set_prompt_images(ims);
+        const auto cv = run_with_logits(*cold, p_img_next, 4, lg_cold);
+        check(tv == cv && max_diff(lg_cached, lg_cold) < 1e-4f,
+              "vision wrapped snapshot restore matches cold logits and tokens");
+    }
+
+    std::puts("ds41 test: SWA prefix snapshots OK");
+}
+
 }  // namespace
 
 int ds41_check_verify_parity(const GgufFile &gx, const Ds41Config &cfg_x, uint32_t ctx,
@@ -1167,5 +1391,6 @@ int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     test_gguf_cpu_lane_parity();
     test_mixed_gguf_routed_parity(iq_path);
     test_inproc_split_parity(iq_path);
+    test_swa_prefix_snapshots(iq_path);
     return g_failures;
 }

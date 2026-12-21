@@ -37,6 +37,9 @@ inline constexpr int kDs41PeerDripExpertsTier = 24;  // max host-tier experts pe
 inline constexpr int kDs41IdleDrainMs = 250;         // drain_idle's refill budget between requests
 inline constexpr int kDs41VerifyMax = 8;             // max tokens per speculative verify pass (1 + up to 7 drafts)
 inline constexpr int kDs41PrefixSlack = 1024;        // SWA ring slack for prefix reuse and DSpark context ring
+inline constexpr uint32_t kDs41SwaSnapSlack = 32;    // extra rows per snapshot so small tail rewinds (e.g. <think> -> </think>) hit
+inline constexpr size_t kDs41MaxSwaSnapshots = 16;   // max host-RAM SWA snapshots kept across prefill boundaries (0 VRAM)
+inline constexpr size_t kDs41MaxSwaSnapBytes = size_t(128) << 20;  // cluster-wide host-RAM cap for SWA snapshots
 inline constexpr int kDs41DefaultSuffixDraft = 6;    // default SuffixCopy draft length when --draft-max is 0
 inline constexpr int kDs41VerifyDedupCols = 8;       // matches tqllm_cuda::kDedupCols
 inline constexpr int kDs41VerifyDedupStride = 2 + 2 * kDs41VerifyDedupCols;  // matches tqllm_cuda::kDedupStride
@@ -1382,6 +1385,55 @@ inline int ds41_super_prefill_step_tokens(int wpos, size_t remaining, int logica
         n = logical_win_cap;
     }
     return n;
+}
+
+// Alignment required for prefix cache reuse (LCM of non-trivial KV compression ratios).
+inline uint32_t ds41_prefix_align(const std::vector<int> &compress_ratios) noexcept {
+    uint32_t align = 1;
+    for (int r : compress_ratios)
+        if (r > 1) align = std::lcm(align, uint32_t(r));
+    return align;
+}
+
+// Max number of host-RAM SWA snapshots given the full-model (all-layers) bytes of one snapshot.
+// Computed from global layer count so every layer-split rank maintains identical snapshot history.
+inline size_t ds41_max_swa_snapshots(size_t full_model_snap_bytes) noexcept {
+    if (!full_model_snap_bytes || full_model_snap_bytes > kDs41MaxSwaSnapBytes) return 0;
+    return std::min(kDs41MaxSwaSnapshots, kDs41MaxSwaSnapBytes / full_model_snap_bytes);
+}
+
+struct Ds41SwaSnapSpan {
+    uint32_t start = 0;       // first logical position stored in snapshot (inclusive)
+    uint32_t max_resume = 0;  // largest valid aligned resume position <= min(aligned_resume, snap.pos)
+};
+
+struct Ds41SwaResume {
+    uint32_t resume = 0;   // reusable token count (0 = full cold prefill)
+    int snap_index = -1;   // -1 = live GPU SWA ring covers `resume`; >= 0 = restore snaps[snap_index]
+};
+
+// Choose the largest reusable prefix position <= `aligned_resume`:
+// - If the live SWA ring still retains `[aligned_resume - win + 1, aligned_resume)`, reuse `aligned_resume` directly.
+// - Otherwise, fall back to the saved snapshot covering the largest `max_resume <= aligned_resume` whose
+//   stored range `[start, max_resume)` covers the full SWA window `[max_resume - win + 1, max_resume)`.
+inline Ds41SwaResume ds41_resolve_swa_resume(uint32_t aligned_resume, uint32_t sliding_window,
+                                             uint32_t swa_retained_from,
+                                             const std::vector<Ds41SwaSnapSpan> &snaps) noexcept {
+    if (!aligned_resume || !sliding_window) return {};
+    const uint32_t oldest_need = aligned_resume >= sliding_window ? aligned_resume - sliding_window + 1 : 0;
+    if (oldest_need >= swa_retained_from) return {aligned_resume, -1};
+    uint32_t best_pos = 0;
+    int best_idx = -1;
+    for (size_t i = 0; i < snaps.size(); ++i) {
+        const uint32_t p = snaps[i].max_resume;
+        if (!p || p > aligned_resume) continue;
+        const uint32_t need = p >= sliding_window ? p - sliding_window + 1 : 0;
+        if (snaps[i].start <= need && p > best_pos) {
+            best_pos = p;
+            best_idx = int(i);
+        }
+    }
+    return {best_pos, best_idx};
 }
 
 }  // namespace tqllm

@@ -26,6 +26,30 @@ uint64_t elapsed_us(Clock::time_point start, Clock::time_point end) {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
 }
 
+uint32_t align_outside_images(uint32_t pos, uint32_t align, const std::vector<ImageSpanKey> &a,
+                              const std::vector<ImageSpanKey> &b) {
+    uint32_t out = (pos / align) * align;
+    for (bool adjusted = true; adjusted && out > 0;) {
+        adjusted = false;
+        for (const auto &im : a) {
+            if (im.at < out && out < im.at + im.count) {
+                out = (im.at / align) * align;
+                adjusted = true;
+                break;
+            }
+        }
+        if (adjusted) continue;
+        for (const auto &im : b) {
+            if (im.at < out && out < im.at + im.count) {
+                out = (im.at / align) * align;
+                adjusted = true;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 void Ds41Cuda::synchronize() {
@@ -173,6 +197,7 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     }
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
     tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
+    save_swa_snapshot();
     if (route_trace.on) {
         route_trace.flush();
         route_trace.seed_pending = route_trace.on;
@@ -183,12 +208,16 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
 void Ds41Cuda::record_cached(const uint32_t *ids, uint32_t pos, int n) {
     if (pos == 0) {
         swa_retained_from = 0;
+        swa_snaps.clear();
         cached_tokens.assign(ids, ids + n);
         cached_images.clear();
     } else {
         cached_tokens.resize(pos);
         cached_tokens.insert(cached_tokens.end(), ids, ids + n);
         cached_images = clip_image_spans(cached_images, pos);
+        swa_snaps.erase(std::remove_if(swa_snaps.begin(), swa_snaps.end(),
+                                       [pos](const SwaSnap &sn) { return sn.pos > pos; }),
+                        swa_snaps.end());
     }
     if (pf_session.active && !pf_session.image_keys.empty()) {
         cached_images = clip_image_spans(pf_session.image_keys, position);
@@ -197,42 +226,30 @@ void Ds41Cuda::record_cached(const uint32_t *ids, uint32_t pos, int n) {
         swa_retained_from = std::max(swa_retained_from, position - uint32_t(ring_rows));
 }
 
-uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids,
-                                  const std::vector<ImageSpanKey> &cur_imgs) const {
-    if (!prompt_reuse || !valid || cached_tokens.empty() || cached_tokens.size() != position || ids.size() < 2) return 0;
+Ds41SwaResume Ds41Cuda::resolve_resume(const std::vector<uint32_t> &ids,
+                                       const std::vector<ImageSpanKey> &cur_imgs) const {
+    if (!prompt_reuse || !valid || cached_tokens.empty() || cached_tokens.size() != position || ids.size() < 2) return {};
     const size_t limit = std::min(cached_tokens.size(), ids.size() - 1);
     size_t match = 0;
     while (match < limit && cached_tokens[match] == ids[match]) ++match;
     match = image_prefix_limit(cached_images, cur_imgs, uint32_t(match));
-    uint32_t align = 1;
-    for (int r : cfg.compress_ratios)
-        if (r > 1) align = std::lcm(align, uint32_t(r));
-    uint32_t resume = uint32_t(match / align) * align;
-    // Never land mid-image after rounding down to `align` (an image span may have odd token count).
-    for (bool adjusted = true; adjusted && resume > 0;) {
-        adjusted = false;
-        for (const auto &im : cur_imgs) {
-            if (im.at < resume && resume < im.at + im.count) {
-                resume = (im.at / align) * align;
-                adjusted = true;
-                break;
-            }
-        }
-        if (adjusted) continue;
-        for (const auto &im : cached_images) {
-            if (im.at < resume && resume < im.at + im.count) {
-                resume = (im.at / align) * align;
-                adjusted = true;
-                break;
-            }
-        }
+    const uint32_t align = ds41_prefix_align(cfg.compress_ratios);
+    const uint32_t resume = align_outside_images(uint32_t(match), align, cur_imgs, cached_images);
+    if (!resume) return {};
+    std::vector<Ds41SwaSnapSpan> spans;
+    spans.reserve(swa_snaps.size());
+    for (const auto &sn : swa_snaps) {
+        const uint32_t sn_start = sn.pos - sn.rows;
+        uint32_t max_r = std::min(resume, sn.pos);
+        if (max_r < resume) max_r = align_outside_images(max_r, align, cur_imgs, cached_images);
+        spans.push_back({sn_start, max_r});
     }
-    if (!resume) return 0;
-    // Rewinding the logical position does not restore overwritten SWA rows.
-    const uint32_t win = uint32_t(cfg.sliding_window);
-    const uint32_t oldest_need = resume >= win ? resume - win + 1 : 0;
-    if (oldest_need < swa_retained_from) return 0;
-    return resume;
+    return ds41_resolve_swa_resume(resume, uint32_t(cfg.sliding_window), swa_retained_from, spans);
+}
+
+uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids,
+                                  const std::vector<ImageSpanKey> &cur_imgs) const {
+    return resolve_resume(ids, cur_imgs).resume;
 }
 
 void Ds41Cuda::set_prompt_images(const std::vector<PromptImage> &ims) {
@@ -450,8 +467,13 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         for (const auto &im : active_images)
             active_keys.push_back({im.at, im.count, int32_t(im.nx), int32_t(im.ny), im.key});
         if (!ngram_draft && spec_suffix_limit > 0) copy_idx.append(ids.data(), ids.size());
-        const uint32_t resume = compute_resume(ids, active_keys);
+        const Ds41SwaResume res = resolve_resume(ids, active_keys);
+        const uint32_t resume = res.resume;
         if (resume) {
+            if (res.snap_index >= 0) restore_swa_snapshot(swa_snaps[size_t(res.snap_index)], resume);
+            swa_snaps.erase(std::remove_if(swa_snaps.begin(), swa_snaps.end(),
+                                           [resume](const SwaSnap &sn) { return sn.pos > resume; }),
+                            swa_snaps.end());
             // Rewind logical cursor and Engram n-gram history to exact state right before `resume`.
             position = resume;
             cached_tokens.resize(resume);
@@ -469,6 +491,8 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
                     history.push_back(is_img ? -1 : int32_t(ids[t]));
                 }
             }
+        } else {
+            swa_snaps.clear();
         }
         if (dspark) {
             if (resume > 0) dspark->rewind(int(resume));
@@ -568,6 +592,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
         release_prefill_borrow(done.borrow, /*allow_refill=*/true);
         shrink_host_rows();
     }
+    save_swa_snapshot();
     prefill_done = Clock::now();
     prefill_us = elapsed_us(done.start, prefill_done);
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);

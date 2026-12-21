@@ -471,6 +471,12 @@ struct Ds41Cuda final : Engine {
     }
     uint32_t eos_id = 0, position = 0, pending_token = 0, generation_limit = 0;
     uint32_t swa_retained_from = 0;
+    struct SwaSnap {
+        uint32_t pos = 0;   // prefill end position P (P > 0)
+        uint32_t rows = 0;  // stored rows <= min(P, sliding_window + kDs41SwaSnapSlack), covers [P - rows, P)
+        std::vector<uint8_t> data;  // [local.size()][rows][swa_row_bytes] in logical order
+    };
+    std::vector<SwaSnap> swa_snaps;
     bool valid = true, ignore_eos = false, first_logits_ready = false, full_logits_ = false;
     bool unusable = false;  // Unlike an invalid prefix, this also prevents restarting at position zero.
     void require_usable() const {
@@ -815,6 +821,7 @@ struct Ds41Cuda final : Engine {
         cached_images.clear();
         pending_images.clear();
         pending_async_promotes.clear();
+        if (!unusable) std::vector<SwaSnap>().swap(swa_snaps);
     }
     bool prefill_step(bool defer_hook_error);  // spec_prefill_step; generate_spec defers a first-token hook error
     bool use_layer_major(size_t n) const { return n > size_t(chunk) && pf_window >= 2 * chunk; }
@@ -903,7 +910,11 @@ struct Ds41Cuda final : Engine {
     uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample, bool need_logits_on_rank0 = true,
                            bool client = false);
     void finish_prefill_cancel(bool broadcast);
+    Ds41SwaResume resolve_resume(const std::vector<uint32_t> &ids,
+                                 const std::vector<ImageSpanKey> &cur_imgs = {}) const;
     uint32_t compute_resume(const std::vector<uint32_t> &ids, const std::vector<ImageSpanKey> &cur_imgs = {}) const;
+    void save_swa_snapshot();
+    void restore_swa_snapshot(const SwaSnap &snap, uint32_t target_pos);
     void record_cached(const uint32_t *ids, uint32_t pos, int n);
     void lap(Ds41Prof::Phase phase);
     ExpertCacheStats cache_stats() const { return bank ? bank->stats() : ExpertCacheStats{}; }

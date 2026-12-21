@@ -1703,6 +1703,66 @@ void test_super_prefill_dspark_and_subwin() {
         check(clamped == 3000, "super_prefill_sub_window clamps to cached buffer cap when smaller than negotiated");
     }
 }
+
+void test_swa_prefix_snapshot_rules() {
+    check(tqllm::ds41_prefix_align({0, 1, 2, 0}) == 2u, "ds41_prefix_align LCM with ratio 2");
+    check(tqllm::ds41_prefix_align({0, 1}) == 1u, "ds41_prefix_align trivial ratios");
+    check(tqllm::ds41_prefix_align({2, 3}) == 6u, "ds41_prefix_align LCM of 2 and 3");
+
+    // Global snapshot count cap uses full-model bytes so split ranks agree.
+    const size_t ds41_snap_b = size_t(40) * size_t(128 + tqllm::kDs41SwaSnapSlack) * 1024u;  // 6.25 MiB
+    check(tqllm::ds41_max_swa_snapshots(ds41_snap_b) == tqllm::kDs41MaxSwaSnapshots,
+          "ds41_max_swa_snapshots hits count cap for 40-layer DS41");
+    check(tqllm::ds41_max_swa_snapshots(size_t(20) << 20) == 6u,
+          "ds41_max_swa_snapshots obeys 128 MiB byte budget");
+    check(tqllm::ds41_max_swa_snapshots(size_t(200) << 20) == 0u,
+          "ds41_max_swa_snapshots disables snapshots when one exceeds budget");
+    check(tqllm::ds41_max_swa_snapshots(0) == 0u, "ds41_max_swa_snapshots handles zero bytes");
+
+    const std::vector<tqllm::Ds41SwaSnapSpan> snaps = {
+        {40u, 200u},   // covers [40, 200)
+        {160u, 320u},  // covers [160, 320)
+    };
+    // Live ring still covers aligned_resume: return {aligned_resume, -1} without touching snapshots.
+    {
+        const auto r = tqllm::ds41_resolve_swa_resume(1200u, 128u, 248u, snaps);
+        check(r.resume == 1200u && r.snap_index == -1, "live SWA ring hit skips snapshots");
+    }
+    // Wrapped ring: exact match on latest snapshot.
+    {
+        const auto r = tqllm::ds41_resolve_swa_resume(320u, 128u, 400u, snaps);
+        check(r.resume == 320u && r.snap_index == 1, "wrapped ring hits exact snapshot");
+    }
+    // Wrapped ring: small tail rewind (e.g. <think> -> </think> at P-1 -> aligned P-2) covered by slack.
+    {
+        const std::vector<tqllm::Ds41SwaSnapSpan> slack_snaps = {{40u, 200u}, {160u, 318u}};
+        const auto r = tqllm::ds41_resolve_swa_resume(318u, 128u, 400u, slack_snaps);
+        check(r.resume == 318u && r.snap_index == 1, "wrapped ring hits snapshot slack on 2-token tail rewind");
+    }
+    // Wrapped ring: rewind past snap 1's start falls back to snap 0.
+    {
+        const std::vector<tqllm::Ds41SwaSnapSpan> gap_snaps = {{40u, 200u}, {160u, 260u}};
+        const auto r = tqllm::ds41_resolve_swa_resume(260u, 128u, 400u, gap_snaps);
+        check(r.resume == 200u && r.snap_index == 0, "wrapped ring falls back to earlier covering snapshot");
+    }
+    // Wrapped ring: aligned_resume > snap.pos picks the largest snapshot <= aligned_resume.
+    {
+        const auto r = tqllm::ds41_resolve_swa_resume(350u, 128u, 400u, snaps);
+        check(r.resume == 320u && r.snap_index == 1, "wrapped ring caps resume at largest saved snapshot");
+    }
+    // Wrapped ring: zero max_resume (e.g. masked by image) is skipped.
+    {
+        const std::vector<tqllm::Ds41SwaSnapSpan> masked = {{40u, 200u}, {160u, 0u}};
+        const auto r = tqllm::ds41_resolve_swa_resume(320u, 128u, 400u, masked);
+        check(r.resume == 200u && r.snap_index == 0, "wrapped ring skips zeroed snapshot span");
+    }
+    // Wrapped ring: no snapshot covers oldest_need -> return cold {0, -1}.
+    {
+        const std::vector<tqllm::Ds41SwaSnapSpan> uncovered = {{40u, 150u}};
+        const auto r = tqllm::ds41_resolve_swa_resume(150u, 128u, 400u, uncovered);
+        check(r.resume == 0u && r.snap_index == -1, "wrapped ring returns 0 when no snapshot covers window");
+    }
+}
 }  // namespace
 
 int main() {
@@ -1718,6 +1778,7 @@ int main() {
     test_coexec_partitioners();
     test_super_prefill_plan();
     test_super_prefill_dspark_and_subwin();
+    test_swa_prefix_snapshot_rules();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;
